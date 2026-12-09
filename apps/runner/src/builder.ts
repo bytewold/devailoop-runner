@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentContainerSettings } from './docker-args';
 import { baseImageId } from './images';
+import { MEMORY_EVENTS_COMMAND, oomKillCount } from './out-of-memory';
 import type { Docker } from './docker-cli';
 
 const run = promisify(execFile);
@@ -41,10 +42,8 @@ const builderContainer = (name: string) => `buildx_buildkit_${name}0`;
  */
 export async function builderOomKills(docker: Docker, name: string): Promise<number | null> {
   try {
-    const events = await docker.exec(['exec', builderContainer(name), 'cat', '/sys/fs/cgroup/memory.events']);
-    if (events.code !== 0) return null;
-    const kills = /^oom_kill\s+(\d+)$/m.exec(events.stdout)?.[1];
-    return kills === undefined ? null : Number(kills);
+    const events = await docker.exec(['exec', builderContainer(name), ...MEMORY_EVENTS_COMMAND]);
+    return events.code === 0 ? oomKillCount(events.stdout) : null;
   } catch {
     return null;
   }
@@ -72,17 +71,40 @@ export async function builderRanOutOfMemory(docker: Docker, name: string, before
   }
 }
 
+/** The image the builder's container was made from, or null when it cannot be told. */
+async function builderImage(docker: Docker, name: string): Promise<string | null> {
+  try {
+    const inspected = await docker.exec([
+      'container',
+      'inspect',
+      '--format',
+      '{{.Config.Image}}',
+      builderContainer(name),
+    ]);
+    return inspected.code === 0 && inspected.stdout.trim() ? inspected.stdout.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether two image references are the same, Docker Hub's `docker.io/` prefix aside. */
+const sameImage = (a: string, b: string) => hubName(a) === hubName(b);
+const hubName = (image: string) => image.replace(/^(docker\.io\/)?(library\/)?/, '');
+
 /**
  * Makes sure the builder exists, runs, and has the container limits as they are now, so a builder
  * that was removed, stopped or made under other limits is put right before a build and never
  * builds unlimited. The `docker-container` driver has no process limit of its own, so every limit
  * is set with `docker update` on its container. Returns why it cannot, or null.
  */
-export async function ensureBuilder(docker: Docker, name: string, limits: AgentContainerSettings) {
+export async function ensureBuilder(
+  docker: Docker,
+  name: string,
+  limits: AgentContainerSettings,
+  log: (line: string) => void = () => {},
+) {
   const needs = `It needs ${limits.buildkitImage}, which is pulled from a registry (DEVAILOOP_BUILDKIT_IMAGE names another).`;
-  // Only a builder buildx does not know is made; one it knows that cannot start shows why it cannot.
-  const known = await docker.exec(['buildx', 'inspect', name]);
-  if (known.code !== 0) {
+  const create = async () => {
     const created = await docker.exec([
       'buildx',
       'create',
@@ -93,16 +115,42 @@ export async function ensureBuilder(docker: Docker, name: string, limits: AgentC
       '--driver-opt',
       `image=${limits.buildkitImage}`,
     ]);
-    if (created.code !== 0) return `The builder ${name} could not be made: ${errorLine(created.stderr)}. ${needs}`;
+    return created.code === 0 ? null : `The builder ${name} could not be made: ${errorLine(created.stderr)}. ${needs}`;
+  };
+  const start = async () => {
+    const started = await docker.exec(['buildx', 'inspect', '--bootstrap', name], { timeoutMs: PREPARE_TIMEOUT_MS });
+    return started.code === 0
+      ? null
+      : `The builder ${name} could not be started: ${errorLine(started.stderr)}. ${needs}`;
+  };
+  // Only a builder buildx does not know is made; one it knows that cannot start shows why it cannot.
+  const known = await docker.exec(['buildx', 'inspect', name]);
+  if (known.code !== 0) {
+    const problem = await create();
+    if (problem) return problem;
   }
-  const started = await docker.exec(['buildx', 'inspect', '--bootstrap', name], { timeoutMs: PREPARE_TIMEOUT_MS });
-  if (started.code !== 0) return `The builder ${name} could not be started: ${errorLine(started.stderr)}. ${needs}`;
+  const problem = await start();
+  if (problem) return problem;
+
+  // A builder keeps the image it was made with, so one made before the image was pinned, or under another
+  // DEVAILOOP_BUILDKIT_IMAGE, is made again, keeping its build cache. Nothing builds on it yet: this runs before a build.
+  const ran = await builderImage(docker, name);
+  if (ran !== null && !sameImage(ran, limits.buildkitImage)) {
+    log(
+      `The builder ${name} ran ${ran}, not ${limits.buildkitImage}, so it is made again with ${limits.buildkitImage} (its build cache is kept).`,
+    );
+    const removed = await docker.exec(['buildx', 'rm', '--keep-state', name]);
+    if (removed.code !== 0)
+      return `The builder ${name} could not be replaced: ${errorLine(removed.stderr)}. Remove it with "docker buildx rm ${name}".`;
+    const remade = (await create()) ?? (await start());
+    if (remade) return remade;
+  }
   const updated = await docker.exec([
     'update',
     '--memory',
-    limits.memory,
+    limits.buildMemory,
     '--memory-swap',
-    limits.memory,
+    limits.buildMemory,
     '--pids-limit',
     String(limits.pids),
     '--cpu-shares',

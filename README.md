@@ -2,7 +2,7 @@
 
 The runner of DevAILoop: the one service of a worker PC that is given the Docker socket. The socket is root-equivalent on the PC, so the runner never downloads code at run time, and its source is published here for you to audit. Everything else from DevAILoop stays private.
 
-The image is built from exactly this source (`apps/runner/Dockerfile`) and published as `ghcr.io/<owner>/devailoop-runner:<version>`, the only public DevAILoop image. Each release of this repository is a tag `v<version>`, the version of the image. Your `deploy/worker/compose.yaml` pins the runner by that version; to update, change the pin.
+The image is built from exactly this source (`apps/runner/Dockerfile`) and published as `ghcr.io/<owner>/devailoop-runner:<version>`, the only public DevAILoop image whose source is published (the server image is licensed by DevAILoop's own licence). Each release of this repository is a tag `v<version>`, the version of the image. Your `deploy/worker/compose.yaml` pins the runner by that version; to update, change the pin.
 
 | Path | What it is |
 | --- | --- |
@@ -24,4 +24,10 @@ docker build -f apps/runner/Dockerfile --build-arg DEVAILOOP_VERSION=dev -t deva
 docker/check-image-source.sh devailoop-runner
 ```
 
+## Licence
+
+This repository is under the Apache License, Version 2.0 (`LICENSE`). So are the `devailoop-runner` and `devailoop-screenshot` images built from it. The rest of DevAILoop is under a proprietary licence and is not published here. Third-party notices are in `/app/THIRD_PARTY_NOTICES` (npm packages) and `/app/THIRD_PARTY_NOTICES.system` (everything else, with its texts in `/app/third-party-licenses`) in the image; `apps/runner/notices` generates the second.
+
 This repository is written by DevAILoop's release workflow; changes are not taken here.
+
+The image carries the full licence texts of the third-party programs in it, in `/app/licences`; see "Third-party licences in the images" in DevAILoop's `docs/verify-images.md`.

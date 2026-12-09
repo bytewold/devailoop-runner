@@ -1,0 +1,13 @@
+Third-party licences of the browser in the devailoop-screenshot image
+
+This directory (/app/licences) holds the credits page of the Chromium browser the image takes screenshots with:
+  chromium/credits.html   chrome://credits of Chromium 139.0.7258.5, saved so that it renders offline
+  manifest.json           the Playwright version, browser revision and Chromium version it was taken from
+
+Playwright (playwright-core) 1.54.2, browser directory chromium_headless_shell-1181.
+
+To copy this directory out of the image:
+  id=$(docker create <image>)
+  docker cp "$id":/app/licences ./licences
+  docker rm "$id"
+

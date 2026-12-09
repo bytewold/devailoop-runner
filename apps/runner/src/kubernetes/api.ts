@@ -1,10 +1,12 @@
-import { PassThrough, type Readable, type Writable } from 'node:stream';
+import { once } from 'node:events';
+import http from 'node:http';
+import https from 'node:https';
+import { PassThrough, Readable, type Writable } from 'node:stream';
 import {
   Attach,
   CoreV1Api,
   Exec,
   KubeConfig,
-  Log,
   type V1ContainerStatus,
   type V1Pod,
   type V1Secret,
@@ -21,6 +23,13 @@ export interface PodStatus {
   waiting?: { reason: string; message: string };
   /** How the container ended. `oomKilled` is the kubelet's own word for a kill at the memory limit. */
   terminated?: { exitCode: number; signal: number | null; oomKilled: boolean };
+  /** The init containers (and native sidecars) of the pod, in the kubelet's words; only the ones it has reported on. */
+  init?: {
+    name: string;
+    restarts: number;
+    waiting?: { reason: string; message: string };
+    terminated?: { exitCode: number };
+  }[];
 }
 
 /** An open stream to a container, ended with `close`. */
@@ -65,7 +74,16 @@ function statusOf(pod: V1Pod): PodStatus {
   );
   const state = container?.state;
   const ended = state?.terminated;
+  const init = pod.status?.initContainerStatuses?.map((c) => ({
+    name: c.name,
+    restarts: c.restartCount,
+    ...(c.state?.waiting
+      ? { waiting: { reason: c.state.waiting.reason ?? '', message: c.state.waiting.message ?? '' } }
+      : {}),
+    ...(c.state?.terminated ? { terminated: { exitCode: c.state.terminated.exitCode } } : {}),
+  }));
   return {
+    ...(init?.length ? { init } : {}),
     started: Boolean(state?.running ?? ended),
     ...(state?.waiting
       ? { waiting: { reason: state.waiting.reason ?? '', message: state.waiting.message ?? '' } }
@@ -90,14 +108,48 @@ export function exitCodeOf(status: V1Status): number | null {
   return Number.isInteger(code) ? code : null;
 }
 
-/** The Kubernetes API of the cluster the runner is in (its ServiceAccount) or of `KUBECONFIG`, for one namespace. */
-export function createKubeApi(namespace: string): KubeApi {
+function defaultConfig(): KubeConfig {
   const config = new KubeConfig();
   config.loadFromDefault();
+  return config;
+}
+
+/**
+ * Follows a container's log into `out` and settles when the stream ends (resolved) or breaks (rejected); `out` is never ended,
+ * so the log can be followed again into it. The client library's own `Log` cannot do this: it never says that the stream
+ * ended, and a dropped connection is an unhandled error that stops the process.
+ */
+export async function followLog(config: KubeConfig, namespace: string, pod: string, out: Writable): Promise<void> {
+  const cluster = config.getCurrentCluster();
+  if (!cluster) throw new Error('No currently active cluster');
+  const url = new URL(`${cluster.server}/api/v1/namespaces/${namespace}/pods/${pod}/log`);
+  url.searchParams.set('container', CONTAINER_NAME);
+  url.searchParams.set('follow', 'true');
+  // The cluster's authority, the client certificate and the credential, as for every other call of the runner.
+  const options: https.RequestOptions = { method: 'GET' };
+  await config.applyToHTTPSOptions(options);
+  const request = (url.protocol === 'https:' ? https : http).request(url, options);
+  const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    request.once('response', resolve);
+    request.once('error', reject);
+    request.end();
+  });
+  try {
+    if (response.statusCode !== 200)
+      throw new Error(`the log of ${pod} could not be read (HTTP ${response.statusCode})`);
+    // Rejects when the connection drops; resolves when the server ends the stream.
+    for await (const chunk of response) if (!out.write(chunk as Buffer)) await once(out, 'drain');
+  } finally {
+    response.destroy();
+    request.destroy();
+  }
+}
+
+/** The Kubernetes API of the cluster the runner is in (its ServiceAccount) or of `KUBECONFIG`, for one namespace. */
+export function createKubeApi(namespace: string, config: KubeConfig = defaultConfig()): KubeApi {
   const core = config.makeApiClient(CoreV1Api);
   const attacher = new Attach(config);
   const executor = new Exec(config);
-  const logger = new Log(config);
 
   return {
     async createSecret(body) {
@@ -141,15 +193,7 @@ export function createKubeApi(namespace: string): KubeApi {
       socket.on('close', onClose);
       return { close: () => socket.close() };
     },
-    async logs(pod, out) {
-      await new Promise<void>((resolve, reject) => {
-        logger
-          .log(namespace, pod, CONTAINER_NAME, out, (error: unknown) => (error ? reject(error) : resolve()), {
-            follow: true,
-          })
-          .catch(reject);
-      });
-    },
+    logs: (pod, out) => followLog(config, namespace, pod, out),
     async exec(pod, command, io) {
       let settle: (code: number | null) => void = () => {};
       const exit = new Promise<number | null>((resolve) => (settle = resolve));

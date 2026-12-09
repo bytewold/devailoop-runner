@@ -7,7 +7,13 @@ import {
   runEngineExecInContainer,
   selfUpdateInContainer,
 } from '../src/client';
-import { engineContainerRunArgs, engineExecArgs, engineExecKillArgs } from '../src/docker-args';
+import {
+  commandListsProblem,
+  commandSandboxSettings,
+  engineContainerRunArgs,
+  engineExecArgs,
+  engineExecKillArgs,
+} from '../src/docker-args';
 import { RUNNER_PROTOCOL_VERSION } from '../src/protocol';
 import { type Docker, createRunner } from '../src/docker-backend';
 
@@ -26,6 +32,12 @@ const command = {
 
 /** A Docker whose `run` stays up until removed, and whose `exec` prints `script`'s output. */
 function fakeDocker(script: string, killsExec = true) {
+  /** The container's `oom_kill` count (null: unreadable); `onExec` is what the command's start does to it. */
+  const memory = {
+    kills: null as number | null,
+    oomKilled: false,
+    onExec: (_exec: ChildProcess, _run?: ChildProcess) => {},
+  };
   const runs: { args: string[]; child: ChildProcess }[] = [];
   const execs: { args: string[]; child: ChildProcess }[] = [];
   const calls: string[][] = [];
@@ -36,17 +48,23 @@ function fakeDocker(script: string, killsExec = true) {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       (isRun ? runs : execs).push({ args, child });
+      if (!isRun) memory.onExec(child, runs[0]?.child);
       return child;
     },
     async exec(args) {
       calls.push(args);
+      if (args.includes('/sys/fs/cgroup/memory.events'))
+        return memory.kills === null
+          ? { code: 1, stdout: '', stderr: 'gone' }
+          : { code: 0, stdout: `low 0\noom_kill ${memory.kills}\n`, stderr: '' };
+      if (args.includes('{{.State.OOMKilled}}')) return { code: 0, stdout: `${memory.oomKilled}\n`, stderr: '' };
       if (args[0] === 'rm') for (const run of runs) run.child.kill('SIGKILL');
       if (killsExec && args[0] === 'exec' && args.includes('kill -KILL "-$(cat "$1")" 2>/dev/null; rm -f "$1"'))
         for (const e of execs) e.child.kill('SIGKILL');
       return { code: 0, stdout: 'true\n', stderr: '' };
     },
   };
-  return { docker, runs, execs, calls };
+  return { docker, runs, execs, calls, memory };
 }
 
 let server: Server | undefined;
@@ -62,7 +80,7 @@ const settingsOf = (args: string[]) => JSON.parse(args.at(-3)!);
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('a session container of the new engine', () => {
-  it('is protocol 4 or newer', () => {
+  it('is protocol 3 or newer', () => {
     expect(RUNNER_PROTOCOL_VERSION).toBeGreaterThanOrEqual(3);
   });
 
@@ -224,6 +242,87 @@ describe('a session container of the new engine', () => {
   });
 });
 
+describe('a command of the new engine that runs out of memory', () => {
+  const oomLimit = { limit: '3g', backend: 'docker' };
+
+  it('is told as out of memory, with its own exit code, when the count of kills rose while it ran', async () => {
+    const { docker, memory } = fakeDocker('process.exit(2)');
+    memory.kills = 4;
+    memory.onExec = () => void (memory.kills = 5);
+    const address = await listen(docker);
+    const container = await openEngineContainer(address, open);
+    const result = await runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {});
+    expect(result).toEqual({ kind: 'out_of_memory', oom: oomLimit, exitCode: 2 });
+    container.close();
+  });
+
+  it('is an ordinary exit when the count did not rise, or the command succeeded', async () => {
+    const failing = fakeDocker('process.exit(2)');
+    failing.memory.kills = 4;
+    let address = await listen(failing.docker);
+    let container = await openEngineContainer(address, open);
+    expect(await runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {})).toEqual({
+      kind: 'finished',
+      exitCode: 2,
+    });
+    container.close();
+    server?.close();
+
+    const succeeding = fakeDocker('process.exit(0)');
+    succeeding.memory.kills = 4;
+    succeeding.memory.onExec = () => void (succeeding.memory.kills = 5);
+    address = await listen(succeeding.docker);
+    container = await openEngineContainer(address, open);
+    expect(await runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {})).toEqual({
+      kind: 'finished',
+      exitCode: 0,
+    });
+    container.close();
+  });
+
+  it('is reported as it is when the count cannot be read (cgroup v1)', async () => {
+    const { docker, memory } = fakeDocker('process.exit(137)');
+    memory.oomKilled = true;
+    const address = await listen(docker);
+    const container = await openEngineContainer(address, open);
+    const result = await runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {});
+    expect(result).toEqual({ kind: 'finished', exitCode: 137 });
+    container.close();
+  });
+
+  it('is told with the container’s end when the whole container was killed for memory', async () => {
+    const { docker, memory, runs } = fakeDocker('setInterval(() => {}, 1000)');
+    memory.kills = 0;
+    memory.oomKilled = true;
+    memory.onExec = (exec) => {
+      memory.kills = null;
+      // The container goes, and the command's `docker exec` with it.
+      setTimeout(() => {
+        runs[0]!.child.kill('SIGKILL');
+        exec.kill('SIGKILL');
+      }, 100);
+    };
+    const address = await listen(docker);
+    const container = await openEngineContainer(address, open);
+    const pending = runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {});
+    const result = await Promise.race([pending, wait(8000).then(() => 'hung')]);
+    expect(result).toMatchObject({ kind: 'out_of_memory', oom: oomLimit, containerEnded: true });
+    await container.closed;
+    expect(container.outOfMemory).toEqual(oomLimit);
+  }, 15_000);
+
+  it('tells the worker the container ended for memory when it ends with no command running', async () => {
+    const { docker, memory, runs } = fakeDocker('process.exit(0)');
+    memory.oomKilled = true;
+    const address = await listen(docker);
+    const container = await openEngineContainer(address, open);
+    runs[0]!.child.kill('SIGKILL');
+    await container.closed;
+    expect(container.outOfMemory).toEqual(oomLimit);
+    expect(container.outOfMemory).not.toBeNull();
+  });
+});
+
 describe('an update while a session container is served', () => {
   it('is refused as busy for as long as the engine container connection is open', async () => {
     const { docker: inner } = fakeDocker('');
@@ -267,5 +366,53 @@ describe('an update while a session container is served', () => {
       busy: true,
     });
     expect(container.handle).toBeTruthy();
+  });
+});
+
+const sandboxInput = {
+  cwd: '/data/projects/SHOP/working-copies/SHOP-1',
+  script: 'ls',
+  timeoutMs: 60_000,
+  project: 'SHOP',
+  allowedDomains: ['registry.npmjs.org'],
+  denyRead: ['/data/secrets/key.pem'],
+  denyWrite: ['/data/projects/SHOP/working-copies/SHOP-1/.git/config'],
+  readOnly: false,
+};
+
+describe('the sandbox of an engine-exec command', () => {
+  it('lets the runner choose what is writable and adds the worker’s denials', () => {
+    const settings = JSON.parse(commandSandboxSettings(sandboxInput));
+    expect(settings.filesystem.allowWrite).toEqual(['/data/projects/SHOP/home', sandboxInput.cwd]);
+    expect(settings.filesystem.denyWrite).toEqual(sandboxInput.denyWrite);
+    expect(settings.filesystem.denyRead).toEqual(['/data/claude-configs/SHOP', '/data/secrets/key.pem']);
+  });
+
+  it('does not offer the working directory as writable when the worker denies all of it (a code review)', () => {
+    const settings = JSON.parse(commandSandboxSettings({ ...sandboxInput, denyWrite: [sandboxInput.cwd] }));
+    expect(settings.filesystem.allowWrite).toEqual(['/data/projects/SHOP/home']);
+    expect(settings.filesystem.denyWrite).toEqual([sandboxInput.cwd]);
+  });
+
+  it('writes nowhere when read-only, but can still read its home and working copy', () => {
+    const settings = JSON.parse(commandSandboxSettings({ ...sandboxInput, readOnly: true }));
+    expect(settings.filesystem.allowWrite).toEqual([]);
+    expect(settings.filesystem.allowRead).toEqual(['/data/projects/SHOP/home', sandboxInput.cwd]);
+  });
+
+  it('leaves a plain command without allowRead', () => {
+    const { denyWrite: _d, readOnly: _r, ...plain } = sandboxInput;
+    expect(JSON.parse(commandSandboxSettings(plain)).filesystem).not.toHaveProperty('allowRead');
+  });
+});
+
+describe("an engine-exec request's lists", () => {
+  const ok = { script: 'true', allowedDomains: [], denyRead: [], denyWrite: [], readOnly: false, timeoutMs: 5000 };
+  it('is refused for bad lists or a flag that is not true or false', () => {
+    expect(commandListsProblem(ok)).toBeNull();
+    expect(commandListsProblem({ ...ok, denyWrite: ['relative'] })).toMatch(/denied writes/);
+    expect(commandListsProblem({ ...ok, denyWrite: undefined })).toMatch(/denied writes/);
+    expect(commandListsProblem({ ...ok, readOnly: 'yes' })).toMatch(/readOnly/);
+    expect(commandListsProblem({ ...ok, readOnly: undefined })).toMatch(/readOnly/);
   });
 });

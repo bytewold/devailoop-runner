@@ -12,13 +12,17 @@ import type {
   SessionSpec,
 } from '../backend';
 import { sandboxCheckReply, localLlmReply } from '../check-replies';
-import { SESSION_LABEL, engineExecKillArgs, execPidFile } from '../docker-args';
+import { type PageReadingNetwork, engineExecKillArgs, execPidFile, pageReadingProxyEnv } from '../docker-args';
 import type { KubernetesImages } from '../kubernetes-images';
-import type { SandboxCheckReply, ScreenshotReply } from '../protocol';
+import { MEMORY_EVENTS_COMMAND, commandRanOutOfMemory, oomKillCount } from '../out-of-memory';
+import type { ContainerRuntimeRefusal, SandboxCheckReply, ScreenshotReply } from '../protocol';
 import { MAX_SCREENSHOT_OUTPUT_BYTES, screenshotInput, screenshotResults, screenshotRunLimitMs } from '../screenshot';
 import type { KubeApi, PodStatus } from './api';
+import { containerRuntimeEnv, containerRuntimeSettings } from '../container-runtime';
+import { createKubernetesPageReading } from './page-reading';
 import {
   type PodSettings,
+  anySessionSelector,
   commandPod,
   engineContainerPod,
   engineExecCommand,
@@ -29,6 +33,7 @@ import {
   sandboxCheckPod,
   screenshotPod,
   screenshotSelector,
+  runtimePodParts,
   sessionPod,
 } from './pod-spec';
 import type { V1Pod } from '@kubernetes/client-node';
@@ -56,6 +61,43 @@ export interface KubernetesBackendOptions {
   endTimeoutMs?: number;
   /** How often a pod is looked at. */
   pollMs?: number;
+  /** The image the egress proxy and its self-test run in: the runner's own (DEVAILOOP_EGRESS_PROXY_IMAGE, else DEVAILOOP_RUNNER_IMAGE). Page reading is refused without one. */
+  egressProxyImage?: string;
+  /** Replaced in tests: how long the sidecar may take before the session is refused. */
+  runtimeStartMs?: number;
+  /** The operator's container runtime settings, from the runner's environment; sessions that ask for one are refused when off. */
+  containerRuntime?: ReturnType<typeof containerRuntimeSettings>;
+  /** The most page-reading sessions at once; DEVAILOOP_PAGE_READING_SESSIONS, else 8. */
+  pageReadingSessions?: number;
+  /** Replaced in tests: how long the self-test may take. */
+  probeLimitMs?: number;
+}
+
+/** How long a session pod with a container runtime may take to get its sidecar going (image pull and the Docker API's wait), before the agent starts. */
+const RUNTIME_START_MS = 3 * 60_000;
+
+/** The sidecar (or the step before it) could not start; the session is refused as having no container runtime, not failed. */
+class RuntimeStartError extends Error {}
+
+/**
+ * Why a pod's container runtime has failed to start, from its init containers, or null while it may still: a pull or config
+ * error, a step that failed, a sidecar that ended or was restarted (a failed `postStart` kills it), or one that is not up in time.
+ */
+function runtimeStartProblem(status: PodStatus, late: boolean): string | null {
+  for (const c of status.init ?? []) {
+    const step = c.name === 'container-runtime' ? 'The container runtime' : 'Preparing the working copy for it';
+    if (c.name !== 'container-runtime' && c.name !== 'protected-paths') continue;
+    if (c.waiting && FATAL_WAITING.has(c.waiting.reason))
+      return `${step} could not start: ${c.waiting.reason}: ${firstLine(c.waiting.message)}`;
+    if (c.name === 'protected-paths' && c.terminated && c.terminated.exitCode !== 0)
+      return `${step} failed (exit ${c.terminated.exitCode})`;
+    if (c.name === 'container-runtime' && (c.restarts > 0 || c.terminated))
+      return `${step} ended before it was ready (its Docker API did not answer in time or at the version needed, or it could not run here)`;
+    if (c.waiting?.reason === 'CrashLoopBackOff') return `${step} keeps crashing`;
+  }
+  return late
+    ? 'The container runtime did not become ready in time (Kubernetes 1.29 or later is needed for its sidecar)'
+    : null;
 }
 
 /** Why a container waits that no waiting will cure. */
@@ -109,13 +151,18 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
   };
 
   /** Waits until the container runs (or has ended); throws why it cannot start, or when the pod is gone or the time is up. */
-  async function waitStarted(name: string, stopped: () => boolean): Promise<PodStatus | null> {
-    const until = Date.now() + startTimeoutMs;
+  async function waitStarted(name: string, stopped: () => boolean, runtime = false): Promise<PodStatus | null> {
+    const began = Date.now();
+    const until = began + startTimeoutMs;
     for (;;) {
       if (stopped()) return null;
       const status = await api.podStatus(name);
       if (!status) throw new Error('the pod was removed before it started');
       if (status.started || status.terminated) return status;
+      if (runtime) {
+        const problem = runtimeStartProblem(status, Date.now() - began > (options.runtimeStartMs ?? RUNTIME_START_MS));
+        if (problem) throw new RuntimeStartError(problem);
+      }
       if (status.waiting && FATAL_WAITING.has(status.waiting.reason))
         throw new Error(`the pod could not start: ${status.waiting.reason}: ${firstLine(status.waiting.message)}`);
       if (Date.now() > until)
@@ -123,6 +170,20 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
           `the pod did not start within ${Math.round(startTimeoutMs / 1000)} seconds${status.waiting ? ` (${status.waiting.reason})` : ''}`,
         );
       await wait(pollMs);
+    }
+  }
+
+  /** How many processes the kernel has killed for memory in an engine pod's container (cgroup v2), or null when that cannot be read. */
+  async function engineOomKills(name: string): Promise<number | null> {
+    let out = '';
+    try {
+      const run = await api.exec(name, MEMORY_EVENTS_COMMAND, {
+        stdout: sink((chunk) => void (out += chunk.toString('utf8'))),
+        stderr: sink(() => {}),
+      });
+      return (await run.exit) === 0 ? oomKillCount(out) : null;
+    } catch {
+      return null;
     }
   }
 
@@ -153,6 +214,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     env: Record<string, string>;
     events: RunEvents;
     attach: boolean;
+    /** The pod has a container runtime sidecar: its failure to start is a refusal of the runtime. */
+    runtime?: boolean;
   }): RunningContainer {
     const { name, events } = input;
     const stdin = new PassThrough();
@@ -178,12 +241,12 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     };
     /** A run removed before it ended is told as killed, which is what the server waits for. */
     const finishRemoved = () => finish({ code: null, signal: 'SIGKILL', outOfMemory: false });
-    const fail = (message: string) => {
+    const fail = (message: string, refusal?: ContainerRuntimeRefusal) => {
       if (finished) return;
       if (removed) return void finishRemoved();
       finished = true;
       void cleanUp(name, hasSecret);
-      events.error(message);
+      events.error(message, refusal);
     };
 
     void (async () => {
@@ -195,7 +258,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
       await api.createPod(input.pod(image));
       log(`${input.where} (${image})`);
       if (removed) return finishRemoved();
-      const started = await waitStarted(name, () => removed);
+      const started = await waitStarted(name, () => removed, input.runtime);
       if (!started) return finishRemoved();
       let ended: () => void = () => {};
       const streamEnded = new Promise<void>((resolve) => (ended = resolve));
@@ -230,7 +293,14 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
         signal: terminated ? null : removed ? 'SIGKILL' : null,
         outOfMemory: terminated?.oomKilled ?? false,
       });
-    })().catch((error: Error) => fail(`the pod ${name} could not be run: ${error.message}`));
+    })().catch((error: Error) =>
+      error instanceof RuntimeStartError
+        ? fail(`The container runtime could not be started: ${error.message}`, {
+            code: 'container-runtime-unavailable',
+            reason: 'failed',
+          })
+        : fail(`the pod ${name} could not be run: ${error.message}`),
+    );
 
     return {
       name,
@@ -250,21 +320,119 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
 
   const imageFor = (image: string | undefined) => () => images.reference(image || AGENT_BASE_IMAGE);
 
+  const runPageReading = createKubernetesPageReading({
+    api,
+    settings,
+    log,
+    instance: () => instance,
+    proxyImage: () => options.egressProxyImage?.trim() || null,
+    limit: options.pageReadingSessions ?? 8,
+    refollowMs: options.pollMs,
+    name: podName,
+    waitStarted,
+    runProbe: (pod, limitMs) => runCheck(pod, options.probeLimitMs ?? limitMs),
+    startSession: ({ name, net, spec, env }, events) =>
+      launch({
+        name,
+        where: `started ${name} in ${spec.cwd}, page reading through ${net.proxy}`,
+        image: imageFor(spec.image),
+        pod: (image) => sessionPod(settings, sessionPodInput(name, spec, image, true, net)),
+        env: {
+          ...env,
+          ...pageReadingProxyEnv(net),
+          ...(spec.containerRuntime ? containerRuntimeEnv() : {}),
+        },
+        events,
+        attach: true,
+        runtime: Boolean(spec.containerRuntime),
+      }),
+  });
+
+  /** Why a session's container runtime is refused on this runner (the operator's opt-in, DAIL-2151), or null. */
+  function runtimeRefusal(): { message: string; refusal: ContainerRuntimeRefusal } | null {
+    const configured = options.containerRuntime;
+    const refuse = (message: string, reason: ContainerRuntimeRefusal['reason']) => ({
+      message: `The container runtime is not available: ${message}`,
+      refusal: { code: 'container-runtime-unavailable' as const, reason },
+    });
+    if (!configured || 'off' in configured)
+      return refuse(
+        configured
+          ? configured.off
+          : 'the operator has not enabled it (DEVAILOOP_CONTAINER_RUNTIME_IMAGE is not set on the runner)',
+        'not-enabled',
+      );
+    if (configured.settings.mode !== 'rootless')
+      return refuse('Kubernetes workers offer the rootless runtime only, not a privileged one', 'not-supported');
+    return null;
+  }
+
+  function sessionPodInput(
+    name: string,
+    spec: SessionSpec,
+    image: string,
+    pageReading: boolean,
+    net?: PageReadingNetwork,
+  ) {
+    const configured = options.containerRuntime;
+    const runtime =
+      spec.containerRuntime && net && configured && 'settings' in configured && options.egressProxyImage?.trim()
+        ? runtimePodParts({
+            bridgeImage: options.egressProxyImage.trim(),
+            image: configured.settings.image,
+            agentImage: image,
+            cwd: spec.cwd,
+            readOnly: spec.readOnly === true,
+            memory: configured.settings.memory,
+            ...(configured.settings.cpus ? { cpus: configured.settings.cpus } : {}),
+            disk: configured.settings.disk,
+            ...(spec.containerRuntime.minApiVersion ? { minApiVersion: spec.containerRuntime.minApiVersion } : {}),
+            proxyEnv: pageReadingProxyEnv(net),
+          })
+        : undefined;
+    return {
+      ...(runtime ? { runtime } : {}),
+      name,
+      project: spec.project,
+      image,
+      instance,
+      cwd: spec.cwd,
+      args: spec.args,
+      profile: spec.profile,
+      readOnly: spec.readOnly,
+      hasEnv: Object.keys(spec.env).length > 0 || pageReading,
+      ...(pageReading ? { pageReading } : {}),
+    };
+  }
+
   /** Runs a pod of one of the checks to its end, and returns what it wrote and how it ended. Null when the pod could not run. */
-  async function runCheck(pod: V1Pod): Promise<{ code: number | null; output: string } | { problem: string }> {
+  async function runCheck(
+    pod: V1Pod,
+    limitMs?: number,
+  ): Promise<{ code: number | null; output: string } | { problem: string }> {
     const name = pod.metadata?.name ?? '';
     try {
       await api.createPod(pod);
       const started = await waitStarted(name, () => false);
       if (!started) return { problem: 'the pod did not start' };
       let output = '';
-      await api.logs(
-        name,
-        sink((chunk) => {
-          if (output.length < 100_000) output += chunk.toString('utf8');
-        }),
-      );
-      const ended = await waitEnded(name);
+      // The time limit counts from the container's start.
+      let timer: NodeJS.Timeout | undefined;
+      const timedOut = new Promise<'late'>((resolve) => {
+        if (limitMs) timer = setTimeout(() => resolve('late'), limitMs);
+      });
+      const finished = (async () => {
+        await api.logs(
+          name,
+          sink((chunk) => {
+            if (output.length < 100_000) output += chunk.toString('utf8');
+          }),
+        );
+        return waitEnded(name);
+      })();
+      finished.catch(() => {});
+      const ended = await Promise.race([finished, timedOut]).finally(() => clearTimeout(timer));
+      if (ended === 'late') return { problem: `it took longer than ${Math.round((limitMs ?? 0) / 1000)} seconds` };
       return { code: ended?.exitCode ?? null, output };
     } catch (error) {
       return { problem: (error as Error).message };
@@ -377,28 +545,24 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
 
   return {
     kind: 'kubernetes',
+    memoryLimit: limits.memory,
     defaultImage: AGENT_BASE_IMAGE,
 
     environmentImageProblem: (image, projectId, project) => images.environmentImageProblem(image, projectId, project),
 
     runSession(spec: SessionSpec, events) {
       const name = podName('session');
+      const refused = spec.containerRuntime ? runtimeRefusal() : null;
+      if (refused) {
+        queueMicrotask(() => events.error(refused.message, refused.refusal));
+        return { name, write: () => undefined, end: () => undefined, signal: () => undefined, remove: () => undefined };
+      }
+      if (spec.pageReading) return runPageReading(spec, events);
       return launch({
         name,
         where: `started ${name} in ${spec.cwd}`,
         image: imageFor(spec.image),
-        pod: (image) =>
-          sessionPod(settings, {
-            name,
-            project: spec.project,
-            image,
-            instance,
-            cwd: spec.cwd,
-            args: spec.args,
-            profile: spec.profile,
-            readOnly: spec.readOnly,
-            hasEnv: Object.keys(spec.env).length > 0,
-          }),
+        pod: (image) => sessionPod(settings, sessionPodInput(name, spec, image, false)),
         env: spec.env,
         events,
         attach: true,
@@ -407,6 +571,16 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
 
     runCommand(spec: CommandSpec, events) {
       const name = podName('command');
+      if (spec.pageReading || spec.containerRuntime) {
+        // A command behind the egress proxy, or with a sidecar, is the Docker backend's for now.
+        queueMicrotask(() =>
+          events.error('The container runtime is not available: commands on Kubernetes workers do not have one yet', {
+            code: 'container-runtime-unavailable',
+            reason: 'not-supported',
+          }),
+        );
+        return { name, write: () => undefined, end: () => undefined, signal: () => undefined, remove: () => undefined };
+      }
       return launch({
         name,
         where: `started ${name} in ${spec.cwd}`,
@@ -421,9 +595,6 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
             script: spec.script,
             allowedDomains: spec.allowedDomains,
             denyRead: spec.denyRead,
-            ...(spec.denyWrite !== undefined || spec.readOnly !== undefined
-              ? { denyWrite: spec.denyWrite, readOnly: spec.readOnly }
-              : {}),
           }),
         env: {},
         events,
@@ -435,9 +606,13 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
       const name = podName('engine');
       let gone = false;
       let ready = false;
+      /** Whether the kubelet says the pod was killed for memory; null when it did not get to say. */
+      let endedForMemory: (oomKilled: boolean | null) => void = () => {};
+      const endVerdict = new Promise<boolean | null>((resolve) => (endedForMemory = resolve));
       const remove = () => {
         if (gone) return;
         gone = true;
+        endedForMemory(null);
         void cleanUp(name, false);
       };
       const onAbort = () => {
@@ -481,8 +656,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
           if (gone) return;
           if (status === null || status.terminated) {
             log(`${name} ended`);
+            const oomKilled = status?.terminated?.oomKilled ?? null;
+            endedForMemory(oomKilled);
             remove();
-            if (ready) onEnded();
+            if (ready) onEnded({ outOfMemory: oomKilled === true });
           }
         }
       })();
@@ -491,28 +668,40 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
         remove,
         exec: (exec: EngineExecSpec, events) => {
           const pidFile = execPidFile(randomBytes(6).toString('hex'));
-          log(`started a command in ${name}`);
           let exited = false;
           let killed = false;
-          const started = api.exec(name, engineExecCommand({ ...exec, pidFile }), {
-            stdout: sink((chunk) => events.stdout(chunk)),
-            stderr: sink((chunk) => events.stderr(chunk)),
-          });
-          started.then(
-            (run) => {
-              if (killed) run.close();
-              void run.exit.then((code) => {
+          // How many processes the kernel had killed in the pod's container for memory when the command started.
+          void engineOomKills(name).then((before) => {
+            // Given up on before the command was started: it never runs.
+            if (killed) {
+              exited = true;
+              return events.exit({ code: null, signal: 'SIGKILL', outOfMemory: false });
+            }
+            log(`started a command in ${name}`);
+            const started = api.exec(name, engineExecCommand({ ...exec, pidFile }), {
+              stdout: sink((chunk) => events.stdout(chunk)),
+              stderr: sink((chunk) => events.stderr(chunk)),
+            });
+            started.then(
+              (run) => {
+                if (killed) run.close();
+                void run.exit.then(async (code) => {
+                  if (exited) return;
+                  exited = true;
+                  const memory =
+                    code === 0
+                      ? { outOfMemory: false }
+                      : await commandRanOutOfMemory(before, () => engineOomKills(name), endVerdict);
+                  events.exit({ code, signal: null, ...memory });
+                });
+              },
+              (error: Error) => {
                 if (exited) return;
                 exited = true;
-                events.exit({ code, signal: null, outOfMemory: false });
-              });
-            },
-            (error: Error) => {
-              if (exited) return;
-              exited = true;
-              events.error(`the command could not be run in the pod: ${error.message}`);
-            },
-          );
+                events.error(`the command could not be run in the pod: ${error.message}`);
+              },
+            );
+          });
           // Only this command's process group; the pod stays for the session's next command. Asked for before the
           // group leader has written its pid, the kill finds nothing, so it is asked again until the command has ended.
           const killGroup = () => {
@@ -579,7 +768,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     async bindInstance(wanted) {
       // Pods of any runner in the namespace carry the session label; those of another instance are not ours to share with.
       const others = new Set<string>();
-      for (const pod of await api.listPods(`${SESSION_LABEL}=1`))
+      for (const pod of await api.listPods(anySessionSelector))
         if (pod.instance && pod.instance !== labelValue(wanted)) others.add(pod.instance);
       for (const image of await images.otherInstances(wanted)) others.add(image);
       if (others.size > 0) {

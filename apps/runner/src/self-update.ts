@@ -39,16 +39,44 @@ export const realCosign: Cosign = (args) =>
     );
   });
 
+/** The repository that signed the images published before the move to `bytewold`. */
+const LEGACY_REPOSITORY = 'rbfarrugia/devailoop';
+
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** The name of the release repository (`<owner>/devailoop`) that signs the images; a fork under another name sets `DEVAILOOP_SIGNING_REPOSITORY`. */
+export const SIGNING_REPOSITORY = 'devailoop';
+
 /**
- * The signing identity the image must have: the `images.yml` workflow of any repository of the image's
- * owner, run for a `runner-v<semver>` tag. The owner is escaped, compared without regard to case (ghcr
- * names are lower case, the certificate keeps GitHub's casing) and both ends are anchored.
+ * The signing identity the image must have: the `images.yml` workflow of `<owner>/<repository>`, or of
+ * `rbfarrugia/devailoop` (images signed before the move to the `bytewold` organisation, such as the copied 0.6.0
+ * runner; remove it one release after every worker has moved), run for a `runner-v<semver>` tag. Owner and repository
+ * are escaped, compared without regard to case (ghcr names are lower case, the certificate keeps GitHub's casing) and
+ * both ends are anchored. The repository has no default here: callers take it from `signingRepositoryOf`.
  */
-export function signingIdentityRegexp(owner: string): string {
-  return `^https://github\\.com/(?i:${escapeRegExp(owner)})/[^/]+/\\.github/workflows/images\\.yml@refs/tags/runner-v\\d+\\.\\d+\\.\\d+$`;
+export function signingIdentityRegexp(owner: string, repository: string): string {
+  return `^https://github\\.com/(?:(?i:${escapeRegExp(owner)}/${escapeRegExp(repository)})|(?i:${LEGACY_REPOSITORY}))/\\.github/workflows/images\\.yml@refs/tags/runner-v\\d+\\.\\d+\\.\\d+$`;
 }
+
+/**
+ * The repository whose workflow signs the images: `DEVAILOOP_SIGNING_REPOSITORY` (the name only, the owner always comes
+ * from the image), else `devailoop`; empty means unset. A name GitHub would not allow is a problem, never a fallback.
+ */
+export function signingRepositoryOf(
+  env: Record<string, string | undefined>,
+): { repository: string } | { problem: string } {
+  const given = env.DEVAILOOP_SIGNING_REPOSITORY?.trim();
+  if (!given) return { repository: SIGNING_REPOSITORY };
+  if (/^[A-Za-z0-9._-]{1,100}$/.test(given) && given !== '.' && given !== '..') return { repository: given };
+  const shown = JSON.stringify(given.length > 40 ? `${given.slice(0, 40)}...` : given);
+  return {
+    problem: `DEVAILOOP_SIGNING_REPOSITORY is ${shown}, which is not a repository name (1 to 100 letters, digits, "." "_" or "-"); it is the name only, without the owner`,
+  };
+}
+
+/** What a failed signature check tells the operator about the identity it expected. */
+export const signingIdentityHint = (owner: string, repository: string) =>
+  `Expected the images.yml workflow of ${owner}/${repository}. A fork published under another repository name sets DEVAILOOP_SIGNING_REPOSITORY on the runner`;
 
 /** Whether cosign failed because its TUF repository could not be fetched, not because the check failed. */
 export function isTufFetchFailure(stderr: string): boolean {
@@ -260,6 +288,8 @@ export function createSelfUpdater(deps: SelfUpdateDeps): SelfUpdater {
     if (busy) return refuse(busy, { busy: true });
 
     // 6. The signature, online first.
+    const signer = signingRepositoryOf(env);
+    if ('problem' in signer) return refuse(signer.problem);
     const verify = (extra: string[]) =>
       deps.cosign([
         'verify',
@@ -267,7 +297,7 @@ export function createSelfUpdater(deps: SelfUpdateDeps): SelfUpdater {
         '--certificate-oidc-issuer',
         OIDC_ISSUER,
         '--certificate-identity-regexp',
-        signingIdentityRegexp(owner),
+        signingIdentityRegexp(owner, signer.repository),
         reference,
       ]);
     let checked = await verify([]);
@@ -278,7 +308,7 @@ export function createSelfUpdater(deps: SelfUpdateDeps): SelfUpdater {
     if (checked.code !== 0)
       return fail(
         'signature-failed',
-        `the signature of ${reference} could not be verified: ${firstLine(checked.stderr) || `cosign exited with ${checked.code}`}. The runner needs a manual update.`,
+        `the signature of ${reference} could not be verified: ${firstLine(checked.stderr) || `cosign exited with ${checked.code}`}. ${signingIdentityHint(owner, signer.repository)}. The runner needs a manual update.`,
       );
 
     // 7. Pull by digest.

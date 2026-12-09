@@ -3,7 +3,7 @@
 //
 //   node apps/runner/bundle.mjs <outDir>
 //
-// Writes <outDir>/dist/main.js, dist/swap.js (the helper that replaces the runner) and dist/compose-update.js (its helper on a compose.yaml install), and beside it what the runner reads at run time:
+// Writes <outDir>/dist/main.js, dist/swap.js (the helper that replaces the runner) and dist/compose-update.js (its helper on a compose.yaml install), dist/egress-proxy.js and dist/egress-probe.js (the programs of a page-reading session's proxy and self-test containers), and beside it what the runner reads at run time:
 //   seccomp/agent.json  src/docker-args.ts (SECCOMP_PROFILE)
 //   agent-base/         src/agent-base.ts (the files the base image's Dockerfile copies in)
 //   sigstore/           src/self-update.ts (the trusted root the signature check falls back to offline)
@@ -25,6 +25,9 @@ export async function bundle({ outDir }) {
       main: 'apps/runner/src/main.ts',
       swap: 'apps/runner/src/swap.ts',
       'compose-update': 'apps/runner/src/compose-update.ts',
+      'egress-proxy': 'packages/runner-shared/src/egress/proxy-main.ts',
+      'egress-probe': 'packages/runner-shared/src/egress/probe-main.ts',
+      'mirror-front': 'packages/runner-shared/src/egress/mirror-front-main.ts',
     },
     bundle: true,
     splitting: false,
@@ -33,8 +36,14 @@ export async function bundle({ outDir }) {
     format: 'esm',
     outdir: resolve(outDir, 'dist'),
     // The only package the runner imports from the rest of the repository; resolved without an install.
-    alias: { '@devailoop/runner-shared': resolve(root, 'packages/runner-shared/src/index.ts') },
+    alias: {
+      '@devailoop/runner-shared/egress': resolve(root, 'packages/runner-shared/src/egress/index.ts'),
+      '@devailoop/runner-shared': resolve(root, 'packages/runner-shared/src/index.ts'),
+    },
     sourcemap: false,
+    // Lightweight hygiene, not obfuscation: whitespace and syntax are minified, names are kept (code reads function and class names at run time).
+    minifyWhitespace: true,
+    minifySyntax: true,
     // Bundled CommonJS packages call require() for Node's own modules.
     banner: {
       js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",

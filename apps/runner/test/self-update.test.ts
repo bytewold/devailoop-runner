@@ -5,7 +5,9 @@ import {
   isOlderVersion,
   isTufFetchFailure,
   parseSwapResult,
+  SIGNING_REPOSITORY,
   signingIdentityRegexp,
+  signingRepositoryOf,
 } from '../src/self-update';
 import type { Docker } from '../src/docker-backend';
 
@@ -82,14 +84,16 @@ function setup(
 }
 
 describe('the signing identity', () => {
-  const regexp = (owner: string) => new RegExp(signingIdentityRegexp(owner).replace('(?i:', '(?:'), 'i');
-  it('is anchored, escaped, case-insensitive for the owner and needs a semver tag', () => {
-    const pattern = signingIdentityRegexp('Ac.me');
+  const regexp = (owner: string, repository = SIGNING_REPOSITORY) =>
+    new RegExp(signingIdentityRegexp(owner, repository).replace(/\(\?i:/g, '(?:'), 'i');
+  const tag = '.github/workflows/images.yml@refs/tags/runner-v1.2.3';
+  it('is anchored, escaped, case-insensitive for the owner and repository and needs a semver tag', () => {
+    const pattern = signingIdentityRegexp('Ac.me', 'dev.ail');
     expect(pattern.startsWith('^')).toBe(true);
     expect(pattern.endsWith('$')).toBe(true);
-    expect(pattern).toContain('(?i:Ac\\.me)');
+    expect(pattern).toContain('(?i:Ac\\.me/dev\\.ail)|(?i:rbfarrugia/devailoop))');
     const re = regexp('acme');
-    const good = 'https://github.com/Acme/repo/.github/workflows/images.yml@refs/tags/runner-v1.2.3';
+    const good = `https://github.com/Acme/DevAILoop/${tag}`;
     expect(re.test(good)).toBe(true);
     expect(re.test(`${good}x`)).toBe(false);
     expect(re.test(`x${good}`)).toBe(false);
@@ -97,6 +101,33 @@ describe('the signing identity', () => {
     expect(re.test(good.replace('refs/tags/runner-v1.2.3', 'refs/heads/main'))).toBe(false);
     expect(re.test(good.replace('Acme', 'AcmeEvil'))).toBe(false);
     expect(regexp('a.me').test(good.replace('Acme', 'Axme'))).toBe(false);
+    expect(regexp('acme', 'dev.ail').test('https://github.com/acme/devxail/' + tag)).toBe(false);
+  });
+  it('accepts only the release repository of the owner, not another repository of it', () => {
+    const re = regexp('bytewold');
+    expect(re.test(`https://github.com/bytewold/devailoop/${tag}`)).toBe(true);
+    for (const other of ['other', 'devailoop-evil', 'devailoopx', 'xdevailoop', 'devailoop/sub'])
+      expect(re.test(`https://github.com/bytewold/${other}/${tag}`), other).toBe(false);
+    expect(regexp('bytewold', 'fork').test(`https://github.com/bytewold/fork/${tag}`)).toBe(true);
+    expect(regexp('bytewold', 'fork').test(`https://github.com/bytewold/devailoop/${tag}`)).toBe(false);
+  });
+  it('also accepts the legacy repository rbfarrugia/devailoop, for images signed before the move to bytewold', () => {
+    const legacy = 'https://github.com/rbfarrugia/devailoop/.github/workflows/images.yml@refs/tags/runner-v0.6.0';
+    expect(regexp('bytewold').test(legacy)).toBe(true);
+    expect(regexp('rbfarrugia').test(legacy)).toBe(true);
+    expect(regexp('bytewold').test(legacy.replace('rbfarrugia', 'rbfarrugia-evil'))).toBe(false);
+    expect(regexp('bytewold').test(legacy.replace('/devailoop/', '/other/'))).toBe(false);
+  });
+  it('takes the repository from DEVAILOOP_SIGNING_REPOSITORY: unset and empty are the default, a bad name is a problem', () => {
+    expect(signingRepositoryOf({})).toEqual({ repository: 'devailoop' });
+    expect(signingRepositoryOf({ DEVAILOOP_SIGNING_REPOSITORY: ' ' })).toEqual({ repository: 'devailoop' });
+    expect(signingRepositoryOf({ DEVAILOOP_SIGNING_REPOSITORY: 'my.fork_1-x' })).toEqual({ repository: 'my.fork_1-x' });
+    for (const bad of ['a/b', '..', '.', 'a b', 'x'.repeat(101), 'a\nb', '.*']) {
+      const result = signingRepositoryOf({ DEVAILOOP_SIGNING_REPOSITORY: bad });
+      expect(result, bad).toHaveProperty('problem');
+      expect(JSON.stringify(result)).not.toContain('x'.repeat(50));
+      expect('problem' in result && result.problem).not.toContain('\n');
+    }
   });
 });
 
@@ -216,6 +247,31 @@ describe('self-update', () => {
     const s = setup({ busy: 'a session is running' });
     expect(await ask(s)).toMatchObject({ outcome: 'refused', busy: true, detail: 'a session is running' });
     expect(s.cosignCalls).toEqual([]);
+    expect(s.updater.updating()).toBe(false);
+  });
+
+  it('checks the signature against the signing repository, and says how a fork changes it', async () => {
+    const s = setup({
+      env: { DEVAILOOP_SIGNING_REPOSITORY: 'my-fork' },
+      cosign: async () => ({ code: 1, stdout: '', stderr: 'no matching signatures' }),
+    });
+    const reply = await ask(s);
+    const args = s.cosignCalls[0]!;
+    expect(args[args.indexOf('--certificate-identity-regexp') + 1]).toContain('/my-fork)');
+    expect(reply.outcome).toBe('signature-failed');
+    expect(reply.detail).toMatch(/images\.yml workflow of \S+\/my-fork.*DEVAILOOP_SIGNING_REPOSITORY/);
+    const plain = setup();
+    await ask(plain);
+    expect(plain.cosignCalls[0]!.join(' ')).toContain('/devailoop)');
+  });
+
+  it('refuses, as a setting problem and without checking, an invalid DEVAILOOP_SIGNING_REPOSITORY', async () => {
+    const s = setup({ env: { DEVAILOOP_SIGNING_REPOSITORY: 'owner/repo' } });
+    const reply = await ask(s);
+    expect(reply.outcome).toBe('refused');
+    expect(reply.detail).toContain('DEVAILOOP_SIGNING_REPOSITORY');
+    expect(s.cosignCalls).toEqual([]);
+    expect(s.calls.some((c) => c[0] === 'pull')).toBe(false);
     expect(s.updater.updating()).toBe(false);
   });
 

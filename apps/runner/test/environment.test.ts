@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContainerProcess, bindInstanceInContainer, buildImageInContainer } from '../src/client';
+import { DEFAULT_BUILDKIT_IMAGE } from '../src/docker-args';
 import { type Docker, type RunnerOptions, createRunner } from '../src/docker-backend';
 
 const DOCKERFILE = 'FROM devailoop-agent-base\nUSER root\nRUN apt-get install -y unzip\nUSER agent\n';
@@ -160,7 +161,7 @@ describe("building a Project's Environment", () => {
     // The builder is looked at before the build, and its container is limited as a session's is.
     const prepared = execs.findIndex((args) => args[0] === 'buildx' && args[2] === '--bootstrap');
     expect(execs[prepared]).toEqual(['buildx', 'inspect', '--bootstrap', 'devailoop-devailoop_worker-data']);
-    expect(execs[prepared + 1]).toEqual([
+    expect(execs[execs.findIndex((args) => args[0] === 'update')]).toEqual([
       'update',
       '--memory',
       '8g',
@@ -196,7 +197,7 @@ describe("building a Project's Environment", () => {
       '--driver',
       'docker-container',
       '--driver-opt',
-      'image=moby/buildkit:buildx-stable-1',
+      `image=${DEFAULT_BUILDKIT_IMAGE}`,
     ]);
     expect(spawned).toHaveLength(1);
 
@@ -212,6 +213,35 @@ describe("building a Project's Environment", () => {
     expect(!refused.built && refused.reason).toMatch(/limits of the builder .* could not be set: no such container/);
     expect(broken.spawned).toHaveLength(0);
     expect(log).toContain('could not be set');
+  });
+
+  it('makes a builder again, keeping its cache, when it ran another image than the configured one', async () => {
+    const { docker, execs } = fakeDocker({
+      answer: (args) =>
+        args[0] === 'container' && args[1] === 'inspect'
+          ? { code: 0, stdout: 'moby/buildkit:buildx-stable-1\n' }
+          : undefined,
+    });
+    let log = '';
+    const reply = await buildImageInContainer(
+      await listen(docker),
+      { projectId: 7, dockerfile: DOCKERFILE },
+      (text) => (log += text),
+    );
+    expect(reply.built).toBe(true);
+    const removed = execs.findIndex((args) => args[0] === 'buildx' && args[1] === 'rm' && args[2] === '--keep-state');
+    expect(execs[removed]).toEqual(['buildx', 'rm', '--keep-state', 'devailoop-devailoop_worker-data']);
+    expect(execs.findIndex((args) => args[1] === 'create')).toBeGreaterThan(removed);
+    expect(execs.filter((args) => args[2] === '--bootstrap')).toHaveLength(2);
+
+    const same = fakeDocker({
+      answer: (args) =>
+        args[0] === 'container' && args[1] === 'inspect'
+          ? { code: 0, stdout: `docker.io/${DEFAULT_BUILDKIT_IMAGE}\n` }
+          : undefined,
+    });
+    await buildImageInContainer(await listen(same.docker), { projectId: 7, dockerfile: DOCKERFILE }, () => {});
+    expect(same.execs.some((args) => args[0] === 'buildx' && args[1] === 'rm')).toBe(false);
   });
 
   it('shows the real error when a builder buildx knows cannot start, not the progress before it', async () => {

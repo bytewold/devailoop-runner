@@ -5,7 +5,7 @@ import { retiredAgentImageWarning } from './agent-image';
 import { findDataVolume } from './data-volume';
 import { agentContainerSettings, dockerVersionProblem } from './docker-args';
 import { createKubernetesRunner } from './kubernetes/start';
-import { realCosign } from './self-update';
+import { realCosign, signingRepositoryOf } from './self-update';
 import { builderName, createDockerBackend, createRunner, realDocker } from './docker-backend';
 
 const log = createLogger('runner');
@@ -25,6 +25,8 @@ const limits = container.settings;
 const image = AGENT_BASE_IMAGE;
 const retired = retiredAgentImageWarning(process.env.DEVAILOOP_AGENT_IMAGE);
 if (retired) log.warn(retired);
+const signer = signingRepositoryOf(process.env);
+if ('problem' in signer) log.warn(`${signer.problem}. Self-updates and screenshots are refused until it is fixed`);
 
 if (process.env.DEVAILOOP_RUNNER_BACKEND?.trim().toLowerCase() === 'kubernetes') {
   const kubernetes = await createKubernetesRunner(process.env, limits);

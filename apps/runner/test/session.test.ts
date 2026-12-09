@@ -6,6 +6,7 @@ import {
   bindInstanceInContainer,
   checkLocalLlmInContainer,
   checkSandboxInContainer,
+  runCommandInContainer,
 } from '../src/client';
 import { type Docker, createRunner, removeLeftoverContainers } from '../src/docker-backend';
 
@@ -120,6 +121,72 @@ describe('a session through the runner', () => {
     expect(spawned).toHaveLength(1);
   });
 
+  it('refuses a container runtime without page reading, and one of an unknown kind', async () => {
+    const { docker, spawned } = fakeDocker(ECHO);
+    const address = await listen(docker);
+    const refusedWith = async (target: Record<string, unknown>) => {
+      const process = new ContainerProcess(address, spawnOptions(), undefined, { ...SHOP, ...target });
+      const failure = new Promise<Error>((resolve) => process.once('error', resolve));
+      return (await failure).message;
+    };
+    expect(await refusedWith({ containerRuntime: { kind: 'docker-api' } })).toContain(
+      'containerRuntime needs pageReading',
+    );
+    expect(
+      await refusedWith({ containerRuntime: { kind: 'dagger' }, pageReading: { sites: ['example.com'] } }),
+    ).toContain('containerRuntime: the only kind is "docker-api"');
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('takes pageReading and containerRuntime on a command, with no model endpoint, and checks them as a session does', async () => {
+    const { docker, spawned } = fakeDocker(ECHO);
+    const address = await listen(docker);
+    const command = {
+      cwd: '/data/projects/SHOP/working-copies/SHOP-1',
+      script: 'true',
+      timeoutMs: 5000,
+      project: 'SHOP',
+      allowedDomains: [],
+      denyRead: [],
+    };
+    const failed = async (more: Record<string, unknown>) => {
+      const result = await runCommandInContainer(address, { ...command, ...more }, () => undefined);
+      return result.kind === 'failed' ? result.reason : result.kind;
+    };
+    expect(await failed({ containerRuntime: { kind: 'docker-api' } })).toContain('containerRuntime needs pageReading');
+    expect(await failed({ pageReading: { sites: ['10.0.0.1'] } })).toContain(
+      'pageReading: "10.0.0.1" is not a site name',
+    );
+    // Past the checks: the proxy cannot start for want of an image, which is not a complaint about a model.
+    const reason = await failed({ pageReading: { sites: ['example.com'] } });
+    expect(reason).toContain('the runner could not find its own image');
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('refuses a bad site list, and a page-reading session it cannot make safe, with the reason', async () => {
+    const { docker, spawned } = fakeDocker(ECHO);
+    const address = await listen(docker);
+    const badList = new ContainerProcess(address, spawnOptions(), undefined, {
+      ...SHOP,
+      pageReading: { sites: ['10.0.0.1'] },
+    });
+    const listFailure = new Promise<Error>((resolve) => badList.once('error', resolve));
+    expect((await listFailure).message).toContain('pageReading: "10.0.0.1" is not a site name');
+
+    // This runner has no image of its own to run the proxy in (no `self`).
+    const unsafe = new ContainerProcess(address, spawnOptions(), undefined, {
+      ...SHOP,
+      pageReading: { sites: ['example.com'] },
+    });
+    const failure = new Promise<Error>((resolve) => unsafe.once('error', resolve));
+    const error = (await failure) as Error & { code?: string; reason?: string };
+    expect(error.message).toMatch(
+      /^The runner refused the session: Not configured: the runner could not find its own image/,
+    );
+    expect([error.code, error.reason]).toEqual(['page-reading-unavailable', 'not-configured']);
+    expect(spawned).toHaveLength(0);
+  });
+
   it('drops the script path when the SDK names a JavaScript runtime as the command', async () => {
     const { docker, spawned } = fakeDocker(ECHO);
     const process = new ContainerProcess(
@@ -142,6 +209,7 @@ describe('a session through the runner', () => {
     const exit = exited(process);
     process.stdin.end();
     expect(await exit).toEqual([137, null]);
+    expect(process.outOfMemory).toEqual({ limit: '3g', backend: 'docker' });
     expect(stderr).toContain('ran out of memory');
     expect(stderr).toContain('DEVAILOOP_AGENT_MEMORY');
     const name = spawned[0]!.args[spawned[0]!.args.indexOf('--name') + 1]!;

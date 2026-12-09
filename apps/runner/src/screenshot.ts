@@ -1,4 +1,11 @@
-import { OIDC_ISSUER, type Cosign, isTufFetchFailure, signingIdentityRegexp } from './self-update';
+import {
+  OIDC_ISSUER,
+  type Cosign,
+  isTufFetchFailure,
+  signingIdentityHint,
+  signingIdentityRegexp,
+  signingRepositoryOf,
+} from './self-update';
 import type { ScreenshotReply } from './protocol';
 
 /** The most variants one request may carry: what the brainstorm chat shows (DESIGN_VARIANT_FENCE, 4). */
@@ -21,7 +28,7 @@ const SCREENSHOT_IMAGE =
 
 /**
  * The image to pull: `DEVAILOOP_SCREENSHOT_IMAGE` when set, otherwise the one published with this runner's own
- * version (`DEVAILOOP_VERSION`) under the owner of the runner's own image (`ownOwner`, as its self-update takes it), else `DEVAILOOP_IMAGE_OWNER`, else rbfarrugia. Null, with
+ * version (`DEVAILOOP_VERSION`) under the owner of the runner's own image (`ownOwner`, as its self-update takes it), else `DEVAILOOP_IMAGE_OWNER`, else bytewold. Null, with
  * the reason, when there is none or it is not one this runner may pull: the name never comes from the worker.
  */
 export function screenshotImageOf(
@@ -30,7 +37,7 @@ export function screenshotImageOf(
 ): { image: string } | { problem: string } {
   const given = env.DEVAILOOP_SCREENSHOT_IMAGE?.trim();
   const version = env.DEVAILOOP_VERSION?.trim();
-  const owner = (ownOwner || env.DEVAILOOP_IMAGE_OWNER?.trim() || 'rbfarrugia').toLowerCase();
+  const owner = (ownOwner || env.DEVAILOOP_IMAGE_OWNER?.trim() || 'bytewold').toLowerCase();
   const image =
     given || (version && /^\d+\.\d+\.\d+$/.test(version) ? `ghcr.io/${owner}/devailoop-screenshot:${version}` : '');
   if (!image)
@@ -125,14 +132,17 @@ const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /**
  * Checks the keyless signature of the screenshot image, as the runner's own update does: made by the `images.yml`
- * workflow of the image's owner, for a runner-v tag. Gives the digest the signature is on, which is what must be
+ * workflow of the image's owner and the signing repository (`DEVAILOOP_SIGNING_REPOSITORY` in `env`), for a runner-v tag. Gives the digest the signature is on, which is what must be
  * pulled (the tag may move after the check), or why the signature is not good.
  */
 export async function verifyScreenshotImage(
   cosign: Cosign,
   trustedRoot: string,
   image: string,
+  env: Record<string, string | undefined>,
 ): Promise<{ digest: string } | { problem: string }> {
+  const signer = signingRepositoryOf(env);
+  if ('problem' in signer) return signer;
   const owner = /^ghcr\.io\/([^/]+)\//.exec(image)?.[1];
   if (!owner) return { problem: `${image} has no owner to check the signature against` };
   const verify = (extra: string[]) =>
@@ -142,14 +152,14 @@ export async function verifyScreenshotImage(
       '--certificate-oidc-issuer',
       OIDC_ISSUER,
       '--certificate-identity-regexp',
-      signingIdentityRegexp(owner),
+      signingIdentityRegexp(owner, signer.repository),
       image,
     ]);
   let checked = await verify([]);
   if (checked.code !== 0 && isTufFetchFailure(checked.stderr)) checked = await verify(['--trusted-root', trustedRoot]);
   if (checked.code !== 0)
     return {
-      problem: `the signature of ${image} could not be verified: ${checked.stderr.trim().split('\n')[0] || `cosign exited with ${checked.code}`}`,
+      problem: `the signature of ${image} could not be verified: ${checked.stderr.trim().split('\n')[0] || `cosign exited with ${checked.code}`}. ${signingIdentityHint(owner, signer.repository)}`,
     };
   let digest: unknown;
   try {

@@ -136,12 +136,12 @@ podLabels: {}
 runner:
   enabled: false
   # The published runner, at the version and digest the server recommends (as deploy/worker/compose.yaml pins it;
-  # a test keeps them equal). Needs a runner release with the Kubernetes backend (0.5.0 or later; the chart refuses an older
+  # a test keeps them equal). Needs a runner release with buildctl (0.6.0 or later; the chart refuses an older
   # tag): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
   image:
-    repository: ghcr.io/rbfarrugia/devailoop-runner
-    tag: "0.5.0"
-    digest: sha256:5f782819bdab5e0daf663d15c8ea277cfe39a135b214d806281c9d6bb607e000
+    repository: ghcr.io/bytewold/devailoop-runner
+    tag: "0.7.0"
+    digest: sha256:09426f0a663eaed3b690fa7f3ec07d2b043cd941db9aac9e569415cda0937eac
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.

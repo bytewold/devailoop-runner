@@ -1,10 +1,11 @@
 {
   "name": "@devailoop/runner-shared",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./egress": "./src/egress/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

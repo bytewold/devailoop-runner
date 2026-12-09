@@ -5,7 +5,7 @@ import { type EngineProfile, profileOf } from './engines';
 import { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
 
 export { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem };
-import { OLLAMA_PS_MARKER } from './protocol';
+import { CONTAINER_RUNTIME_SOCKET_DIR, OLLAMA_PS_MARKER, containerRuntimeSandboxNetwork } from './protocol';
 
 /** Every container the runner starts carries this label, so leftovers can be found and removed. */
 export const SESSION_LABEL = 'devailoop.session';
@@ -38,8 +38,10 @@ export const SANDBOX_TMPDIR = '/var/lib/devailoop-sandbox';
  * the worker cannot widen it.
  */
 export interface AgentContainerSettings {
-  /** Memory, and with it swap, in Docker's size format (`8g`). A process that passes it is killed. */
+  /** Memory, and with it swap, in Docker's size format (`3g`). A process that passes it is killed. */
   memory: string;
+  /** The same for the Environment builder: 8g, unless `DEVAILOOP_AGENT_MEMORY` is set, which it then follows. */
+  buildMemory: string;
   /** How many processes and threads a container may have. */
   pids: number;
   /** The container's weight against others when CPUs are contended; nothing is slowed on an idle machine. */
@@ -58,11 +60,16 @@ export interface AgentContainerSettings {
   buildkitImage: string;
 }
 
-/** What `docker buildx create` runs in the builder's container, unless DEVAILOOP_BUILDKIT_IMAGE says otherwise. */
-export const DEFAULT_BUILDKIT_IMAGE = 'moby/buildkit:buildx-stable-1';
+/**
+ * What `docker buildx create` runs in the builder's container, unless DEVAILOOP_BUILDKIT_IMAGE says otherwise: the
+ * BuildKit that the runner image's `buildctl` comes from (apps/runner/Dockerfile, BUILDKIT_VERSION; a test keeps them equal).
+ */
+export const DEFAULT_BUILDKIT_IMAGE =
+  'moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c';
 
 export const DEFAULT_CONTAINER_SETTINGS: AgentContainerSettings = {
-  memory: '8g',
+  memory: '3g',
+  buildMemory: '8g',
   pids: 4096,
   cpuShares: 512,
   seccomp: 'devailoop',
@@ -84,6 +91,7 @@ export function agentContainerSettings(
     if (!/^[1-9][0-9]*[bkmg]$/i.test(memory))
       return { problem: `DEVAILOOP_AGENT_MEMORY is "${memory}". It must be a size such as 8g or 512m.` };
     settings.memory = memory.toLowerCase();
+    settings.buildMemory = settings.memory;
   }
   const pids = value('DEVAILOOP_AGENT_PIDS');
   if (pids !== undefined) {
@@ -227,9 +235,26 @@ export function dockerVersionProblem(version: string): string | null {
 }
 
 /**
+ * Variables that the `docker` client itself reads, so that giving it their values in its environment would redirect the
+ * client, not only the container (`DOCKER_HOST=tcp://container-runtime:2375` made `docker run` look the sidecar's name up on
+ * the host; `DOCKER_CONFIG` would take the runner's own configuration away). They are given on the command line instead; none
+ * is a secret. `realDocker.spawn` leaves them out of the client's environment.
+ */
+export const DOCKER_CLIENT_ENV = ['DOCKER_HOST', 'DOCKER_CONFIG'];
+
+/** `--env` for each variable of a session, by name so values stay off the command line, except those the docker client reads. */
+export const envOptions = (env: Record<string, string>): string[] =>
+  Object.keys(env).flatMap((name) => ['--env', DOCKER_CLIENT_ENV.includes(name) ? `${name}=${env[name]}` : name]);
+
+/** The mount of the container runtime's socket directory: read-only, so that nothing in the session can write or replace the socket. */
+export const runtimeSocketOptions = (volume: string | undefined): string[] =>
+  volume ? ['--mount', `type=volume,source=${volume},target=${CONTAINER_RUNTIME_SOCKET_DIR},readonly`] : [];
+
+/**
  * The `docker run` for one session: The engine's program in the Agent's image, talking over stdio. The
- * environment is passed by name only, so its values come from the docker command's own
- * environment and never show on a command line.
+ * environment is passed by name, so its values come from the docker command's own environment and stay off the
+ * command line, except the variables the docker client reads itself (`DOCKER_CLIENT_ENV`, no secrets), which
+ * `envOptions` gives with their values.
  */
 export function sessionRunArgs(input: {
   limits?: AgentContainerSettings;
@@ -245,6 +270,10 @@ export function sessionRunArgs(input: {
   profile?: EngineProfile;
   /** The working directory is mounted read-only (a code review). */
   readOnly?: boolean;
+  /** A page-reading session: the network it runs on, whose only other member is its egress proxy. */
+  pageReading?: PageReadingNetwork;
+  /** A container runtime's bridge socket (protocol 9): its volume, mounted read-only. */
+  runtimeSocket?: string;
 }): string[] {
   return [
     'run',
@@ -252,10 +281,12 @@ export function sessionRunArgs(input: {
     '--name',
     input.name,
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
+    ...(input.pageReading ? pageReadingNetworkOptions(input.pageReading) : []),
     ...sessionDataOptions(input.dataVolume, input.project, input.cwd, input.profile, input.readOnly),
+    ...runtimeSocketOptions(input.runtimeSocket),
     '--workdir',
     input.cwd,
-    ...Object.keys(input.env).flatMap((name) => ['--env', name]),
+    ...envOptions(input.env),
     input.image,
     (input.profile ?? profileOf()).program,
     ...input.args,
@@ -274,24 +305,30 @@ export function commandSandboxSettings(input: {
   cwd: string;
   allowedDomains: string[];
   denyRead: string[];
-  /** Only for the new engine's commands: paths that may not be changed inside what is writable. */
+  /** Only for `engine-exec`: paths that may not be changed inside what is writable. */
   denyWrite?: string[];
-  /** Only for the new engine's commands: nothing may be changed. */
+  /** Only for `engine-exec`: nothing may be changed. */
   readOnly?: boolean;
+  /** The command has a container runtime (protocol 9): its bridge's socket is let through. */
+  containerRuntime?: boolean;
 }): string {
   // A working directory denied whole (a code review's) is not offered as writable, as without the runner:
   // offered and then denied, `srt` makes its placeholders for absent files (`.bashrc`) inside the read-only
   // bind of it, which bubblewrap cannot create, so no command starts.
   const cwdDenied = (input.denyWrite ?? []).includes(input.cwd);
-  return srtSettings(input.allowedDomains, {
-    denyRead: [claudeConfigOf(DATA_DIR, input.project), ...input.denyRead],
-    allowWrite: input.readOnly ? [] : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied ? [] : [input.cwd])],
-    denyWrite: input.denyWrite ?? [],
-    // Only for the new engine's commands (`readOnly` is set): the worker hides the whole data directory, and
-    // `srt` puts an empty directory over it, so what the session may read is given back, read-only ones too.
-    // The worker's own `allowRead` is never used.
-    ...(input.readOnly === undefined ? {} : { allowRead: [agentHomeOf(DATA_DIR, input.project), input.cwd] }),
-  });
+  return srtSettings(
+    input.allowedDomains,
+    {
+      denyRead: [claudeConfigOf(DATA_DIR, input.project), ...input.denyRead],
+      allowWrite: input.readOnly ? [] : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied ? [] : [input.cwd])],
+      denyWrite: input.denyWrite ?? [],
+      // Only for `engine-exec` (`readOnly` is set): the worker hides the whole data directory, and
+      // `srt` puts an empty directory over it, so what the session may read is given back, read-only ones too.
+      // The worker's own `allowRead` is never used.
+      ...(input.readOnly === undefined ? {} : { allowRead: [agentHomeOf(DATA_DIR, input.project), input.cwd] }),
+    },
+    input.containerRuntime ? containerRuntimeSandboxNetwork() : undefined,
+  );
 }
 
 /**
@@ -301,15 +338,16 @@ export function commandSandboxSettings(input: {
 function srtSettings(
   allowedDomains: string[],
   filesystem: { denyRead: string[]; allowWrite: string[]; denyWrite: string[]; allowRead?: string[] },
+  unixSockets?: { allowAllUnixSockets: boolean; allowUnixSockets: string[] },
 ): string {
-  return JSON.stringify({ network: { allowedDomains, deniedDomains: [] }, filesystem });
+  return JSON.stringify({ network: { allowedDomains, deniedDomains: [], ...unixSockets }, filesystem });
 }
 
 /** The settings of the sandbox check's command: the same shape as a session's, with no network and no paths. */
 export const sandboxCheckSettings = (): string => srtSettings([], { denyRead: [], allowWrite: [], denyWrite: [] });
 
 /**
- * The `docker run` for a Project's command (its Test command): `srt` runs the script in the
+ * The `docker run` for a Project's command (its Test command, or a git command): `srt` runs the script in the
  * Project's image with a session's mounts and sandbox settings, and no variable of the worker's,
  * so no credential. Nothing is read from stdin.
  */
@@ -324,16 +362,22 @@ export function commandRunArgs(input: {
   script: string;
   allowedDomains: string[];
   denyRead: string[];
-  denyWrite?: string[];
-  readOnly?: boolean;
+  /** A command behind the egress proxy (protocol 8): the network it runs on, and the variables that name the proxy and the sidecar (by name only). */
+  pageReading?: PageReadingNetwork;
+  env?: Record<string, string>;
+  /** The container runtime's bridge socket (protocol 9): its volume, mounted read-only, and the sandbox lets the socket through. */
+  runtimeSocket?: string;
 }): string[] {
-  const settings = commandSandboxSettings(input);
+  const settings = commandSandboxSettings({ ...input, containerRuntime: input.runtimeSocket !== undefined });
   return [
     'run',
     '--name',
     input.name,
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
-    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, undefined, input.readOnly),
+    ...(input.pageReading ? pageReadingNetworkOptions(input.pageReading) : []),
+    ...envOptions(input.env ?? {}),
+    ...sessionDataOptions(input.dataVolume, input.project, input.cwd),
+    ...runtimeSocketOptions(input.runtimeSocket),
     '--workdir',
     input.cwd,
     '--entrypoint',
@@ -543,5 +587,145 @@ export function localLlmCheckArgs(input: {
     'sh',
     url,
     body,
+  ];
+}
+
+/** The port the egress proxy listens on, on the internal network. */
+export const EGRESS_PROXY_PORT = 3128;
+
+/** Marks the Docker network of a page-reading session, which the runner removes with the session and sweeps when it starts. */
+export const EGRESS_NETWORK_LABEL = 'devailoop.egress-network';
+
+/** What a page-reading session's container, and its self-test, are given of the network: one place, so the test sees what the session does. */
+export interface PageReadingNetwork {
+  /** The internal Docker network; the proxy is its only other member. */
+  network: string;
+  /** The proxy's address on it, `host:port`. */
+  proxy: string;
+}
+
+/** The container options that put a container on the session's network. */
+export const pageReadingNetworkOptions = (net: PageReadingNetwork): string[] => ['--network', net.network];
+
+/** The proxy variables of a page-reading session's container: its one way out. Local addresses are not sent through it. */
+export function pageReadingProxyEnv(net: PageReadingNetwork): Record<string, string> {
+  const url = `http://${net.proxy}`;
+  return {
+    HTTPS_PROXY: url,
+    HTTP_PROXY: url,
+    https_proxy: url,
+    http_proxy: url,
+    NO_PROXY: 'localhost,127.0.0.1,::1',
+    no_proxy: 'localhost,127.0.0.1,::1',
+  };
+}
+
+const egressLabels = (owner: string, instance: string | undefined, session: string) => [
+  '--label',
+  `${OWNER_LABEL}=${owner}`,
+  '--label',
+  `${EGRESS_NETWORK_LABEL}=${session}`,
+  ...instanceLabel(instance),
+];
+
+/** `docker network create` for a session's internal network: no route out, so the proxy is the only way. */
+export function egressNetworkCreateArgs(input: { name: string; owner: string; instance?: string }): string[] {
+  return ['network', 'create', '--internal', ...egressLabels(input.owner, input.instance, input.name), input.name];
+}
+
+/** What a container of the runner's own image needs to run a program of it, as nobody and with nothing: shared by the proxy and the probe. */
+const egressContainerOptions = (input: {
+  name: string;
+  network: string;
+  owner: string;
+  instance?: string;
+}): string[] => [
+  '--name',
+  input.name,
+  '--network',
+  input.network,
+  '--user',
+  'node',
+  '--read-only',
+  '--cap-drop',
+  'ALL',
+  '--security-opt',
+  'no-new-privileges',
+  '--memory',
+  '128m',
+  '--memory-swap',
+  '128m',
+  '--pids-limit',
+  '64',
+  '--label',
+  `${SESSION_LABEL}=1`,
+  ...egressLabels(input.owner, input.instance, input.network),
+];
+
+/**
+ * The `docker run` of a session's egress proxy, from the runner's own image (named by id): attached, so its log lines
+ * are its output. It is on the internal network alone and listens only there (`auto`); the runner connects it to the
+ * way out afterwards. The settings are passed by name (see `egressProxyEnv`). `host.docker.internal` is for a Local LLM.
+ */
+export function egressProxyRunArgs(input: {
+  name: string;
+  network: string;
+  image: string;
+  owner: string;
+  instance?: string;
+}): string[] {
+  return [
+    'run',
+    ...egressContainerOptions(input),
+    '--add-host',
+    'host.docker.internal:host-gateway',
+    ...Object.keys(egressProxyEnv({ session: '', sites: [] })).flatMap((name) => ['--env', name]),
+    '--entrypoint',
+    'node',
+    input.image,
+    '/app/dist/egress-proxy.js',
+  ];
+}
+
+const modelSetting = (model: { host: string; port: number } | undefined) =>
+  model ? `${model.host}:${model.port}` : '';
+
+/** The proxy's settings: session, site list and model endpoint (empty when there is none). */
+export const egressProxyEnv = (input: {
+  session: string;
+  sites: string[];
+  model?: { host: string; port: number };
+}): Record<string, string> => ({
+  DEVAILOOP_EGRESS_SESSION: input.session,
+  DEVAILOOP_EGRESS_SITES: JSON.stringify(input.sites),
+  DEVAILOOP_EGRESS_MODEL: modelSetting(input.model),
+  DEVAILOOP_EGRESS_LISTEN: `auto:${EGRESS_PROXY_PORT}`,
+});
+
+/** The `docker run` of the self-test: the runner's image on the session's network, built with the session's own network options. */
+export function egressProbeRunArgs(input: {
+  name: string;
+  net: PageReadingNetwork;
+  image: string;
+  owner: string;
+  instance?: string;
+  model?: { host: string; port: number };
+}): string[] {
+  const options = egressContainerOptions({ ...input, network: input.net.network });
+  // The network is the session's own options, not a copy of them.
+  const at = options.indexOf('--network');
+  options.splice(at, 2, ...pageReadingNetworkOptions(input.net));
+  return [
+    'run',
+    '--rm',
+    ...options,
+    '--env',
+    `DEVAILOOP_EGRESS_PROXY=${input.net.proxy}`,
+    '--env',
+    `DEVAILOOP_EGRESS_MODEL=${modelSetting(input.model)}`,
+    '--entrypoint',
+    'node',
+    input.image,
+    '/app/dist/egress-probe.js',
   ];
 }

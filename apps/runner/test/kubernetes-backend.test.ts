@@ -1,6 +1,7 @@
 import type { V1Pod, V1Secret } from '@kubernetes/client-node';
 import type { Readable, Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import type { ContainerRuntimeSettings } from '../src/container-runtime';
 import type { RunEvents } from '../src/backend';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import type { KubernetesImages } from '../src/kubernetes-images';
@@ -17,9 +18,24 @@ const settings: PodSettings = {
   limits: DEFAULT_CONTAINER_SETTINGS,
 };
 
+const runtimeSettings: ContainerRuntimeSettings = {
+  image: 'docker:27-dind-rootless',
+  mode: 'rootless',
+  memory: '4g',
+  pids: 2048,
+  sessions: 4,
+  disk: '20g',
+};
+
 /** Whether labels match a selector of `key=value` pairs, as the API server decides it. */
 const selects = (selector: string, labels: Record<string, string> = {}) =>
-  selector.split(',').every((pair) => labels[pair.split('=')[0]!] === pair.split('=')[1]);
+  // Commas inside parentheses belong to an `in (a,b)` set.
+  (selector.match(/[^,(]+(\([^)]*\))?/g) ?? []).every((term) => {
+    const set = /^\s*([^\s=]+)\s+in\s+\(([^)]*)\)\s*$/.exec(term);
+    if (set) return set[2]!.split(',').includes(labels[set[1]!] ?? '\0');
+    const [key, value] = term.split('=');
+    return labels[key!.trim()] === value!.trim();
+  });
 
 /** A cluster in memory: pods that are created, start at once, and end when the test says. */
 function fakeApi(over: Partial<KubeApi> = {}) {
@@ -143,6 +159,26 @@ describe('the Kubernetes backend', () => {
     expect(backendOf(fakeApi()).kind).toBe('kubernetes');
   });
 
+  it.each([
+    ['the operator has not enabled it', undefined, 'not-enabled'],
+    ['is off', { off: 'DEVAILOOP_CONTAINER_RUNTIME_IMAGE is not set' }, 'not-enabled'],
+    ['is privileged', { settings: { ...runtimeSettings, mode: 'privileged' as const } }, 'not-supported'],
+  ])('refuses a container runtime when %s, and makes no pod', async (_why, containerRuntime, reason) => {
+    const cluster = fakeApi();
+    const error = vi.fn();
+    backendOf(cluster, undefined, { containerRuntime }).runSession(
+      { ...spec, pageReading: { sites: [] }, containerRuntime: { kind: 'docker-api' } },
+      { ...recorder().events, error },
+    );
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('container runtime'), {
+        code: 'container-runtime-unavailable',
+        reason,
+      }),
+    );
+    expect(cluster.pods.size).toBe(0);
+  });
+
   it('runs a session as a pod with its environment in a Secret, passing stdio and the exit', async () => {
     const cluster = fakeApi();
     const run = recorder();
@@ -180,7 +216,7 @@ describe('the Kubernetes backend', () => {
     cluster.status.set(container.name, { started: true, terminated: { exitCode: 137, signal: 9, oomKilled: true } });
     cluster.attached.get(container.name)!.end();
     expect(await run.done).toEqual({ code: 137, signal: null, outOfMemory: true });
-    expect(run.err()).toContain('ran out of memory at its limit of 8g');
+    expect(run.err()).toContain('ran out of memory at its limit of 3g');
   });
 
   it('deletes the pod and its Secret when the connection drops (the server removes the container)', async () => {
@@ -225,6 +261,25 @@ describe('the Kubernetes backend', () => {
     expect(exits).toHaveBeenCalledTimes(1);
     expect(cluster.pods.size).toBe(0);
   });
+
+  it.each([{ pageReading: { sites: ['example.com'] } }, { containerRuntime: { kind: 'docker-api' as const } }])(
+    'refuses a command with pageReading or a container runtime, with the coded refusal, and makes no pod',
+    async (more) => {
+      const cluster = fakeApi();
+      const run = recorder();
+      const error = vi.fn();
+      backendOf(cluster).runCommand(
+        { project: 'SHOP', cwd: spec.cwd, script: 'true', allowedDomains: [], denyRead: [], ...more },
+        { ...run.events, error },
+      );
+      await vi.waitFor(() => expect(error).toHaveBeenCalled());
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('container runtime is not available'), {
+        code: 'container-runtime-unavailable',
+        reason: 'not-supported',
+      });
+      expect(cluster.pods.size).toBe(0);
+    },
+  );
 
   it('reports one exit when the removal comes during the image lookup', async () => {
     const cluster = fakeApi();
@@ -372,6 +427,79 @@ describe('the Kubernetes backend', () => {
     cluster.status.delete(lease.name);
     await vi.waitFor(() => expect(ended).toHaveBeenCalled(), { timeout: 4000 });
   });
+
+  /** An engine pod whose cgroup count of kills is `kills.count` (null: unreadable), and whose commands exit as `exitCode` says. */
+  const memoryPod = (kills: { count: number | null }, exitCode: number, onCommand: () => void) =>
+    fakeApi({
+      exec: async (_pod, command, io) => {
+        if (command.includes('/sys/fs/cgroup/memory.events')) {
+          if (kills.count !== null) io.stdout.write(Buffer.from(`low 0\noom_kill ${kills.count}\n`));
+          return { exit: Promise.resolve(kills.count === null ? 1 : 0), close: () => {} };
+        }
+        if (command[2]?.includes('kill -KILL')) return { exit: Promise.resolve(0), close: () => {} };
+        onCommand();
+        return { exit: Promise.resolve(exitCode), close: () => {} };
+      },
+    });
+  const engineSpec = {
+    project: 'SHOP',
+    cwd: spec.cwd,
+    script: 'make',
+    allowedDomains: [],
+    denyRead: [],
+    denyWrite: [],
+    readOnly: false,
+  };
+
+  it('tells a command of the new engine as out of memory when the pod’s count of kills rose', async () => {
+    const kills = { count: 3 as number | null };
+    const cluster = memoryPod(kills, 2, () => void (kills.count = 4));
+    const lease = await backendOf(cluster).startEngineContainer(
+      { project: 'SHOP', cwd: spec.cwd, readOnly: false },
+      new AbortController().signal,
+      () => {},
+    );
+    if (!lease || 'problem' in lease) throw new Error('no pod');
+    const run = recorder();
+    lease.exec(engineSpec, run.events);
+    expect(await run.done).toEqual({ code: 2, signal: null, outOfMemory: true });
+  });
+
+  it('reports a failed command as it is when the count did not rise', async () => {
+    const cluster = memoryPod({ count: 3 }, 2, () => {});
+    const lease = await backendOf(cluster).startEngineContainer(
+      { project: 'SHOP', cwd: spec.cwd, readOnly: false },
+      new AbortController().signal,
+      () => {},
+    );
+    if (!lease || 'problem' in lease) throw new Error('no pod');
+    const run = recorder();
+    lease.exec(engineSpec, run.events);
+    expect(await run.done).toEqual({ code: 2, signal: null, outOfMemory: false });
+  });
+
+  it('tells the command and the lease when the kubelet says the whole pod was killed for memory', async () => {
+    const kills = { count: 3 as number | null };
+    const cluster = memoryPod(kills, 137, () => {
+      kills.count = null;
+      for (const name of cluster.status.keys())
+        cluster.status.set(name, {
+          started: true,
+          terminated: { exitCode: 137, signal: null, oomKilled: true },
+        });
+    });
+    const ended = vi.fn();
+    const lease = await backendOf(cluster).startEngineContainer(
+      { project: 'SHOP', cwd: spec.cwd, readOnly: false },
+      new AbortController().signal,
+      ended,
+    );
+    if (!lease || 'problem' in lease) throw new Error('no pod');
+    const run = recorder();
+    lease.exec(engineSpec, run.events);
+    expect(await run.done).toEqual({ code: 137, signal: null, outOfMemory: true, containerEnded: true });
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledWith({ outOfMemory: true }), { timeout: 4000 });
+  }, 15_000);
 
   it('removes the engine pod when the worker goes away', async () => {
     const cluster = fakeApi();
@@ -673,6 +801,364 @@ describe('the Kubernetes backend', () => {
       await vi.waitFor(() => expect(cluster.pods.size).toBe(1));
       expect(await backend.busyReason()).toMatch(/screenshot pod/);
       expect((await backend.removeLeftovers()).containers).toBe(1);
+      expect(cluster.pods.size).toBe(0);
+    });
+  });
+
+  describe('page reading', () => {
+    const pageSpec = { ...spec, pageReading: { sites: ['example.com'] } };
+    interface Hooks {
+      /** What the proxy pod's log does; the first call is the first time the log is followed. */
+      proxyLog?: (out: Writable, pod: string, call: number) => Promise<void>;
+      /** Whether the self-test pod ends at once (it does by default). */
+      probeEnds?: boolean;
+      /** Held while the self-test pod's log is read. */
+      probeLog?: () => Promise<void>;
+    }
+    const listening = '{"event":"listening","session":"s","address":"10.1.2.3:3128"}\n';
+    const withProxy = (
+      probe: string,
+      extra: Partial<Parameters<typeof createKubernetesBackend>[0]> = {},
+      hooks: Hooks = {},
+    ) => {
+      const cluster = fakeApi();
+      const created: V1Pod[] = [];
+      const base = cluster.api.createPod;
+      cluster.api.createPod = async (pod) => {
+        await base(pod);
+        created.push(pod);
+        // The self-test pod runs to its end at once.
+        if (pod.metadata!.name!.includes('-probe-') && hooks.probeEnds !== false)
+          cluster.status.set(pod.metadata!.name!, {
+            started: true,
+            terminated: { exitCode: 0, signal: null, oomKilled: false },
+          });
+      };
+      let calls = 0;
+      cluster.api.logs = async (pod, out) => {
+        if (pod.includes('-proxy-')) {
+          if (hooks.proxyLog) return hooks.proxyLog(out, pod, calls++);
+          out.write(Buffer.from(listening));
+          // The proxy runs until it is deleted.
+          await vi.waitFor(() => expect(cluster.pods.has(pod)).toBe(false), { timeout: 5000 });
+        } else {
+          await hooks.probeLog?.();
+          out.write(Buffer.from(probe));
+        }
+      };
+      const backend = backendOf(cluster, undefined, { egressProxyImage: 'runner:1', ...extra });
+      return { cluster, backend, created };
+    };
+    const gone = (cluster: ReturnType<typeof fakeApi>, name: string) => {
+      cluster.pods.delete(name);
+      cluster.status.delete(name);
+    };
+    const proxyOf = (cluster: ReturnType<typeof fakeApi>) =>
+      [...cluster.pods.keys()].find((name) => name.includes('-proxy-'))!;
+    const refusalOf = (backend: ReturnType<typeof backendOf>) =>
+      new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+        backend.runSession(pageSpec, {
+          ...recorder().events,
+          error: (message, refusal) => resolve({ message, refusal }),
+        }),
+      );
+
+    it("runs the proxy in a pod of its own, self-tests the session pod's network, then starts the session on it", async () => {
+      const { cluster, backend } = withProxy('{"failures":[]}\n');
+      const run = recorder();
+      const container = backend.runSession(pageSpec, run.events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+
+      const labelOf = (name: string) => cluster.pods.get(name)!.metadata!.labels!['devailoop.session'];
+      const proxy = [...cluster.pods.keys()].find((name) => name.includes('-proxy-'))!;
+      expect(labelOf(proxy)).toBe('page-reading-proxy');
+      expect(cluster.pods.get(proxy)!.spec!.containers[0]!.image).toBe('runner:1');
+      expect(labelOf(container.name)).toBe('page-reading');
+      // The self-test pod was made with the session's labels, then removed.
+      expect([...cluster.pods.keys()].some((name) => name.includes('-probe-'))).toBe(false);
+      expect(cluster.secrets.get(container.name)?.stringData).toMatchObject({
+        ANTHROPIC_API_KEY: 'sk-ant-secret',
+        HTTPS_PROXY: 'http://10.1.2.3:3128',
+      });
+      // Everything of the runner's is found by its selectors: the session, its proxy.
+      expect(await backend.busyReason()).toMatch(/still running/);
+
+      cluster.status.set(container.name, {
+        started: true,
+        terminated: { exitCode: 0, signal: null, oomKilled: false },
+      });
+      cluster.attached.get(container.name)!.end();
+      expect(await run.done).toMatchObject({ code: 0 });
+      expect(cluster.pods.size).toBe(0);
+    });
+
+    it('gives a session that asked for a container runtime a native sidecar in its own pod, and the variables', async () => {
+      const { cluster, backend } = withProxy('{"failures":[]}\n', {
+        containerRuntime: { settings: runtimeSettings },
+      });
+      const run = recorder();
+      const container = backend.runSession({ ...pageSpec, containerRuntime: { kind: 'docker-api' } }, run.events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+
+      const pod = cluster.pods.get(container.name)!.spec!;
+      expect(pod.hostAliases).toEqual([{ ip: '127.0.0.1', hostnames: ['container-runtime'] }]);
+      const sidecar = pod.initContainers!.find((c) => c.name === 'container-runtime')!;
+      expect(sidecar).toMatchObject({
+        image: 'docker:27-dind-rootless',
+        restartPolicy: 'Always',
+        securityContext: { capabilities: { drop: ['ALL'] } },
+      });
+      expect(sidecar.securityContext?.privileged).toBeUndefined();
+      // No variable of the worker's: only the proxy's and the Docker daemon's own.
+      expect(sidecar.env!.map((e) => e.name).sort()).toEqual(
+        ['DOCKER_TLS_CERTDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'].sort(),
+      );
+      expect(sidecar.envFrom).toBeUndefined();
+      // The working copy is mounted, each protected path laid over it read-only, and the data-root is a capped emptyDir.
+      const mounts = sidecar.volumeMounts!;
+      expect(mounts.find((m) => m.mountPath === spec.cwd)).toMatchObject({ name: 'data' });
+      const overlay = mounts.find((m) => m.mountPath === `${spec.cwd}/.claude/hooks`);
+      expect(overlay).toMatchObject({ readOnly: true });
+      expect(pod.volumes).toContainEqual({ name: 'runtime-data', emptyDir: { sizeLimit: '20Gi' } });
+      expect(pod.initContainers!.some((c) => c.name === 'protected-paths')).toBe(true);
+      expect(cluster.secrets.get(container.name)?.stringData).toMatchObject({
+        DOCKER_HOST: 'unix:///run/devailoop-runtime/docker.sock',
+        TESTCONTAINERS_RYUK_DISABLED: 'true',
+      });
+      expect(cluster.secrets.get(container.name)?.stringData).not.toHaveProperty('TESTCONTAINERS_HOST_OVERRIDE');
+      // The bridge: socat from the runner's image, hard-wired to the sidecar, as nobody, with nothing but the socket's volume.
+      const bridge = pod.initContainers!.find((c) => c.name === 'runtime-bridge')!;
+      expect(bridge).toMatchObject({
+        image: 'runner:1',
+        restartPolicy: 'Always',
+        command: [
+          'socat',
+          '-t',
+          '86400',
+          'UNIX-LISTEN:/run/devailoop-runtime/docker.sock,fork,mode=0666',
+          'TCP:container-runtime:2375',
+        ],
+        securityContext: {
+          runAsNonRoot: true,
+          runAsUser: 65534,
+          runAsGroup: 65534,
+          allowPrivilegeEscalation: false,
+          readOnlyRootFilesystem: true,
+          capabilities: { drop: ['ALL'] },
+        },
+        volumeMounts: [{ name: 'runtime-socket', mountPath: '/run/devailoop-runtime' }],
+      });
+      expect(bridge.env).toBeUndefined();
+      expect(bridge.envFrom).toBeUndefined();
+      // The agent's own container mounts the socket's directory read-only, so it cannot write or replace the socket.
+      expect(pod.containers).toHaveLength(1);
+      expect(pod.containers![0]!.volumeMounts).toContainEqual({
+        name: 'runtime-socket',
+        mountPath: '/run/devailoop-runtime',
+        readOnly: true,
+      });
+    });
+
+    it.each([
+      [
+        'an image that cannot be pulled',
+        [{ name: 'container-runtime', restarts: 0, waiting: { reason: 'ImagePullBackOff', message: 'no such image' } }],
+        'ImagePullBackOff',
+      ],
+      [
+        'a sidecar that was restarted (a failed postStart)',
+        [{ name: 'container-runtime', restarts: 1, waiting: { reason: 'CrashLoopBackOff', message: '' } }],
+        'ended before it was ready',
+      ],
+      [
+        'a step that failed',
+        [{ name: 'protected-paths', restarts: 0, terminated: { exitCode: 1 } }],
+        'failed (exit 1)',
+      ],
+      [
+        'a sidecar that never gets ready',
+        [{ name: 'container-runtime', restarts: 0, waiting: { reason: 'PodInitializing', message: '' } }],
+        'did not become ready in time',
+      ],
+    ])('refuses the container runtime, and removes the pod, for %s', async (_why, init, text) => {
+      const { cluster, backend } = withProxy(
+        '{"failures":[]}\n',
+        { containerRuntime: { settings: runtimeSettings }, runtimeStartMs: 20 },
+        {},
+      );
+      const create = cluster.api.createPod;
+      cluster.api.createPod = async (pod) => {
+        await create(pod);
+        if (pod.metadata!.labels!['devailoop.session'] === 'page-reading' && !pod.metadata!.name!.includes('-probe-'))
+          cluster.status.set(pod.metadata!.name!, { started: false, init });
+      };
+      const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+        backend.runSession(
+          { ...pageSpec, containerRuntime: { kind: 'docker-api' } },
+          { ...recorder().events, error: (message, refusal) => resolve({ message, refusal }) },
+        ),
+      );
+      expect(result.message).toContain(text);
+      expect(result.refusal).toEqual({ code: 'container-runtime-unavailable', reason: 'failed' });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+      expect(cluster.secrets.size).toBe(0);
+    });
+
+    it('refuses the session, and removes its pods, when the self-test finds the network open', async () => {
+      const failure = { reason: 'check-failed', detail: 'a direct connection to 1.1.1.1:443 succeeded' };
+      const { cluster, backend } = withProxy(`${JSON.stringify({ failures: [failure] })}\n`);
+      const errors: { message: string; refusal?: unknown }[] = [];
+      const done = new Promise<void>((resolve) =>
+        backend.runSession(pageSpec, {
+          ...recorder().events,
+          error: (message, refusal) => {
+            errors.push({ message, refusal });
+            resolve();
+          },
+        }),
+      );
+      await done;
+      expect(errors[0]!.message).toMatch(/^Network check failed: a direct connection to 1\.1\.1\.1:443 succeeded/);
+      expect(errors[0]!.refusal).toEqual({ code: 'page-reading-unavailable', reason: 'check-failed' });
+      expect(cluster.pods.size).toBe(0);
+      expect(cluster.attached.size).toBe(0);
+    });
+
+    it('refuses as not configured without an image to run the proxy in', async () => {
+      const cluster = fakeApi();
+      const refusal = await new Promise<unknown>((resolve) =>
+        backendOf(cluster).runSession(pageSpec, { ...recorder().events, error: (_message, found) => resolve(found) }),
+      );
+      expect(refusal).toEqual({ code: 'page-reading-unavailable', reason: 'not-configured' });
+      expect(cluster.pods.size).toBe(0);
+    });
+
+    it('refuses as busy over its limit of sessions', async () => {
+      const { cluster, backend } = withProxy('{"failures":[]}\n', { pageReadingSessions: 1 });
+      const first = backend.runSession(pageSpec, recorder().events);
+      await vi.waitFor(() => expect(cluster.attached.has(first.name)).toBe(true));
+      const refusal = await new Promise<unknown>((resolve) =>
+        backend.runSession(pageSpec, { ...recorder().events, error: (_message, found) => resolve(found) }),
+      );
+      expect(refusal).toEqual({ code: 'page-reading-unavailable', reason: 'busy' });
+      first.remove();
+    });
+
+    it('keeps the session when the proxy log stream ends while the proxy pod still runs, and ends it with the pod', async () => {
+      const { cluster, backend } = withProxy(
+        '{"failures":[]}\n',
+        {},
+        {
+          proxyLog: async (out, pod, call) => {
+            out.write(Buffer.from(listening));
+            // The first stream breaks; the next ones last until the pod is gone.
+            if (call > 0) await vi.waitFor(() => expect(cluster.pods.has(pod)).toBe(false), { timeout: 5000 });
+          },
+        },
+      );
+      const run = recorder();
+      const container = backend.runSession(pageSpec, run.events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(run.err()).toBe('');
+      expect(cluster.pods.has(container.name)).toBe(true);
+
+      gone(cluster, proxyOf(cluster));
+      const result = await run.done;
+      expect(result).toMatchObject({ signal: 'SIGKILL', pageReadingLost: true });
+      expect(run.err()).toMatch(/egress proxy ended/);
+      expect(cluster.pods.size).toBe(0);
+    });
+
+    it('stops a session whose proxy pod ends mid-session, as lost page reading, and removes every pod', async () => {
+      const { cluster, backend } = withProxy('{"failures":[]}\n');
+      const run = recorder();
+      const container = backend.runSession(pageSpec, run.events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      cluster.status.set(proxyOf(cluster), {
+        started: true,
+        terminated: { exitCode: 1, signal: null, oomKilled: false },
+      });
+      cluster.pods.delete(proxyOf(cluster));
+      expect(await run.done).toMatchObject({ pageReadingLost: true });
+      expect(cluster.pods.size).toBe(0);
+      expect(cluster.secrets.size).toBe(0);
+    });
+
+    it('refuses the session when the proxy ends during the self-test', async () => {
+      const { cluster, backend } = withProxy(
+        '{"failures":[]}\n',
+        {},
+        {
+          probeLog: async () => {
+            gone(cluster, proxyOf(cluster));
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          },
+        },
+      );
+      const found = await refusalOf(backend);
+      expect(found.message).toMatch(/the egress proxy ended during the self-test/);
+      expect(found.refusal).toEqual({ code: 'page-reading-unavailable', reason: 'check-failed' });
+      expect(cluster.attached.size).toBe(0);
+      expect(cluster.pods.size).toBe(0);
+    });
+
+    it('ends a session cancelled during the set-up as killed, removes its pods and frees its slot', async () => {
+      const { cluster, backend } = withProxy(
+        '{"failures":[]}\n',
+        { pageReadingSessions: 1, probeLimitMs: 150 },
+        { probeEnds: false },
+      );
+      const run = recorder();
+      const container = backend.runSession(pageSpec, run.events);
+      await vi.waitFor(() => expect([...cluster.pods.keys()].some((name) => name.includes('-probe-'))).toBe(true));
+      container.remove();
+      expect(await run.done).toEqual({ code: null, signal: 'SIGKILL', outOfMemory: false });
+      expect(cluster.pods.size).toBe(0);
+      expect(cluster.attached.size).toBe(0);
+      // Its slot is free again: the next session is not refused as busy.
+      // (Its self-test is held too, so it is refused for that, not as busy.)
+      expect((await refusalOf(backend)).refusal).toMatchObject({ reason: 'check-failed' });
+    });
+
+    it("gives the self-test pod the session pod's labels, so the same policy applies to it", async () => {
+      const { cluster, backend, created } = withProxy('{"failures":[]}\n');
+      const container = backend.runSession(pageSpec, recorder().events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      const probe = created.find((pod) => pod.metadata!.name!.includes('-probe-'))!;
+      const session = cluster.pods.get(container.name)!;
+      expect(probe.metadata!.labels).toEqual(session.metadata!.labels);
+      expect(probe.metadata!.labels).toMatchObject({ 'devailoop.session': 'page-reading' });
+      container.remove();
+    });
+
+    it('refuses the session when the self-test takes too long', async () => {
+      const { cluster, backend } = withProxy('{"failures":[]}\n', { probeLimitMs: 30 }, { probeEnds: false });
+      const found = await refusalOf(backend);
+      expect(found.message).toMatch(/^Network check failed: the self-test did not run \(it took longer/);
+      expect(found.refusal).toEqual({ code: 'page-reading-unavailable', reason: 'check-failed' });
+      expect(cluster.pods.size).toBe(0);
+    });
+
+    it('refuses at once as not configured, with its message, when the proxy ends before it listens', async () => {
+      const { cluster, backend } = withProxy(
+        '{"failures":[]}\n',
+        {},
+        {
+          proxyLog: async (out, pod) => {
+            out.write(Buffer.from('{"event":"error","message":"no IPv4 address"}\n'));
+            cluster.status.set(pod, {
+              started: true,
+              terminated: { exitCode: 1, signal: null, oomKilled: false },
+            });
+          },
+        },
+      );
+      const started = Date.now();
+      const found = await refusalOf(backend);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(found.refusal).toEqual({ code: 'page-reading-unavailable', reason: 'not-configured' });
+      expect(found.message).toMatch(/the egress proxy did not start.*no IPv4 address/);
       expect(cluster.pods.size).toBe(0);
     });
   });

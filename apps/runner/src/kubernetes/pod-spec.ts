@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import type { V1Pod, V1Secret } from '@kubernetes/client-node';
-import { PROJECTS_DIR, agentHomeOf, projectDirOf } from '@devailoop/runner-shared';
+import type { V1Container, V1HostAlias, V1Pod, V1Secret, V1Volume, V1VolumeMount } from '@kubernetes/client-node';
+import { PROJECTS_DIR, PROTECTED_PATHS, agentHomeOf, projectDirOf } from '@devailoop/runner-shared';
 import {
   COMMAND_WRAPPER,
   EXEC_WRAPPER,
@@ -15,6 +15,16 @@ import {
   commandSandboxSettings,
   sandboxCheckSettings,
 } from '../docker-args';
+import {
+  CONTAINER_RUNTIME_HOST,
+  CONTAINER_RUNTIME_PORT,
+  CONTAINER_RUNTIME_SOCKET,
+  CONTAINER_RUNTIME_SOCKET_DIR,
+  DEFAULT_MIN_API_VERSION,
+  PROTECTED_PATHS_SCRIPT,
+  bridgeSocatArgs,
+  protectedPathArgs,
+} from '../container-runtime';
 import { type EngineProfile, profileOf } from '../engines';
 import { DATA_DIR } from '../request-checks';
 
@@ -59,15 +69,30 @@ export const labelValue = (value: string) =>
     ? value
     : createHash('sha256').update(value).digest('hex').slice(0, 40);
 
-export const labelsOf = (settings: Pick<PodSettings, 'owner'>, instance?: string): Record<string, string> => ({
-  [SESSION_LABEL]: '1',
+/**
+ * The value of the session label of an ordinary session pod. A page-reading session pod (and its self-test) and its egress
+ * proxy pod carry other values, so that the chart's policy of ordinary sessions, which opens the internet, never selects them.
+ */
+export const SESSION_KIND = '1';
+export const PAGE_READING_KIND = 'page-reading';
+export const PAGE_READING_PROXY_KIND = 'page-reading-proxy';
+
+export const labelsOf = (
+  settings: Pick<PodSettings, 'owner'>,
+  instance?: string,
+  kind: string = SESSION_KIND,
+): Record<string, string> => ({
+  [SESSION_LABEL]: kind,
   [OWNER_LABEL]: labelValue(settings.owner),
   ...(instance ? { [INSTANCE_LABEL]: labelValue(instance) } : {}),
 });
 
-/** The label selector for the pods and Secrets of this runner. */
+/** The label selector for the pods and Secrets of this runner, page-reading ones and their proxies included. */
 export const ownSelector = (settings: Pick<PodSettings, 'owner'>) =>
-  `${SESSION_LABEL}=1,${OWNER_LABEL}=${labelValue(settings.owner)}`;
+  `${SESSION_LABEL} in (${SESSION_KIND},${PAGE_READING_KIND},${PAGE_READING_PROXY_KIND}),${OWNER_LABEL}=${labelValue(settings.owner)}`;
+
+/** Every pod of any runner in the namespace that is a session's, for finding other instances. */
+export const anySessionSelector = `${SESSION_LABEL} in (${SESSION_KIND},${PAGE_READING_KIND},${PAGE_READING_PROXY_KIND})`;
 
 /**
  * What every Agent pod is started with, whatever the image says: the counterpart of `fixedOptions` in docker-args.ts.
@@ -87,19 +112,29 @@ function podOf(
     secretName?: string;
     mounts?: { path: string; subPath: string; readOnly?: boolean }[];
     stdin?: boolean;
+    kind?: string;
+    /** A container runtime's parts: native sidecar, its init steps, its host alias and volume. */
+    runtime?: RuntimePodParts;
   },
 ): V1Pod {
   const { limits } = settings;
   return {
     apiVersion: 'v1',
     kind: 'Pod',
-    metadata: { name: input.name, namespace: settings.namespace, labels: labelsOf(settings, input.instance) },
+    metadata: {
+      name: input.name,
+      namespace: settings.namespace,
+      labels: labelsOf(settings, input.instance, input.kind),
+    },
     spec: {
       restartPolicy: 'Never',
       automountServiceAccountToken: false,
       enableServiceLinks: false,
       hostUsers: false,
       terminationGracePeriodSeconds: 5,
+      ...(input.runtime
+        ? { hostAliases: input.runtime.hostAliases, initContainers: input.runtime.initContainers }
+        : {}),
       ...(settings.workerNode ? { nodeSelector: { 'kubernetes.io/hostname': settings.workerNode } } : {}),
       ...(settings.pullSecret ? { imagePullSecrets: [{ name: settings.pullSecret }] } : {}),
       securityContext: {
@@ -141,20 +176,160 @@ function podOf(
           },
           ...(input.mounts?.length
             ? {
-                volumeMounts: input.mounts.map((mount) => ({
-                  name: 'data',
-                  mountPath: mount.path,
-                  subPath: mount.subPath,
-                  ...(mount.readOnly ? { readOnly: true } : {}),
-                })),
+                volumeMounts: [
+                  ...input.mounts.map((mount) => ({
+                    name: 'data',
+                    mountPath: mount.path,
+                    subPath: mount.subPath,
+                    ...(mount.readOnly ? { readOnly: true } : {}),
+                  })),
+                  ...(input.runtime?.agentMounts ?? []),
+                ],
               }
             : {}),
         },
       ],
       ...(input.mounts?.length
-        ? { volumes: [{ name: 'data', persistentVolumeClaim: { claimName: settings.dataClaim } }] }
+        ? {
+            volumes: [
+              { name: 'data', persistentVolumeClaim: { claimName: settings.dataClaim } },
+              ...(input.runtime?.volumes ?? []),
+            ],
+          }
         : {}),
     },
+  };
+}
+
+/** What a session pod gets of a container runtime on Kubernetes (protocol 7). */
+export interface RuntimePodParts {
+  /** The bridge's socket directory in the agent container: read-only (protocol 9). */
+  agentMounts: V1VolumeMount[];
+  hostAliases: V1HostAlias[];
+  initContainers: V1Container[];
+  volumes: V1Volume[];
+}
+
+/**
+ * The container runtime of a session pod: a Docker-API sidecar in the pod itself, so that it shares the pod's network and so the
+ * page-reading NetworkPolicy, which lets the pod reach its egress proxy only, binds it and the containers it starts. It is a
+ * native sidecar (an init container with `restartPolicy: Always`, Kubernetes 1.29 or later), so it ends with the agent and the pod
+ * completes; its `postStart` waits until the Docker API answers at `minApiVersion` or later, so the agent starts only then.
+ * `container-runtime` is a host alias of 127.0.0.1, which makes `DOCKER_HOST` the same as on Docker. The sidecar has no Secret,
+ * no variable of the worker's or the Project's, and no host path: only the working copy (with each protected path laid over it
+ * read-only, as a subPath mount of its own) and an emptyDir, capped, as its data-root. The data-root is not kept between sessions.
+ * Only the rootless mode exists here: a privileged sidecar would give the node away.
+ */
+export function runtimePodParts(input: {
+  image: string;
+  agentImage: string;
+  cwd: string;
+  readOnly: boolean;
+  memory: string;
+  cpus?: string;
+  disk: string;
+  /** The runner's own image, which the bridge (socat) runs from. */
+  bridgeImage: string;
+  minApiVersion?: string;
+  proxyEnv: Record<string, string>;
+}): RuntimePodParts {
+  const rel = input.cwd.slice(DATA_DIR.length + 1);
+  const mount = (subPath: string, readOnly: boolean) => ({
+    name: 'data',
+    mountPath: `${DATA_DIR}/${subPath}`,
+    subPath,
+    ...(readOnly ? { readOnly: true } : {}),
+  });
+  const overlays = input.readOnly
+    ? []
+    : PROTECTED_PATHS.filter((entry) => entry.base === 'working-copy').map((entry) =>
+        mount(posix.join(rel, entry.path), true),
+      );
+  const wanted = input.minApiVersion ?? DEFAULT_MIN_API_VERSION;
+  const ask = `docker -H tcp://127.0.0.1:${CONTAINER_RUNTIME_PORT} version --format '{{.Server.APIVersion}}'`;
+  const waitForApi = `i=0; while [ $i -lt 60 ]; do v=$(${ask} 2>/dev/null) && [ -n "$v" ] && [ "$(printf '%s\\n%s\\n' "${wanted}" "$v" | sort -V | head -n1)" = "${wanted}" ] && exit 0; i=$((i+1)); sleep 1; done; exit 1`;
+  return {
+    agentMounts: [{ name: 'runtime-socket', mountPath: CONTAINER_RUNTIME_SOCKET_DIR, readOnly: true }],
+    hostAliases: [{ ip: '127.0.0.1', hostnames: [CONTAINER_RUNTIME_HOST] }],
+    initContainers: [
+      // The protected paths the working copy lacks are made first, as the Agent, so each can be mounted over it.
+      ...(input.readOnly
+        ? []
+        : [
+            {
+              name: 'protected-paths',
+              image: input.agentImage,
+              imagePullPolicy: 'IfNotPresent' as const,
+              command: ['sh', '-c', PROTECTED_PATHS_SCRIPT, 'sh', ...protectedPathArgs(input.cwd)],
+              securityContext: {
+                allowPrivilegeEscalation: false,
+                capabilities: { drop: ['ALL'] },
+              },
+              resources: { limits: { memory: '64Mi' } },
+              volumeMounts: [mount(rel, false)],
+            },
+          ]),
+      {
+        name: 'container-runtime',
+        image: input.image,
+        imagePullPolicy: 'IfNotPresent',
+        restartPolicy: 'Always',
+        env: [
+          { name: 'DOCKER_TLS_CERTDIR', value: '' },
+          ...Object.entries(input.proxyEnv).map(([name, value]) => ({ name, value })),
+        ],
+        // The rootless daemon needs its user-namespace helpers, which are setuid, and a seccomp and AppArmor profile that lets it make namespaces.
+        securityContext: {
+          runAsNonRoot: true,
+          runAsUser: 1000,
+          runAsGroup: 1000,
+          allowPrivilegeEscalation: true,
+          capabilities: { drop: ['ALL'] },
+          procMount: 'Unmasked',
+          seccompProfile: { type: 'Unconfined' },
+          appArmorProfile: { type: 'Unconfined' },
+        },
+        lifecycle: { postStart: { exec: { command: ['sh', '-c', waitForApi] } } },
+        resources: {
+          limits: { memory: quantityOf(input.memory), ...(input.cpus ? { cpu: input.cpus } : {}) },
+          requests: { cpu: '250m' },
+        },
+        volumeMounts: [
+          { name: 'runtime-data', mountPath: '/home/rootless/.local/share/docker' },
+          mount(rel, input.readOnly),
+          ...overlays,
+        ],
+      },
+      // The bridge (protocol 9): socat from the runner's image, hard-wired to the sidecar, no variable, no Secret, only the socket's volume.
+      {
+        name: 'runtime-bridge',
+        image: input.bridgeImage,
+        imagePullPolicy: 'IfNotPresent',
+        restartPolicy: 'Always',
+        command: ['socat', ...bridgeSocatArgs(`${CONTAINER_RUNTIME_HOST}:${CONTAINER_RUNTIME_PORT}`)],
+        securityContext: {
+          runAsNonRoot: true,
+          runAsUser: 65534,
+          runAsGroup: 65534,
+          allowPrivilegeEscalation: false,
+          readOnlyRootFilesystem: true,
+          capabilities: { drop: ['ALL'] },
+        },
+        // The agent starts only when the socket is there.
+        startupProbe: {
+          exec: { command: ['test', '-S', CONTAINER_RUNTIME_SOCKET] },
+          periodSeconds: 1,
+          failureThreshold: 60,
+        },
+        resources: { limits: { memory: '64Mi' }, requests: { cpu: '10m' } },
+        volumeMounts: [{ name: 'runtime-socket', mountPath: CONTAINER_RUNTIME_SOCKET_DIR }],
+      },
+    ],
+    volumes: [
+      { name: 'runtime-data', emptyDir: { sizeLimit: quantityOf(input.disk) } },
+      // The kubelet makes it world-writable, so the bridge (65534) can write it; the agent container mounts it read-only.
+      { name: 'runtime-socket', emptyDir: { medium: 'Memory', sizeLimit: '1Mi' } },
+    ],
   };
 }
 
@@ -215,6 +390,10 @@ export function sessionPod(
     readOnly?: boolean;
     /** Whether there is a Secret of the same name with the session's environment. */
     hasEnv: boolean;
+    /** A page-reading session: its pod is labelled for the chart's page-reading policy, which lets it reach its egress proxy only. */
+    pageReading?: boolean;
+    /** The container runtime's parts, from `runtimePodParts`. */
+    runtime?: RuntimePodParts;
   },
 ): V1Pod {
   const profile = input.profile ?? profileOf();
@@ -229,6 +408,8 @@ export function sessionPod(
     mounts: data.mounts,
     secretName: input.hasEnv ? input.name : undefined,
     stdin: true,
+    ...(input.pageReading ? { kind: PAGE_READING_KIND } : {}),
+    ...(input.runtime ? { runtime: input.runtime } : {}),
   });
 }
 
@@ -244,11 +425,9 @@ export function commandPod(
     script: string;
     allowedDomains: string[];
     denyRead: string[];
-    denyWrite?: string[];
-    readOnly?: boolean;
   },
 ): V1Pod {
-  const data = sessionData(input.project, input.cwd, profileOf(), input.readOnly ?? false);
+  const data = sessionData(input.project, input.cwd, profileOf(), false);
   return podOf(settings, {
     name: input.name,
     instance: input.instance,
@@ -399,3 +578,55 @@ export function screenshotPod(
     },
   };
 }
+
+/**
+ * A pod of a page-reading session's network: its egress proxy (`proxy`), or the self-test (`probe`), which carries the
+ * session pod's own labels so that the same NetworkPolicy shapes what it sees. The runner's own image, as nobody, with a
+ * read-only root, no capability and 128Mi of memory (the counterpart of `egressContainerOptions`). Nothing of the data volume.
+ */
+export function egressPod(
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>,
+  input: { name: string; image: string; instance?: string; role: 'proxy' | 'probe'; env: Record<string, string> },
+): V1Pod {
+  return {
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: {
+      name: input.name,
+      namespace: settings.namespace,
+      labels: labelsOf(settings, input.instance, input.role === 'proxy' ? PAGE_READING_PROXY_KIND : PAGE_READING_KIND),
+    },
+    spec: {
+      restartPolicy: 'Never',
+      automountServiceAccountToken: false,
+      enableServiceLinks: false,
+      terminationGracePeriodSeconds: 5,
+      ...(settings.workerNode ? { nodeSelector: { 'kubernetes.io/hostname': settings.workerNode } } : {}),
+      ...(settings.pullSecret ? { imagePullSecrets: [{ name: settings.pullSecret }] } : {}),
+      securityContext: {
+        runAsNonRoot: true,
+        runAsUser: NODE_UID,
+        runAsGroup: NODE_UID,
+        seccompProfile: { type: 'RuntimeDefault' },
+      },
+      containers: [
+        {
+          name: CONTAINER_NAME,
+          image: input.image,
+          imagePullPolicy: 'IfNotPresent',
+          command: ['node', input.role === 'proxy' ? '/app/dist/egress-proxy.js' : '/app/dist/egress-probe.js'],
+          env: Object.entries(input.env).map(([name, value]) => ({ name, value })),
+          securityContext: {
+            allowPrivilegeEscalation: false,
+            readOnlyRootFilesystem: true,
+            capabilities: { drop: ['ALL'] },
+          },
+          resources: { limits: { memory: '128Mi' }, requests: { cpu: '50m', memory: '64Mi' } },
+        },
+      ],
+    },
+  };
+}
+
+/** The user `node` of the runner's image, which the egress pods run as. */
+const NODE_UID = 1000;

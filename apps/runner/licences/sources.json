@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "binaries": [
+    {
+      "name": "docker",
+      "image": "docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d",
+      "path": "/usr/local/bin/docker",
+      "installedPath": "/usr/local/bin/docker",
+      "depsFrom": { "module": "github.com/docker/cli", "version": "v28.5.2+incompatible" }
+    },
+    {
+      "name": "docker-buildx",
+      "image": "docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d",
+      "path": "/usr/local/libexec/docker/cli-plugins/docker-buildx",
+      "installedPath": "/usr/local/libexec/docker/cli-plugins/docker-buildx"
+    },
+    {
+      "name": "docker-compose",
+      "image": "docker:28-cli@sha256:625d9431a9f54c5a2bc90f24f0e1c3d55b1349fd857dd85035f98c2c9acbdd4d",
+      "path": "/usr/local/libexec/docker/cli-plugins/docker-compose",
+      "installedPath": "/usr/local/libexec/docker/cli-plugins/docker-compose",
+      "mainVersion": "v2.40.3"
+    },
+    {
+      "name": "cosign",
+      "image": "ghcr.io/sigstore/cosign/cosign:v2.5.3@sha256:f1946d0f30fc8e3777b02f2201e02efdba9fe38f4918162f937052fac98e083f",
+      "path": "/ko-app/cosign",
+      "installedPath": "/usr/local/bin/cosign",
+      "mainVersion": "v2.5.3"
+    },
+    {
+      "name": "buildctl",
+      "image": "moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c",
+      "path": "/usr/bin/buildctl",
+      "installedPath": "/usr/local/bin/buildctl"
+    }
+  ]
+}

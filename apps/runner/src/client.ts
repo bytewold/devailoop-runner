@@ -9,16 +9,21 @@ import {
   type BuildImageReply,
   type EngineContainerReply,
   type EnsureBaseImageReply,
+  type EngineEndedFrame,
+  type ExitFrame,
   Frame,
   FrameReader,
   type HelloReply,
   type LocalLlmCheckReply,
+  type OutOfMemory,
   type PruneImagesReply,
   type RunnerRequest,
   type SelfUpdateReply,
   type SandboxCheckReply,
+  UNKNOWN_REQUEST,
   connectionOptions,
   encodeFrame,
+  type ContainerRuntimeRequest,
 } from './protocol';
 
 export type {
@@ -31,7 +36,16 @@ export type {
   SandboxCheckReply,
   SelfUpdateReply,
 } from './protocol';
-export { RUNNER_PROTOCOL_VERSION, contextLengthFromPs } from './protocol';
+export type { OutOfMemory } from './protocol';
+export { memoryForPeople, outOfMemoryMessage } from './out-of-memory';
+export {
+  CONTAINER_RUNTIME_HOST,
+  CONTAINER_RUNTIME_SOCKET,
+  CONTAINER_RUNTIME_SOCKET_DIR,
+  RUNNER_PROTOCOL_VERSION,
+  containerRuntimeSandboxNetwork,
+  contextLengthFromPs,
+} from './protocol';
 export { SANDBOX_TMPDIR } from './docker-args';
 
 /** What the Agent SDK asks to be started: the same shape as its `SpawnOptions`. */
@@ -59,6 +73,10 @@ export class ContainerProcess extends EventEmitter {
   readonly stdin: Writable;
   readonly stdout = new PassThrough();
   killed = false;
+  /** Set when the container was killed for passing its memory limit. */
+  outOfMemory: OutOfMemory | null = null;
+  /** Set when the session ended because its egress proxy did. */
+  pageReadingLost = false;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   private ended = false;
@@ -73,7 +91,15 @@ export class ContainerProcess extends EventEmitter {
     address: string,
     spawned: SessionSpawn,
     onStderr: ((text: string) => void) | undefined,
-    target: { project: string; projectId: number; image?: string | null; engine?: string; readOnly?: boolean },
+    target: {
+      project: string;
+      projectId: number;
+      image?: string | null;
+      engine?: string;
+      readOnly?: boolean;
+      pageReading?: { sites: string[] };
+      containerRuntime?: ContainerRuntimeRequest;
+    },
   ) {
     super();
     if (!spawned.cwd) throw new Error('A session in a container needs a working directory.');
@@ -101,14 +127,18 @@ export class ContainerProcess extends EventEmitter {
       if (type === Frame.stdout) this.stdout.write(payload);
       else if (type === Frame.stderr) onStderr?.(payload.toString('utf8'));
       else if (type === Frame.exit) {
-        const { code, signal } = JSON.parse(payload.toString('utf8')) as {
-          code: number | null;
-          signal: NodeJS.Signals | null;
-        };
-        this.finish(code, signal);
+        const { code, signal, outOfMemory, pageReadingLost } = JSON.parse(payload.toString('utf8')) as ExitFrame;
+        this.outOfMemory = outOfMemory ?? null;
+        this.pageReadingLost = pageReadingLost === true;
+        this.finish(code, signal as NodeJS.Signals | null);
       } else if (type === Frame.error) {
-        const { message } = JSON.parse(payload.toString('utf8')) as { message: string };
-        this.fail(new Error(`The runner refused the session: ${message}`));
+        const { message, code, reason } = JSON.parse(payload.toString('utf8')) as {
+          message: string;
+          code?: string;
+          reason?: string;
+        };
+        // A refused page-reading session carries why, so that the worker can start the chat without page reading.
+        this.fail(Object.assign(new Error(`The runner refused the session: ${message}`), code ? { code, reason } : {}));
       }
     });
     socket.on('data', (chunk: Buffer) => {
@@ -202,7 +232,7 @@ export async function helloInContainer(address: string): Promise<RunnerHello> {
     };
   } catch (error) {
     if (error instanceof RunnerUnreachable) return { unreachable: true, reason: error.message };
-    if ((error as Error).message.includes('the runner does not do that')) return { unsupported: true };
+    if ((error as Error).message.includes(UNKNOWN_REQUEST)) return { unsupported: true };
     return { unreachable: true, reason: (error as Error).message };
   }
 }
@@ -293,7 +323,7 @@ export function ensureBaseImageInContainer(
         settle({
           built: false,
           reason: `The runner refused the request: ${message}`,
-          ...(message === 'the runner does not do that' ? { unsupported: true as const } : {}),
+          ...(message.startsWith(UNKNOWN_REQUEST) ? { unsupported: true as const } : {}),
         });
       }
     });
@@ -350,7 +380,7 @@ export function screenshotInContainer(
         settle({
           ok: false,
           reason: `The runner refused the request: ${message}`,
-          ...(message === 'the runner does not do that' ? { unsupported: true as const } : {}),
+          ...(message.startsWith(UNKNOWN_REQUEST) ? { unsupported: true as const } : {}),
         });
       }
     });
@@ -424,7 +454,12 @@ export function buildImageInContainer(
 
 /** How a command run by the runner ended: with an exit code, or out of time, or not at all. */
 export type CommandResult =
-  { kind: 'finished'; exitCode: number } | { kind: 'timed_out' } | { kind: 'failed'; reason: string };
+  | { kind: 'finished'; exitCode: number }
+  | { kind: 'timed_out' }
+  /** `exitCode` is the command's own, when the runner said it. `containerEnded`: the whole session container was killed with it (engine commands). */
+  | { kind: 'out_of_memory'; oom: OutOfMemory; exitCode?: number | null; containerEnded?: true }
+  /** `code`: the runner's coded refusal (`container-runtime-unavailable`, `page-reading-unavailable`), when it gave one. */
+  | { kind: 'failed'; reason: string; code?: string };
 
 /**
  * Has the runner run a script in a Ticket's working copy, in the Project's image, under the
@@ -441,22 +476,8 @@ export function runCommandInContainer(
 }
 
 /**
- * Has the runner run one command of the new agent engine in the Project's container (protocol 2):
- * as `runCommandInContainer`, but the runner chooses where it may write and the worker only adds
- * what is closed. An older runner refuses it, which comes back as a failed command.
- */
-export function runEngineCommandInContainer(
-  address: string,
-  input: Omit<Extract<RunnerRequest, { kind: 'engine-command' }>, 'kind'>,
-  onOutput: (text: string, stream: 'stdout' | 'stderr') => void,
-  signal?: AbortSignal,
-): Promise<CommandResult> {
-  return runInContainer(address, { kind: 'engine-command', ...input }, input.timeoutMs, onOutput, signal);
-}
-
-/**
  * Has the runner run one command of the new engine in a session container it holds for the worker (protocol 3):
- * as `runEngineCommandInContainer`, in the container `input.handle` names, which `openEngineContainer` made.
+ * in the container `input.handle` names, which `openEngineContainer` made.
  */
 export function runEngineExecInContainer(
   address: string,
@@ -472,6 +493,8 @@ export interface EngineContainer {
   handle: string;
   /** Settles, with the reason, once the container is gone: closed by `close`, or the runner or the connection ended. */
   closed: Promise<string>;
+  /** Set before `closed` settles when the runner said the container was killed for passing its memory limit. */
+  outOfMemory?: OutOfMemory | null;
   /** Gives the container up: the runner removes it. */
   close: () => void;
 }
@@ -494,6 +517,7 @@ export function openEngineContainer(
     const closed = new Promise<string>((done) => {
       settleClosed = done;
     });
+    let outOfMemory: OutOfMemory | null = null;
     const end = (reason: string) => {
       signal?.removeEventListener('abort', onAbort);
       socket.destroy();
@@ -507,7 +531,16 @@ export function openEngineContainer(
       if (type === Frame.reply && !opened) {
         opened = true;
         const { handle } = JSON.parse(payload.toString('utf8')) as EngineContainerReply;
-        resolve({ handle, closed, close: () => end('The container was closed.') });
+        resolve({
+          handle,
+          closed,
+          get outOfMemory() {
+            return outOfMemory;
+          },
+          close: () => end('The container was closed.'),
+        });
+      } else if (type === Frame.ended) {
+        outOfMemory = (JSON.parse(payload.toString('utf8')) as EngineEndedFrame).outOfMemory ?? null;
       } else if (type === Frame.error) {
         const { message } = JSON.parse(payload.toString('utf8')) as { message: string };
         end(`The runner refused the container: ${message}`);
@@ -562,14 +595,22 @@ function runInContainer(
       if (type === Frame.stdout || type === Frame.stderr)
         onOutput(payload.toString('utf8'), type === Frame.stdout ? 'stdout' : 'stderr');
       else if (type === Frame.exit) {
-        const { code } = JSON.parse(payload.toString('utf8')) as { code: number | null; signal: string | null };
+        const { code, outOfMemory, containerEnded } = JSON.parse(payload.toString('utf8')) as ExitFrame;
+        // Before the timeout rule: a kill for memory also shows as 137.
+        if (outOfMemory)
+          settle({
+            kind: 'out_of_memory',
+            oom: outOfMemory,
+            ...(request.kind === 'engine-exec' ? { exitCode: code } : {}),
+            ...(containerEnded ? { containerEnded } : {}),
+          });
         // The runner removes the container when time is up, so the exit is a kill and not a code.
-        if (timedOut || code === null || (code === 137 && Date.now() - started >= timeoutMs))
+        else if (timedOut || code === null || (code === 137 && Date.now() - started >= timeoutMs))
           settle({ kind: 'timed_out' });
         else settle({ kind: 'finished', exitCode: code });
       } else if (type === Frame.error) {
-        const { message } = JSON.parse(payload.toString('utf8')) as { message: string };
-        settle({ kind: 'failed', reason: `The runner refused the command: ${message}` });
+        const { message, code } = JSON.parse(payload.toString('utf8')) as { message: string; code?: string };
+        settle({ kind: 'failed', reason: `The runner refused the command: ${message}`, ...(code ? { code } : {}) });
       }
     });
     socket.on('data', (chunk: Buffer) => {

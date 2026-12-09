@@ -1,6 +1,9 @@
 import type { EnsureBaseImageInput } from './agent-base';
 import type {
   BuildImageReply,
+  PageReadingRefusal,
+  ContainerRuntimeRefusal,
+  ContainerRuntimeRequest,
   EnsureBaseImageReply,
   LocalLlmCheckReply,
   PruneImagesReply,
@@ -17,9 +20,16 @@ export interface RunEvents {
   stdout(chunk: Buffer): void;
   stderr(chunk: Buffer): void;
   /** It could not be run at all; the message says why. Nothing follows. */
-  error(message: string): void;
+  error(message: string, refusal?: PageReadingRefusal | ContainerRuntimeRefusal): void;
   /** It ended and everything it wrote has been passed on. `outOfMemory` is also told on stderr, by the backend. */
-  exit(result: { code: number | null; signal: string | null; outOfMemory: boolean }): void;
+  exit(result: {
+    code: number | null;
+    signal: string | null;
+    outOfMemory: boolean;
+    pageReadingLost?: boolean;
+    /** An engine command's: the whole container ended, for memory (`outOfMemory` is then true). */
+    containerEnded?: boolean;
+  }): void;
 }
 
 /** A session's or command's container, from its start until it is removed. */
@@ -43,6 +53,10 @@ export interface SessionSpec {
   args: string[];
   profile: EngineProfile;
   readOnly: boolean;
+  /** The session may open pages on these sites (protocol 6). */
+  pageReading?: { sites: string[] };
+  /** A container runtime for the session (protocol 7); always with `pageReading`. */
+  containerRuntime?: ContainerRuntimeRequest;
 }
 
 export interface CommandSpec {
@@ -52,8 +66,10 @@ export interface CommandSpec {
   script: string;
   allowedDomains: string[];
   denyRead: string[];
-  denyWrite?: string[];
-  readOnly?: boolean;
+  /** The command runs behind the egress proxy for these sites, with no model endpoint (protocol 8). */
+  pageReading?: { sites: string[] };
+  /** A container runtime for the command (protocol 8); always with `pageReading`. */
+  containerRuntime?: ContainerRuntimeRequest;
 }
 
 export interface EngineExecSpec {
@@ -103,6 +119,8 @@ export interface Leftovers {
 export interface ContainerBackend {
   /** Which platform the backend runs containers on; `hello` tells it. */
   readonly kind: RunnerBackendKind;
+  /** What a session's or command's container may take, as the exit frame tells the worker when one runs out of it. */
+  readonly memoryLimit?: string;
   /** The image sessions run in when their Project has no Environment image. */
   readonly defaultImage: string;
   /** Why a request for this image of the Project may not be served, or null. The runner has checked the image's name. */
@@ -113,12 +131,13 @@ export interface ContainerBackend {
   runCommand(spec: CommandSpec, events: RunEvents): RunningContainer;
   /**
    * Start a session container for the new engine and wait until commands can run in it. Null when the signal
-   * aborted first (the container is removed). `onEnded` is called when it ends after it was ready.
+   * aborted first (the container is removed). `onEnded` is called when it ends after it was ready, with whether it was
+   * killed for memory (false when that is not known).
    */
   startEngineContainer(
     spec: EngineContainerSpec,
     signal: AbortSignal,
-    onEnded: () => void,
+    onEnded: (result: { outOfMemory: boolean }) => void,
   ): Promise<EngineContainer | { problem: string } | null>;
   /** Whether the sandbox works in the default image. */
   checkSandbox(): Promise<SandboxCheckReply>;

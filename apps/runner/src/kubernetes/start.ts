@@ -1,7 +1,9 @@
 import { createLogger } from '@devailoop/runner-shared';
 import type { Server } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { containerRuntimeSettings } from '../container-runtime';
 import type { AgentContainerSettings } from '../docker-args';
+import { pageReadingLimit } from '../page-reading';
 import { createKubernetesImages } from '../kubernetes-images';
 import { createRegistryClient } from '../registry';
 import { ownerOfRunnerImage, screenshotImageOf, verifyScreenshotImage } from '../screenshot';
@@ -46,6 +48,9 @@ export async function createKubernetesRunner(
     api: kube,
     settings: config.pods,
     screenshotImage,
+    egressProxyImage: env.DEVAILOOP_EGRESS_PROXY_IMAGE?.trim() || env.DEVAILOOP_RUNNER_IMAGE?.trim(),
+    containerRuntime: containerRuntimeSettings(env),
+    pageReadingSessions: pageReadingLimit(env.DEVAILOOP_PAGE_READING_SESSIONS),
     images: ({ checkSandbox, imagesInUse, instance }) =>
       createKubernetesImages({
         registry,
@@ -62,7 +67,7 @@ export async function createKubernetesRunner(
           const found = screenshotImage();
           return 'image' in found ? found.image : null;
         },
-        verifyScreenshotImage: (image) => verifyScreenshotImage(signatures.cosign, signatures.trustedRoot, image),
+        verifyScreenshotImage: (image) => verifyScreenshotImage(signatures.cosign, signatures.trustedRoot, image, env),
         log: (line) => log.info(line),
       }),
   });

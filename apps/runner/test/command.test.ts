@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import type { AddressInfo, Server } from 'node:net';
+import { type AddressInfo, type Server, createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
+import { Frame, FrameReader, encodeFrame } from '../src/protocol';
 import { bindInstanceInContainer, runCommandInContainer } from '../src/client';
 import { commandListsProblem, commandRunArgs, commandSandboxSettings } from '../src/docker-args';
 import { type Docker, createRunner } from '../src/docker-backend';
@@ -97,11 +98,40 @@ describe('running a command through the runner', () => {
     const address = await listen(docker);
     let out = '';
     const result = await runCommandInContainer(address, input, (t) => (out += t));
-    expect(result).toEqual({ kind: 'finished', exitCode: 137 });
+    // Not a finished command with exit code 137, and not a timeout: its own result, with the limit.
+    expect(result).toEqual({ kind: 'out_of_memory', oom: { limit: '3g', backend: 'docker' } });
     expect(out).toContain('ran out of memory');
     expect(out).toContain('DEVAILOOP_AGENT_MEMORY');
     expect(execs.some((e) => e[0] === 'container' && e[1] === 'inspect')).toBe(true);
     expect(execs.some((e) => e[0] === 'rm' && e[1] === '--force')).toBe(true);
+  });
+
+  it('is out of memory, not a timeout, when the kill came after the time limit', async () => {
+    // A runner that ends the command with 137 and the out-of-memory mark only after the command's time was up.
+    const late = createServer((socket) => {
+      const reader = new FrameReader((type) => {
+        if (type !== Frame.request) return;
+        setTimeout(
+          () =>
+            socket.end(
+              encodeFrame(
+                Frame.exit,
+                JSON.stringify({ code: 137, signal: null, outOfMemory: { limit: '3g', backend: 'docker' } }),
+              ),
+            ),
+          150,
+        );
+      });
+      socket.on('data', (chunk: Buffer) => reader.push(chunk));
+    });
+    await new Promise<void>((resolve) => late.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = `127.0.0.1:${(late.address() as AddressInfo).port}`;
+      const result = await runCommandInContainer(address, { ...input, timeoutMs: 50 }, () => {});
+      expect(result).toEqual({ kind: 'out_of_memory', oom: { limit: '3g', backend: 'docker' } });
+    } finally {
+      late.close();
+    }
   });
 
   it('says nothing about memory, and still removes the container, otherwise', async () => {

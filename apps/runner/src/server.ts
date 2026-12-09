@@ -6,6 +6,7 @@ import {
   createLogger,
   environmentProblem,
   isEnvironmentImageOf,
+  siteListProblem,
 } from '@devailoop/runner-shared';
 import { type EnsureBaseImageInput, ensureBaseImageProblem } from './agent-base';
 import { PULLING_LOG, screenshotProblem } from './screenshot';
@@ -13,14 +14,21 @@ import type { ContainerBackend, EngineContainer, RunEvents } from './backend';
 import { allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
 import { type EngineProfile, profileOf } from './engines';
 import { keepListProblem } from './images';
+import { containerRuntimeProblem } from './container-runtime';
 import {
   type BaseImageReply,
   type BindInstanceReply,
   type EngineContainerReply,
+  type EngineEndedFrame,
+  type ExitFrame,
   Frame,
   FrameReader,
   type HelloReply,
+  type PageReadingRefusal,
+  type ContainerRuntimeRefusal,
+  type ContainerRuntimeRequest,
   RUNNER_PROTOCOL_VERSION,
+  UNKNOWN_REQUEST,
   type RunnerRequest,
   encodeFrame,
 } from './protocol';
@@ -42,12 +50,52 @@ const isProjectId = (value: unknown): value is number =>
 
 type FrameHandler = { onFrame?: (type: number, payload: Buffer) => void };
 
+/** The problem with a request's `pageReading`, as the worker reads it; null when there is none or it is fine. */
+function pageReadingRequestProblem(request: { pageReading?: { sites: string[] } }): string | null {
+  if (request.pageReading === undefined) return null;
+  const sites = (request.pageReading as { sites?: unknown } | null)?.sites;
+  const listProblem = siteListProblem(sites);
+  return listProblem ? `pageReading: ${listProblem}` : null;
+}
+
+/** The problem with a request's `containerRuntime`: its own, or that it lacks `pageReading`, whose sites are its egress allowlist. */
+function containerRuntimeRequestProblem(request: {
+  pageReading?: { sites: string[] };
+  containerRuntime?: ContainerRuntimeRequest;
+}): string | null {
+  if (request.containerRuntime === undefined) return null;
+  const wanted = containerRuntimeProblem(request.containerRuntime);
+  if (wanted) return `containerRuntime: ${wanted}`;
+  // The sidecar's one way out is the session's egress proxy, whose allowlist is the Project's.
+  if (!request.pageReading) return 'containerRuntime needs pageReading, which carries the egress allowlist';
+  return null;
+}
+
+const containerRuntimeOf = (request: ContainerRuntimeRequest): ContainerRuntimeRequest => ({
+  kind: request.kind,
+  ...(request.minApiVersion ? { minApiVersion: request.minApiVersion } : {}),
+});
+
 /**
  * The runner: the only part of DevAILoop that may start containers. It does only what a request names, and
  * checks every request before its backend runs it, so a caller cannot widen what a container may do.
  */
 export function createRunnerServer(options: RunnerServerOptions): Server {
   const { backend } = options;
+  /** The exit frame's payload; the memory limit goes with it when the container was killed for it. */
+  const exitFrame = (
+    code: number | null,
+    signal: string | null,
+    outOfMemory: boolean,
+    pageReadingLost = false,
+    containerEnded = false,
+  ): ExitFrame => ({
+    code,
+    signal,
+    ...(containerEnded ? { containerEnded: true as const } : {}),
+    ...(pageReadingLost ? { pageReadingLost: true as const } : {}),
+    ...(outOfMemory ? { outOfMemory: { limit: backend.memoryLimit ?? '', backend: backend.kind } } : {}),
+  });
   const log = options.log ?? ((line: string) => runnerLog.info(line));
   // The instance the worker belongs to, once it has said.
   let instance: string | undefined;
@@ -59,8 +107,8 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
   };
   const updater = options.updater({ busy, log });
 
-  const refuseWith = (socket: Socket, message: string) =>
-    socket.end(encodeFrame(Frame.error, JSON.stringify({ message })));
+  const refuseWith = (socket: Socket, message: string, refusal?: PageReadingRefusal | ContainerRuntimeRefusal) =>
+    socket.end(encodeFrame(Frame.error, JSON.stringify({ message, ...refusal })));
 
   async function bindInstance(wanted: unknown): Promise<BindInstanceReply> {
     if (typeof wanted !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(wanted))
@@ -84,7 +132,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
    * named and labelled it, never in an image of anyone else's choosing.
    */
   async function imageProblem(
-    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-command' | 'engine-container' }>,
+    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-container' }>,
   ): Promise<string | null> {
     const { image, project, projectId } = request;
     if (image === undefined || image === null || image === backend.defaultImage) return null;
@@ -98,7 +146,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
   /** Looks at the image a request names, and says on the socket why it may not be used. Whether to go on. */
   async function imageAllowed(
     socket: Socket,
-    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-command' | 'engine-container' }>,
+    request: Extract<RunnerRequest, { kind: 'session' | 'command' | 'engine-container' }>,
   ): Promise<boolean> {
     let imageRefused: string | null;
     try {
@@ -143,6 +191,14 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     if (problem || !Array.isArray(request.args) || request.args.some((arg) => typeof arg !== 'string')) {
       return refuse(problem ?? 'the arguments must be a list of strings');
     }
+    {
+      const problem = pageReadingRequestProblem(request);
+      if (problem) return refuse(problem);
+    }
+    {
+      const problem = containerRuntimeRequestProblem(request);
+      if (problem) return refuse(problem);
+    }
     if (!(await imageAllowed(socket, request))) return;
 
     let ended = false;
@@ -155,16 +211,18 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         args: request.args,
         profile,
         readOnly: request.readOnly === true,
+        ...(request.pageReading ? { pageReading: { sites: request.pageReading.sites } } : {}),
+        ...(request.containerRuntime ? { containerRuntime: containerRuntimeOf(request.containerRuntime) } : {}),
       },
       {
         ...outputTo(socket),
-        error: (message) => {
+        error: (message, refusal) => {
           ended = true;
-          refuse(message);
+          refuseWith(socket, message, refusal);
         },
-        exit: ({ code, signal }) => {
+        exit: ({ code, signal, outOfMemory, pageReadingLost }) => {
           ended = true;
-          socket.end(encodeFrame(Frame.exit, JSON.stringify({ code, signal })));
+          socket.end(encodeFrame(Frame.exit, JSON.stringify(exitFrame(code, signal, outOfMemory, pageReadingLost))));
         },
       },
     );
@@ -190,7 +248,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
   /** Runs a Project's command in a container of its own, streaming the output, until it ends or its time is up. */
   async function serveCommand(
     socket: Socket,
-    request: Extract<RunnerRequest, { kind: 'command' | 'engine-command' }>,
+    request: Extract<RunnerRequest, { kind: 'command' }>,
     reader: FrameHandler,
   ) {
     const early: [number, Buffer][] = [];
@@ -198,14 +256,12 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     const refuse = (message: string) => refuseWith(socket, message);
     if (typeof request.project !== 'string' || !PROJECT_CODE_PATTERN.test(request.project))
       return refuse('a command must name its Project by its code');
-    const problem =
-      cwdProblem(request.cwd, request.project) ??
-      commandListsProblem(
-        request.kind === 'engine-command'
-          ? { ...request, denyWrite: request.denyWrite, readOnly: request.readOnly }
-          : request,
-      );
+    const problem = cwdProblem(request.cwd, request.project) ?? commandListsProblem(request);
     if (problem) return refuse(problem);
+    {
+      const wanted = pageReadingRequestProblem(request) ?? containerRuntimeRequestProblem(request);
+      if (wanted) return refuse(wanted);
+    }
     if (!(await imageAllowed(socket, request))) return;
 
     let ended = false;
@@ -218,19 +274,20 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         script: request.script,
         allowedDomains: request.allowedDomains,
         denyRead: request.denyRead,
-        ...(request.kind === 'engine-command' ? { denyWrite: request.denyWrite, readOnly: request.readOnly } : {}),
+        ...(request.pageReading ? { pageReading: { sites: request.pageReading.sites } } : {}),
+        ...(request.containerRuntime ? { containerRuntime: containerRuntimeOf(request.containerRuntime) } : {}),
       },
       {
         ...outputTo(socket),
-        error: (message) => {
+        error: (message, refusal) => {
           ended = true;
           clearTimeout(timer);
-          refuse(message);
+          refuseWith(socket, message, refusal);
         },
-        exit: ({ code, signal }) => {
+        exit: ({ code, signal, outOfMemory }) => {
           ended = true;
           clearTimeout(timer);
-          socket.end(encodeFrame(Frame.exit, JSON.stringify({ code, signal })));
+          socket.end(encodeFrame(Frame.exit, JSON.stringify(exitFrame(code, signal, outOfMemory))));
         },
       },
     );
@@ -293,9 +350,13 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     const started = await backend.startEngineContainer(
       { project: request.project, image: request.image || undefined, cwd: request.cwd, readOnly: request.readOnly },
       abort.signal,
-      () => {
+      ({ outOfMemory }) => {
         engineContainers.delete(handle);
-        socket.end();
+        const ended: EngineEndedFrame = outOfMemory
+          ? { outOfMemory: { limit: backend.memoryLimit ?? '', backend: backend.kind } }
+          : {};
+        if (outOfMemory) socket.end(encodeFrame(Frame.ended, JSON.stringify(ended)));
+        else socket.end();
       },
     );
     if (started === null) return;
@@ -349,12 +410,20 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           clearTimeout(timer);
           refuse(message);
         },
-        exit: ({ code, signal }) => {
+        exit: ({ code, signal, outOfMemory, containerEnded }) => {
           ended = true;
           clearTimeout(timer);
           // The group's kill shows as an exit code of the shell (9), not as a signal: a command out of time is told as killed.
+          // One that ran out of memory is told so even then.
           socket.end(
-            encodeFrame(Frame.exit, JSON.stringify(timedOut ? { code: null, signal: 'SIGKILL' } : { code, signal })),
+            encodeFrame(
+              Frame.exit,
+              JSON.stringify(
+                timedOut && !outOfMemory
+                  ? { code: null, signal: 'SIGKILL' }
+                  : exitFrame(code, signal, outOfMemory, false, containerEnded),
+              ),
+            ),
           );
         },
       },
@@ -479,7 +548,6 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         updater.updating() &&
         (request.kind === 'session' ||
           request.kind === 'command' ||
-          request.kind === 'engine-command' ||
           request.kind === 'engine-container' ||
           request.kind === 'build-image' ||
           request.kind === 'screenshot' ||
@@ -494,8 +562,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         request.kind === 'build-image' ||
         request.kind === 'screenshot' ||
         request.kind === 'ensure-base-image' ||
-        request.kind === 'engine-container' ||
-        request.kind === 'engine-command'
+        request.kind === 'engine-container'
       ) {
         activeWork++;
         socket.on('close', () => void activeWork--);
@@ -503,7 +570,6 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
       const makes =
         request.kind === 'session' ||
         request.kind === 'command' ||
-        request.kind === 'engine-command' ||
         request.kind === 'engine-container' ||
         request.kind === 'build-image' ||
         request.kind === 'check-local-llm';
@@ -521,7 +587,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
       function dispatch(request: RunnerRequest) {
         if (request.kind === 'session') {
           serveSession(socket, request, state).catch(failed);
-        } else if (request.kind === 'command' || request.kind === 'engine-command') {
+        } else if (request.kind === 'command') {
           serveCommand(socket, request, state).catch(failed);
         } else if (request.kind === 'engine-container') {
           serveEngineContainer(socket, request, state).catch(failed);
@@ -576,7 +642,14 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
               failed,
             );
         } else {
-          socket.end(encodeFrame(Frame.error, JSON.stringify({ message: 'the runner does not do that' })));
+          socket.end(
+            encodeFrame(
+              Frame.error,
+              JSON.stringify({
+                message: `${UNKNOWN_REQUEST}: "${String((request as { kind?: unknown }).kind)}" (the worker and the runner do not match; update the older of the two)`,
+              }),
+            ),
+          );
         }
       }
     });

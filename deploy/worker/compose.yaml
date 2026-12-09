@@ -254,7 +254,7 @@ services:
       # The revision of this file, which the worker reports so that the Workers page can flag a file older than
       # the one the server offers. Derived from the file's content (packages/core/src/compose-revision.ts); do not
       # edit it by hand: the test in apps/server/test/compose-environment.test.ts names the value to set. Not interpolated, so .env cannot change it.
-      DEVAILOOP_COMPOSE_REVISION: "2dad63ed55c1"
+      DEVAILOOP_COMPOSE_REVISION: "a89813d6af3f"
       DEVAILOOP_RUNNER: ${DEVAILOOP_RUNNER:-runner:7070}
     volumes:
       # Mirrors, working copies and the Agent's session transcripts. Keep it.
@@ -271,14 +271,18 @@ services:
   # The pin is the version and the digest of the image built from the public source, so a moved tag
   # cannot change what runs here.
   runner:
-    # DIGEST PENDING: 0.6.0 carries buildctl (BuildKit v0.35.1) for image builds on Kubernetes. Tag runner-v0.6.0, then pin
-    # devailoop-runner:0.6.0@sha256:<digest of the index> here (docs/ci-cd.md, "Releasing the runner").
-    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-rbfarrugia}/devailoop-runner:0.6.0
+    # DIGEST PENDING: 0.7.0 carries the container runtime (a Docker-API sidecar for a session, docs/container-runtime.md). Tag
+    # runner-v0.7.0, then pin devailoop-runner:0.7.0@sha256:<digest of the index> here (docs/ci-cd.md, "Releasing the runner").
+    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.7.0
     restart: unless-stopped
     environment:
       DEVAILOOP_DATA_VOLUME: ${DEVAILOOP_DATA_VOLUME:-}
+      # Empty: the runner accepts images signed by the devailoop repository of its image's owner. A fork published under
+      # another repository name sets that name here (docs/remote-worker.md, "Updating the runner").
+      DEVAILOOP_SIGNING_REPOSITORY: ${DEVAILOOP_SIGNING_REPOSITORY:-}
       # What each Agent container may take from the host (docs/agent-containers.md, "What a
-      # container may take"). Empty means the default: 8g, 4096 processes, no hard CPU cap, and the
+      # container may take"). Empty means the default: 3g for each session and command container (8g
+      # for the Environment builder unless this is set), 4096 processes, no hard CPU cap, and the
       # runner's own system-call profile, and no AppArmor profile (Docker's own refuses the sandbox's
       # mounts on Ubuntu). Set DEVAILOOP_AGENT_SECCOMP=unconfined only if a host cannot use that
       # profile, and DEVAILOOP_AGENT_APPARMOR only to name a profile of your own loaded on the host.
@@ -287,8 +291,27 @@ services:
       DEVAILOOP_AGENT_CPUS: ${DEVAILOOP_AGENT_CPUS:-}
       DEVAILOOP_AGENT_SECCOMP: ${DEVAILOOP_AGENT_SECCOMP:-}
       DEVAILOOP_AGENT_APPARMOR: ${DEVAILOOP_AGENT_APPARMOR:-}
+      # The container runtime, a Docker-API sidecar for the sessions of a Project that has the setting on
+      # (docs/container-runtime.md). Off while DEVAILOOP_CONTAINER_RUNTIME_IMAGE is empty: set it to the sidecar
+      # image, pinned by digest. Empty means the default for the rest: rootless mode, 4g, 2048 processes, no CPU cap
+      # and 4 sessions at once. Privileged mode (which Dagger needs) also needs DEVAILOOP_CONTAINER_RUNTIME_SINGLE_TENANT=yes,
+      # your statement that this host is single-tenant and disposable. The worker needs DEVAILOOP_CONTAINER_RUNTIME=yes too.
+      DEVAILOOP_CONTAINER_RUNTIME_IMAGE: ${DEVAILOOP_CONTAINER_RUNTIME_IMAGE:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MODE: ${DEVAILOOP_CONTAINER_RUNTIME_MODE:-}
+      DEVAILOOP_CONTAINER_RUNTIME_SINGLE_TENANT: ${DEVAILOOP_CONTAINER_RUNTIME_SINGLE_TENANT:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MEMORY: ${DEVAILOOP_CONTAINER_RUNTIME_MEMORY:-}
+      DEVAILOOP_CONTAINER_RUNTIME_PIDS: ${DEVAILOOP_CONTAINER_RUNTIME_PIDS:-}
+      DEVAILOOP_CONTAINER_RUNTIME_CPUS: ${DEVAILOOP_CONTAINER_RUNTIME_CPUS:-}
+      DEVAILOOP_CONTAINER_RUNTIME_SESSIONS: ${DEVAILOOP_CONTAINER_RUNTIME_SESSIONS:-}
+      # Optional Docker Hub pull-through mirror for the container runtime (docs/container-runtime.md,
+      # "The Docker Hub mirror"). Setting the image turns it on; pin it by digest. Also read from .env:
+      # _SITES, _TTL, _MAX_SIZE, _SESSION_BYTES, _SESSION_RATE, and _USERNAME with _PASSWORD (a read-only
+      # Docker Hub token; keep .env at mode 0600). Add the variables you use to this list.
+      # DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE:-}
+      # DEVAILOOP_CONTAINER_RUNTIME_MIRROR_USERNAME: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_USERNAME:-}
+      # DEVAILOOP_CONTAINER_RUNTIME_MIRROR_PASSWORD: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_PASSWORD:-}
       # The BuildKit image of the builder that runs Environment builds, under the same limits. Empty
-      # means moby/buildkit:buildx-stable-1, pulled from Docker Hub; name another for a mirror.
+      # means moby/buildkit:v0.35.1 (the BuildKit of the runner image), pulled from Docker Hub; name another for a mirror, which is then yours to keep in step.
       DEVAILOOP_BUILDKIT_IMAGE: ${DEVAILOOP_BUILDKIT_IMAGE:-}
       # The runner updates itself to the version the server recommends when the worker asks (docs/remote-worker.md,
       # "Updating the runner"). Set DEVAILOOP_RUNNER_UPDATES=off in .env to pin the version above on purpose.

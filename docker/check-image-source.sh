@@ -4,7 +4,8 @@
 # With --tarball it checks a .tar.gz instead, the worker bundle the server image carries, and also
 # fails on any claude-agent-sdk package: the bundle never holds Claude Code.
 # With --server-dir (or --server, for an image), it checks the published server image instead, which holds the
-# source of the server and the web app on purpose, but nothing that must stay private: no apps/licensing, no
+# server's bundled JavaScript and the built web app, but no source: no .ts file outside node_modules, no
+# apps/ or packages/ source tree, and nothing that must stay private: no apps/licensing, no
 # .env, .secrets, .git or .npmrc, no key or token, no Claude Code, and a worker bundle that passes --tarball
 # and holds no native (.node) file; --server also checks each layer of the image on its own (--layers).
 # See docs/ci-cd.md.
@@ -30,6 +31,9 @@ $1"; }
   # Paths. Only the Amazon RDS certificate authorities are kept as .pem files outside node_modules.
   add "$(grep -E '(^|/)apps/licensing(/|$)|(^|/)packages/licensing(/|$)|(^|/)node_modules/(\.pnpm/)?@devailoop[+/]licensing|claude-agent-sdk|opencode-linux-|(^|/)\.env(\.[^/]*)?$|(^|/)\.secrets(/|$)|(^|/)\.git(/|$)' "$files" | head -n 50 || true)"
   add "$(grep -Ev '(^|/)node_modules/' "$files" | grep -E '(^|/)\.npmrc$|\.(pem|key|p12|pfx)$' | grep -Ev '^app/certs/aws-rds-global-bundle\.pem$' | head -n 50 || true)"
+  # Source: the server runs from its bundle, so no TypeScript and no source tree of the repository.
+  add "$(grep -E '^app/(apps/(server|worker|runner|web/(src|test))|packages)(/|$)' "$files" | head -n 50 || true)"
+  add "$(grep -Ev '(^|/)node_modules/' "$files" | grep -E '\.(ts|tsx|mts|cts)$' | grep -Ev '\.d\.(ts|mts|cts)$' | head -n 50 || true)"
   rm -f "$files"
   # Contents: a private key or a registry token in a file of the application (not in a dependency).
   if [ -d "$dir/app" ]; then
@@ -140,7 +144,7 @@ else
   docker export "$container" | tar -t > "$list"
 fi
 
-bad="$(sed 's|^\./||; s|^/||' "$list" | grep -E '(^|/)apps/(server|web)(/|$)|(^|/)packages/[^/]+/src(/|$)|(^|/)node_modules/(\.pnpm/)?@devailoop[+/]|\.ts$' \
+bad="$(sed 's|^\./||; s|^/||' "$list" | grep -E '(^|/)apps/(server|web|licensing)(/|$)|(^|/)packages/[^/]+/src(/|$)|(^|/)node_modules/(\.pnpm/)?@devailoop[+/]|\.ts$' \
   | grep -Ev '(^|/)node_modules/' | head -n 50 || true)"
 # .ts outside node_modules is covered above; the next two rules apply inside node_modules.
 inside="$(sed 's|^\./||; s|^/||' "$list" | grep -E '(^|/)node_modules/(\.pnpm/)?@devailoop[+/]' | head -n 50 || true)"

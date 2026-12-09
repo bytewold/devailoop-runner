@@ -1,7 +1,8 @@
 import { type AddressInfo, type Server, createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { helloInContainer } from '../src/client';
-import { Frame, RUNNER_PROTOCOL_VERSION, encodeFrame } from '../src/protocol';
+import { connect } from 'node:net';
+import { helloInContainer, screenshotInContainer } from '../src/client';
+import { Frame, FrameReader, RUNNER_PROTOCOL_VERSION, UNKNOWN_REQUEST, encodeFrame } from '../src/protocol';
 import { type Docker, createRunner } from '../src/docker-backend';
 
 let server: Server | undefined;
@@ -68,6 +69,35 @@ describe('hello', () => {
       }),
     );
     expect(await helloInContainer(address)).toEqual({ unsupported: true });
+  });
+
+  it('is unsupported by a runner whose refusal names the request after the marker', async () => {
+    const message = `${UNKNOWN_REQUEST}: "future-request" (the worker and the runner do not match; update the older of the two)`;
+    const address = await listen(() =>
+      createServer((socket) => {
+        socket.on('data', () => socket.end(encodeFrame(Frame.error, JSON.stringify({ message }))));
+      }),
+    );
+    expect(await helloInContainer(address)).toEqual({ unsupported: true });
+    expect(await screenshotInContainer(address, [{ html: '<p>x</p>' }])).toMatchObject({ unsupported: true });
+  });
+
+  it('is what a runner answers to a request it does not know, naming it', async () => {
+    const address = await listen(() =>
+      createRunner({ docker, image: 'devailoop-agent-base', dataVolume: 'vol', log: () => {} }),
+    );
+    const [host, port] = address.split(':');
+    const message = await new Promise<string>((resolve, reject) => {
+      const socket = connect({ host, port: Number(port) });
+      const reader = new FrameReader((type, payload) => {
+        if (type === Frame.error) resolve((JSON.parse(payload.toString('utf8')) as { message: string }).message);
+      });
+      socket.on('data', (chunk: Buffer) => reader.push(chunk));
+      socket.on('error', reject);
+      socket.write(encodeFrame(Frame.request, JSON.stringify({ kind: 'engine-command' })));
+    });
+    expect(message.startsWith(UNKNOWN_REQUEST)).toBe(true);
+    expect(message).toContain('"engine-command"');
   });
 
   it('is unreachable when nothing listens', async () => {

@@ -18,7 +18,7 @@ export const Frame = {
   stdout: 0x10,
   /** Runner to worker: bytes the process wrote to stderr. */
   stderr: 0x11,
-  /** Runner to worker, last: how the process ended, as JSON `{ code, signal }`. */
+  /** Runner to worker, last: how the process ended, as JSON `ExitFrame`. */
   exit: 0x12,
   /** Runner to worker, last: the answer to a request that is not a session, as JSON. */
   reply: 0x13,
@@ -26,16 +26,116 @@ export const Frame = {
   error: 0x14,
   /** Runner to worker, during a build: output of the build and of the sandbox check, as text. */
   log: 0x15,
+  /** Runner to worker, last, on an engine container's connection: the container ended, as JSON `EngineEndedFrame`. */
+  ended: 0x16,
 } as const;
+
+/**
+ * Present in the exit frame when the container was killed for passing its memory limit. `limit` is the runner's
+ * setting in Docker's size format (`3g`), on either backend. Older runners leave it out.
+ */
+export interface OutOfMemory {
+  limit: string;
+  backend: 'docker' | 'kubernetes';
+}
+
+/** The payload of the `ended` frame: a session container of the new engine ended, killed for memory or not. Older runners never send it. */
+export interface EngineEndedFrame {
+  outOfMemory?: OutOfMemory;
+}
+
+/** The payload of the exit frame. */
+export interface ExitFrame {
+  code: number | null;
+  signal: string | null;
+  outOfMemory?: OutOfMemory;
+  /** The exec of a session container that ran out of memory with the whole container ended, not only the command. */
+  containerEnded?: true;
+  /** Protocol 6: the session ended because its egress proxy did (page reading stopped); the worker may start a new chat without it. */
+  pageReadingLost?: true;
+}
+
+/**
+ * Protocol 6: why a session that asked for page reading was refused, in the error frame beside `message`. `busy` is the
+ * runner's limit of such sessions at once; `not-configured` is a runner or backend that cannot do it; `check-failed` is a
+ * self-test that found the session's network open; `model-unreachable` is a proxy that did not tunnel to the model.
+ */
+export type PageReadingUnavailableReason = 'busy' | 'not-configured' | 'check-failed' | 'model-unreachable';
+
+/**
+ * Protocol 7: the container runtime a session asks for. `docker-api` is a Docker-Engine-API endpoint the runner starts for the
+ * session, as a sidecar on the session's internal network; the only kind there is. `minApiVersion` is the oldest API version
+ * the client needs (`1.41`); the runner refuses the session when its runtime is older.
+ */
+export interface ContainerRuntimeRequest {
+  kind: 'docker-api';
+  minApiVersion?: string;
+}
+
+/** Protocol 7: the sidecar's host name on the session's network, as `DOCKER_HOST` has it, whatever the sidecar's container is called. */
+export const CONTAINER_RUNTIME_HOST = 'container-runtime';
+
+/**
+ * Protocol 9: where the session reaches the sidecar. The runner starts a bridge outside the sandbox (socat, hard-wired to the sidecar)
+ * that listens on this socket, in a directory the session has read-only; `DOCKER_HOST` is `unix://` this path. One constant, so the
+ * bridge, the mounts, the variable, the pod spec and the sandbox settings cannot disagree.
+ */
+export const CONTAINER_RUNTIME_SOCKET_DIR = '/run/devailoop-runtime';
+export const CONTAINER_RUNTIME_SOCKET = `${CONTAINER_RUNTIME_SOCKET_DIR}/docker.sock`;
+/**
+ * Protocol 9, Docker runners: the docker client's configuration directory (`DOCKER_CONFIG`), beside the socket and read-only to
+ * the session. Its `config.json` names the session's egress proxy under `proxies`, which the docker client gives every container
+ * it starts: Dagger's engine, which pulls for itself, then pulls through the proxy and so only from the Project's allowlist.
+ */
+export const CONTAINER_RUNTIME_DOCKER_CONFIG = `${CONTAINER_RUNTIME_SOCKET_DIR}/docker`;
+
+/**
+ * Protocol 9: the sandbox's network settings of a session or command that has a container runtime. srt on Linux cannot allow one
+ * unix socket path (`allowUnixSockets` is macOS only there); the only switch is `allowAllUnixSockets`, which lifts its AF_UNIX
+ * block. It is given only where a runtime is, and no other family is opened; the bridge's socket is the only socket the session's
+ * container holds outside the sandbox (docs/agent-security.md). `allowUnixSockets` names the path for macOS and as the intent.
+ */
+export const containerRuntimeSandboxNetwork = () => ({
+  allowAllUnixSockets: true,
+  allowUnixSockets: [CONTAINER_RUNTIME_SOCKET],
+});
+
+/** Protocol 7: why a session that asked for a container runtime was refused, in the error frame beside `message`. */
+export interface ContainerRuntimeRefusal {
+  code: 'container-runtime-unavailable';
+  reason: 'not-enabled' | 'not-supported' | 'busy' | 'failed';
+}
+
+/** The error frame's extra fields for a refused page-reading session. */
+export interface PageReadingRefusal {
+  code: 'page-reading-unavailable';
+  reason: PageReadingUnavailableReason;
+}
 
 /**
  * The version of what the worker and the runner say to each other, counted from 1. The runner is
  * the one component customers update by hand, so the protocol is additive: a new request adds 1
  * here, and the worker raises the minimum it needs (`MIN_RUNNER_PROTOCOL_VERSION` in the worker's
  * runner-check.ts) only when it starts sending a request that older runners do not know.
- * Version 1 is every request below, `hello` included. Version 5 adds `screenshot`.
+ * Version 1 is every request below, `hello` included. Version 5 adds `screenshot`. Version 6 adds `pageReading` to `session`:
+ * a runner older than 6 ignores it and would run the session with open egress, so the worker sends it only to a runner that reports 6 or later.
+ * Version 7 adds `containerRuntime` to `session`: a runner older than 7 ignores it and starts no sidecar, so the worker sends it
+ * only to a runner that reports 7 or later.
+ * Version 8 adds `pageReading` and `containerRuntime` to `command` (a Test step's command): a runner older than 8 ignores them and
+ * would run the command with the sandbox's own network and no sidecar, so the worker sends them only to a runner that reports 8 or later.
+ * Version 9 changes how a session or command reaches its container runtime: a unix socket (`CONTAINER_RUNTIME_SOCKET`) instead of
+ * `tcp://container-runtime:2375`, which cannot carry Docker's hijacked streams (`exec`, `attach`) out of the sandbox. A runner older than 9
+ * sets the TCP address, so the worker asks for a runtime only from a runner that reports 9 or later.
+ * Protocol 2 had `engine-command`, one container for each command of the new engine; it was removed when the
+ * worker began to need protocol 3 (DAIL-1626), and the version was not changed: a worker checks only a minimum.
  */
-export const RUNNER_PROTOCOL_VERSION = 5;
+export const RUNNER_PROTOCOL_VERSION = 9;
+
+/**
+ * What the runner's refusal of a request it does not know starts with. The worker's client takes it, as the
+ * whole text or as its start, to mean that the runner is older than the worker and needs an update.
+ */
+export const UNKNOWN_REQUEST = 'the runner does not do that';
 
 export type FrameType = (typeof Frame)[keyof typeof Frame];
 
@@ -63,6 +163,19 @@ export type RunnerRequest =
        * sandbox's own `denyWrite`. An older runner ignores it, and the sandbox alone holds.
        */
       readOnly?: boolean;
+      /**
+       * Protocol 6: the session may open pages. It runs on a network of its own whose only way out is an egress proxy that
+       * tunnels HTTPS to these sites (exact names, `*.name`, `*`) and to the model endpoint, only to public addresses. The
+       * list is fixed for the session. Refused with `PageReadingRefusal` when the runner cannot make that network safe.
+       */
+      pageReading?: { sites: string[] };
+      /**
+       * Protocol 7: a Docker-API sidecar for this session, on the page-reading network behind its egress proxy, so it needs
+       * `pageReading` (whose sites are the Project's allowlist). The runner sets DOCKER_HOST (protocol 9: `unix://` CONTAINER_RUNTIME_SOCKET; 7 and 8
+       * set `tcp://container-runtime:2375` and TESTCONTAINERS_HOST_OVERRIDE), TESTCONTAINERS_RYUK_DISABLED and, on Docker, DOCKER_CONFIG
+       * (CONTAINER_RUNTIME_DOCKER_CONFIG) in the session; the worker cannot. Refused with `ContainerRuntimeRefusal`.
+       */
+      containerRuntime?: ContainerRuntimeRequest;
     }
   /**
    * Run a shell script (a Project's Test command) in a working copy of `project`, in its
@@ -79,32 +192,16 @@ export type RunnerRequest =
       image?: string | null;
       allowedDomains: string[];
       denyRead: string[];
-    }
-  /**
-   * Protocol 2. Run one command of the new agent engine (whose loop and file tools stay in the worker) in
-   * a working copy of `project`, in its Environment image, under `srt` and with no credential. Unlike
-   * `command`, the runner decides where it may write (the home and the working copy, or nowhere when
-   * `readOnly`, when the working copy is also mounted read-only); the worker can only add to what is closed: `denyRead` and `denyWrite`. An older runner
-   * refuses the kind, so the sandbox is never weaker than asked for.
-   */
-  | {
-      kind: 'engine-command';
-      cwd: string;
-      script: string;
-      timeoutMs: number;
-      project: string;
-      projectId?: number;
-      image?: string | null;
-      allowedDomains: string[];
-      denyRead: string[];
-      denyWrite: string[];
-      readOnly: boolean;
+      /** Protocol 8: as for `session`, with no model endpoint: the command's container runs on the internal network behind the egress proxy, which tunnels to these sites only. */
+      pageReading?: { sites: string[] };
+      /** Protocol 8: as for `session`; needs `pageReading`. */
+      containerRuntime?: ContainerRuntimeRequest;
     }
   /**
    * Protocol 3. A container of its own for one session of the new agent engine, which runs every
    * command of that session (`engine-exec`) instead of one container for each. The connection stays
    * open after the reply `{ handle }` and is the container's lease: when it closes, for whatever reason,
-   * the runner removes the container. Made as an `engine-command` container is (the same mounts, no
+   * the runner removes the container. Made as a `command` container is (the same mounts, no
    * variable of the worker's, the image the runner checked), and fixed for its life: its Project, working
    * directory, `readOnly` and image. A read-only container has the working copy mounted read-only.
    */
@@ -118,7 +215,7 @@ export type RunnerRequest =
     }
   /**
    * Protocol 3. One command in the container `handle` names, on a connection of its own, with the
-   * frames and the rules of `engine-command`, worked out afresh for this command. Refused when the
+   * frames of `command`, with the rules of the new engine (`denyWrite`, `readOnly`), worked out afresh for this command. Refused when the
    * handle is not of a container whose connection is still open, or when `cwd`, `project` or `readOnly`
    * are not the container's own. There is no image: the container has its own. Kill, time-out or a
    * dropped connection end only this command's process group; the container stays.

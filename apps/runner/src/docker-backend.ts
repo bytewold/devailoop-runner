@@ -69,6 +69,10 @@ import {
   type ScreenshotReply,
 } from './protocol';
 import { localLlmReply, sandboxCheckReply } from './check-replies';
+import { MEMORY_EVENTS_COMMAND, commandRanOutOfMemory, oomKillCount } from './out-of-memory';
+import { containerRuntimeSettings, createContainerRuntime, removeLeftoverRuntimeVolumes } from './container-runtime';
+import { removeLeftoverMirror } from './mirror';
+import { createPageReadingRunner, pageReadingLimit, removeLeftoverEgressNetworks } from './page-reading';
 import {
   MAX_SCREENSHOT_OUTPUT_BYTES,
   screenshotImageOf,
@@ -110,6 +114,10 @@ export interface DockerBackendOptions {
   self?: string;
   /** How long the screenshot container may run; worked out from the number of variants when not given. Replaced in tests. */
   screenshotLimitMs?: number;
+  /** The image the egress proxy and its self-test run in: the runner's own, found through `self`, unless this (or DEVAILOOP_EGRESS_PROXY_IMAGE) names one. */
+  egressProxyImage?: string;
+  /** The most page-reading sessions at once; DEVAILOOP_PAGE_READING_SESSIONS, else 8. */
+  pageReadingSessions?: number;
 }
 
 export interface RunnerOptions extends DockerBackendOptions {
@@ -124,7 +132,7 @@ export function createRunner(options: RunnerOptions): Server {
   return createRunnerServer({
     backend: createDockerBackend({
       verifyImage: selfUpdate?.cosign
-        ? (image) => verifyScreenshotImage(selfUpdate.cosign, selfUpdate.trustedRoot, image)
+        ? (image) => verifyScreenshotImage(selfUpdate.cosign, selfUpdate.trustedRoot, image, selfUpdate.env)
         : undefined,
       self: selfUpdate?.self || undefined,
       ...options,
@@ -148,6 +156,16 @@ const runnerLog = createLogger('runner');
 const containerName = (kind: string) => `devailoop-${kind}-${randomBytes(6).toString('hex')}`;
 
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
+
+/** How many processes the kernel has killed for memory in a running container (cgroup v2), or null when that cannot be read. */
+async function engineOomKills(docker: Docker, name: string): Promise<number | null> {
+  try {
+    const events = await docker.exec(['exec', name, ...MEMORY_EVENTS_COMMAND]);
+    return events.code === 0 ? oomKillCount(events.stdout) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Removes the containers of sessions that were cut off, such as by a restart of the runner or the worker. */
 export async function removeLeftoverContainers(docker: Docker, owner: string): Promise<number> {
@@ -178,7 +196,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
   let preparing: Promise<unknown> = Promise.resolve();
   const prepareBuild = (): Promise<{ base: BaseExport } | { problem: string }> => {
     const prepared = preparing.then(async () => {
-      const problem = await ensureBuilder(docker, builder, limits);
+      const problem = await ensureBuilder(docker, builder, limits, log);
       if (problem) return { problem };
       const base = await exportBaseImage(docker, AGENT_BASE_IMAGE);
       return 'problem' in base ? { problem: base.problem } : { base };
@@ -408,7 +426,85 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     });
   }
 
-  const memoryReason = `The build ran out of memory at the builder's limit of ${limits.memory}. DEVAILOOP_AGENT_MEMORY on the runner raises the limit.`;
+  async function egressProxyImage(): Promise<string | null> {
+    const given = options.egressProxyImage ?? (options.env ?? process.env).DEVAILOOP_EGRESS_PROXY_IMAGE?.trim();
+    if (given) return given;
+    if (!options.self) return null;
+    // By id, so that it is the image this runner runs, whatever its tag has become.
+    const found = await docker.exec(['container', 'inspect', '--format', '{{.Image}}', options.self]);
+    return found.code === 0 && found.stdout.trim() ? found.stdout.trim() : null;
+  }
+
+  const containerRuntime = createContainerRuntime({
+    docker,
+    log,
+    owner: options.dataVolume,
+    dataVolume: options.dataVolume,
+    instance: () => instance,
+    helperImage: egressProxyImage,
+    env: () => options.env ?? process.env,
+    name: containerName,
+  });
+
+  const runPageReading = createPageReadingRunner({
+    docker,
+    log,
+    runtime: containerRuntime,
+    owner: options.dataVolume,
+    instance: () => instance,
+    proxyImage: egressProxyImage,
+    limit:
+      options.pageReadingSessions ?? pageReadingLimit((options.env ?? process.env).DEVAILOOP_PAGE_READING_SESSIONS),
+    name: containerName,
+    startSession: ({ name, net, env, spec, runtimeSocket }, events) =>
+      'script' in spec
+        ? launch(
+            name,
+            `started ${name} on ${net.network} (command)`,
+            commandRunArgs({
+              name,
+              project: spec.project,
+              image: spec.image || options.image,
+              dataVolume: options.dataVolume,
+              instance,
+              limits,
+              cwd: spec.cwd,
+              script: spec.script,
+              allowedDomains: spec.allowedDomains,
+              denyRead: spec.denyRead,
+              pageReading: net,
+              env,
+              ...(runtimeSocket ? { runtimeSocket } : {}),
+            }),
+            env,
+            events,
+            true,
+          )
+        : launch(
+            name,
+            `started ${name} on ${net.network}`,
+            sessionRunArgs({
+              name,
+              project: spec.project,
+              image: spec.image || options.image,
+              dataVolume: options.dataVolume,
+              instance,
+              cwd: spec.cwd,
+              env,
+              args: spec.args,
+              profile: spec.profile,
+              limits,
+              readOnly: spec.readOnly,
+              pageReading: net,
+              ...(runtimeSocket ? { runtimeSocket } : {}),
+            }),
+            env,
+            events,
+            false,
+          ),
+  });
+
+  const memoryReason = `The build ran out of memory at the builder's limit of ${limits.buildMemory}. DEVAILOOP_AGENT_MEMORY on the runner raises the limit.`;
   const failedBuildReason = (built: { code: number | null; timedOut: boolean }) =>
     built.timedOut
       ? `The build took longer than ${Math.round(buildTimeLimitMs / 60_000)} minutes and was stopped.`
@@ -416,6 +512,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
 
   return {
     kind: 'docker',
+    memoryLimit: limits.memory,
     defaultImage: options.image,
 
     async environmentImageProblem(image, projectId, project) {
@@ -436,6 +533,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     },
 
     runSession(spec: SessionSpec, events) {
+      if (spec.pageReading) return runPageReading(spec, events);
       const name = containerName('session');
       const image = spec.image || options.image;
       return launch(
@@ -461,6 +559,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     },
 
     runCommand(spec: CommandSpec, events) {
+      if (spec.pageReading) return runPageReading(spec, events);
       const name = containerName('command');
       const image = spec.image || options.image;
       return launch(
@@ -477,9 +576,6 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           script: spec.script,
           allowedDomains: spec.allowedDomains,
           denyRead: spec.denyRead,
-          ...(spec.denyWrite !== undefined || spec.readOnly !== undefined
-            ? { denyWrite: spec.denyWrite, readOnly: spec.readOnly }
-            : {}),
         }),
         {},
         events,
@@ -488,12 +584,16 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     },
 
     async startEngineContainer(spec: EngineContainerSpec, signal, onEnded) {
+      /** Whether the kernel killed this container for memory: inspected once, when it ended, before it is removed. */
+      let endedForMemory: (oomKilled: boolean | null) => void = () => {};
+      const endVerdict = new Promise<boolean | null>((resolve) => (endedForMemory = resolve));
       const image = spec.image || options.image;
       const name = containerName('engine');
       let gone = false;
       const remove = () => {
         if (gone) return;
         gone = true;
+        endedForMemory(null);
         void docker.exec(['rm', '--force', name]);
       };
       const onAbort = () => {
@@ -531,9 +631,26 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       child.on('close', (code) => {
         log(`${name} ended (${code})`);
         const wasReady = ready;
-        remove();
-        if (wasReady) onEnded();
-        else problem ??= `the container did not start: ${firstLine(stderr) || `docker exited with ${code}`}`;
+        if (!wasReady) {
+          remove();
+          problem ??= `the container did not start: ${firstLine(stderr) || `docker exited with ${code}`}`;
+          return;
+        }
+        // Docker still knows the container (it was not started with --rm): ask whether it was killed for memory, then remove it.
+        void (async () => {
+          let oomKilled: boolean | null = null;
+          if (!gone) {
+            try {
+              const inspected = await docker.exec(['container', 'inspect', '--format', '{{.State.OOMKilled}}', name]);
+              if (inspected.code === 0) oomKilled = inspected.stdout.trim() === 'true';
+            } catch {
+              // Not known: the end is reported without a word of memory.
+            }
+          }
+          endedForMemory(oomKilled);
+          remove();
+          onEnded({ outOfMemory: oomKilled === true });
+        })();
       });
       // `docker exec` needs it running: wait for that, for at most a minute.
       for (let attempt = 0; attempt < 240 && !gone && !signal.aborted; attempt++) {
@@ -555,15 +672,17 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         remove,
         exec: (exec: EngineExecSpec, events) => {
           const pidFile = execPidFile(randomBytes(6).toString('hex'));
-          const run = docker.spawn(engineExecArgs({ ...exec, name, pidFile }), {});
-          log(`started a command in ${name}`);
           let exited = false;
           let killed = false;
+          let run: ReturnType<Docker['spawn']> | undefined;
+          // How many processes the kernel had killed in the container for memory when the command started.
+          const killsBefore = engineOomKills(docker, name);
           // Only this command's process group; the container stays for the session's next command. Asked for before the
           // group leader has written its pid, the kill finds nothing, so it is asked again until the command has ended.
           const kill = () => {
             if (killed) return;
             killed = true;
+            if (!run) return;
             const again = setInterval(() => {
               if (exited) return clearInterval(again);
               void docker.exec(engineExecKillArgs(name, pidFile));
@@ -571,18 +690,34 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
             again.unref();
             void docker.exec(engineExecKillArgs(name, pidFile));
           };
-          run.stdin?.end();
-          run.stdout?.on('data', (chunk: Buffer) => events.stdout(chunk));
-          run.stderr?.on('data', (chunk: Buffer) => events.stderr(chunk));
-          run.on('error', (error) => {
-            if (exited) return;
-            exited = true;
-            events.error(`docker could not be started: ${error.message}`);
-          });
-          run.on('close', (code, sig) => {
-            if (exited) return;
-            exited = true;
-            events.exit({ code, signal: sig, outOfMemory: false });
+          void killsBefore.then((before) => {
+            // Given up on before the command was started: it never runs.
+            if (killed) {
+              exited = true;
+              return events.exit({ code: null, signal: 'SIGKILL', outOfMemory: false });
+            }
+            const started = docker.spawn(engineExecArgs({ ...exec, name, pidFile }), {});
+            run = started;
+            log(`started a command in ${name}`);
+            started.stdin?.end();
+            started.stdout?.on('data', (chunk: Buffer) => events.stdout(chunk));
+            started.stderr?.on('data', (chunk: Buffer) => events.stderr(chunk));
+            started.on('error', (error) => {
+              if (exited) return;
+              exited = true;
+              events.error(`docker could not be started: ${error.message}`);
+            });
+            started.on('close', (code, sig) => {
+              if (exited) return;
+              exited = true;
+              void (async () => {
+                const memory =
+                  code === 0
+                    ? { outOfMemory: false }
+                    : await commandRanOutOfMemory(before, () => engineOomKills(docker, name), endVerdict);
+                events.exit({ code, signal: sig, ...memory });
+              })();
+            });
           });
           return { kill };
         },
@@ -705,7 +840,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
 
         say(`Building ${AGENT_BASE_IMAGE} with Claude Code ${input.sdkVersion}...\n`);
         const before = await baseImageId(docker, AGENT_BASE_IMAGE);
-        const builderProblem = await ensureBuilder(docker, builder, limits);
+        const builderProblem = await ensureBuilder(docker, builder, limits, log);
         if (builderProblem) {
           say(`${builderProblem}\n`);
           return { built: false, reason: builderProblem };
@@ -795,6 +930,15 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
 
     async removeLeftovers(): Promise<Leftovers> {
       const containers = await removeLeftoverContainers(docker, options.dataVolume);
+      // Before the session networks: a leftover front is a member of one, and a network with a member cannot be removed.
+      // The mirror is made again by the first session that needs it, so that it runs the configuration of now; its cache is kept.
+      const configured = containerRuntimeSettings(options.env ?? process.env);
+      await removeLeftoverMirror(docker, options.dataVolume, {
+        networks: !('settings' in configured && configured.settings.mirror),
+      });
+      // After the containers: a network with a member cannot be removed.
+      await removeLeftoverEgressNetworks(docker, options.dataVolume);
+      await removeLeftoverRuntimeVolumes(docker, options.dataVolume);
       // No build is under way before the runner listens, so every candidate tag is one a stopped build left behind.
       const images = await removeLeftoverCandidates(docker, options.dataVolume);
       const baseImages = await removeLeftoverBaseCandidates(docker, AGENT_BASE_IMAGE);

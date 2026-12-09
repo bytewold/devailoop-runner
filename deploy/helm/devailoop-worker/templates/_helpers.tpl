@@ -72,6 +72,6 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "devailoop-worker.runnerRegistry" -}}
 {{- $r := .Values.runner -}}
 {{- if and (not $r.registry.existingSecret) (ne (not (not $r.registry.username)) (not (not $r.registry.password))) }}{{ fail "Set both runner.registry.username and runner.registry.password, or neither." }}{{ end -}}
-{{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $r.image.tag) (not (semverCompare ">=0.5.0-0" $r.image.tag)) }}{{ fail (printf "runner.image.tag is %s, which predates the Kubernetes backend (and buildctl): use a runner release of 0.5.0 or later, or a main-<sha> / dev build (docs/kubernetes-worker.md, \"Installing the runner with the chart\")" $r.image.tag) }}{{ end -}}
+{{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $r.image.tag) (not (semverCompare ">=0.6.0-0" $r.image.tag)) }}{{ fail (printf "runner.image.tag is %s, which predates buildctl (image builds on Kubernetes): use a runner release of 0.6.0 or later, or a main-<sha> / dev build (docs/kubernetes-worker.md, \"Installing the runner with the chart\")" $r.image.tag) }}{{ end -}}
 {{- required "runner.registry.host is required with runner.enabled: the registry that holds the images the runner builds (devailoop-agent-base and the Environments), such as registry.example.com" $r.registry.host -}}
 {{- end -}}

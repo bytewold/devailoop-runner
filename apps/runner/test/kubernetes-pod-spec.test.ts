@@ -79,7 +79,7 @@ describe('the pod of a session', () => {
   });
 
   it('has memory and CPU limits from the settings', () => {
-    expect(container(pod).resources?.limits).toEqual({ memory: '8Gi' });
+    expect(container(pod).resources?.limits).toEqual({ memory: '3Gi' });
     expect(container(pod).resources?.requests).toEqual({ cpu: '500m' });
     const capped = session({}, { limits: { ...DEFAULT_CONTAINER_SETTINGS, memory: '512m', cpus: '1.5' } });
     expect(container(capped).resources?.limits).toEqual({ memory: '512Mi', cpu: '1.5' });

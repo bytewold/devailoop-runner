@@ -150,6 +150,85 @@ spec:
             cidr: {{ . }}
         {{- end }}
 ---
+# A page-reading session pod (labelled devailoop.session=page-reading, so the policy above, which opens the internet, does
+# not select it; policies add up, so it must not) takes no connection and reaches only its egress proxy's pod, by address,
+# so not even DNS. It cannot reach the internet, the cluster or the Kubernetes API directly. This holds only where the
+# network plugin enforces NetworkPolicy: the runner's self-test checks it for every session and refuses the session if not.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-page-reading
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      devailoop.session: page-reading
+      devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              devailoop.session: page-reading-proxy
+              devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+      ports:
+        - protocol: TCP
+          port: 3128
+---
+# A page-reading egress proxy pod (devailoop.session=page-reading-proxy) takes connections from page-reading session pods
+# only, on its port. It reaches DNS and public addresses only: nothing in privateCidrs, so not the cluster, the nodes or the
+# API. Its own rules (the session's site list, public addresses only) decide what it tunnels. The Local LLM's address
+# (sessionEgressCidrs) is open to it, as it is to ordinary sessions, for a model endpoint there.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-page-reading-proxies
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      devailoop.session: page-reading-proxy
+      devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              devailoop.session: page-reading
+              devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+      ports:
+        - protocol: TCP
+          port: 3128
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range (concat $n.privateCidrs $n.sessionExceptCidrs) }}
+              - {{ . }}
+              {{- end }}
+        {{- range $n.sessionEgressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+---
 # A screenshot pod (the runner's, labelled devailoop.screenshot and the claim's name as its owner) renders a design variant
 # and has no network at all: no ingress, no egress, not even DNS. It is selected by labels of its own, apart from the
 # session policy above, so a change there cannot open it.

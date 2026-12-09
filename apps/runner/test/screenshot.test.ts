@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screenshotInContainer } from '../src/client';
+import { type Cosign } from '../src/self-update';
 import { type Docker, createRunner } from '../src/docker-backend';
 import {
   screenshotCopyTag,
@@ -42,18 +43,41 @@ describe('the screenshot image', () => {
       async (args) => (calls.push(args), { code: 1, stdout: '', stderr: 'no matching signatures' }),
       '/root.json',
       IMAGE,
+      {},
     );
     expect(bad).toEqual({ problem: expect.stringContaining('no matching signatures') });
     expect(calls[0]).toContain(IMAGE);
     expect(calls[0]!.join(' ')).toContain('images\\.yml');
     const digest = `sha256:${'a'.repeat(64)}`;
     const good = JSON.stringify([{ critical: { image: { 'docker-manifest-digest': digest } } }]);
-    expect(await verifyScreenshotImage(async () => ({ code: 0, stdout: good, stderr: '' }), '/r', IMAGE)).toEqual({
+    expect(await verifyScreenshotImage(async () => ({ code: 0, stdout: good, stderr: '' }), '/r', IMAGE, {})).toEqual({
       digest,
     });
     expect(
-      await verifyScreenshotImage(async () => ({ code: 0, stdout: '[]', stderr: '' }), '/r', IMAGE),
+      await verifyScreenshotImage(async () => ({ code: 0, stdout: '[]', stderr: '' }), '/r', IMAGE, {}),
     ).toHaveProperty('problem');
+  });
+
+  it('names the owner and the signing repository in the identity, and says how a fork changes it', async () => {
+    const calls: string[][] = [];
+    const cosign: Cosign = async (args) => (
+      calls.push(args),
+      { code: 1, stdout: '', stderr: 'no matching signatures' }
+    );
+    const failed = await verifyScreenshotImage(cosign, '/r', IMAGE, { DEVAILOOP_SIGNING_REPOSITORY: 'my.fork' });
+    const identity = calls[0]![calls[0]!.indexOf('--certificate-identity-regexp') + 1]!;
+    expect(identity).toContain('(?i:owner/my\\.fork)');
+    expect(failed).toEqual({ problem: expect.stringMatching(/owner\/my\.fork.*DEVAILOOP_SIGNING_REPOSITORY/) });
+    await verifyScreenshotImage(cosign, '/r', IMAGE, { DEVAILOOP_SIGNING_REPOSITORY: '' });
+    expect(calls[1]!.join(' ')).toContain('(?i:owner/devailoop)');
+  });
+
+  it('refuses an invalid signing repository without calling cosign', async () => {
+    let called = false;
+    const cosign: Cosign = async () => ((called = true), { code: 0, stdout: '', stderr: '' });
+    const result = await verifyScreenshotImage(cosign, '/r', IMAGE, { DEVAILOOP_SIGNING_REPOSITORY: 'a/b' });
+    expect(result).toEqual({ problem: expect.stringContaining('DEVAILOOP_SIGNING_REPOSITORY') });
+    expect(called).toBe(false);
   });
 
   it('takes the owner from the runner’s own image', () => {

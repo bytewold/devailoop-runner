@@ -1,11 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_BUILDKIT_IMAGE,
   DEFAULT_CONTAINER_SETTINGS,
   SANDBOX_TMPDIR,
   SECCOMP_PROFILE,
   agentContainerSettings,
   commandRunArgs,
+  engineContainerRunArgs,
   allowedEnv,
   cwdProblem,
   dockerVersionProblem,
@@ -132,6 +134,53 @@ describe('the docker run for a session', () => {
     expect(Object.keys(settings.filesystem)).toEqual(['denyRead', 'allowWrite', 'denyWrite']);
     expect(settings.network.allowedDomains).toEqual([]);
     expect(JSON.stringify(settings)).not.toContain('allowAllUnixSockets');
+  });
+});
+
+describe('the container runtime socket in a sandbox (protocol 9)', () => {
+  const base = { project: 'SHOP', cwd: '/data/x', allowedDomains: ['a.test'], denyRead: [] as string[] };
+
+  it('lets unix sockets through, and names the bridge socket, only for a command that has a runtime', () => {
+    const without = JSON.parse(commandSandboxSettings(base));
+    expect(JSON.stringify(without)).not.toContain('UnixSockets');
+    const withRuntime = JSON.parse(commandSandboxSettings({ ...base, containerRuntime: true }));
+    expect(withRuntime.network).toMatchObject({
+      allowedDomains: ['a.test'],
+      allowAllUnixSockets: true,
+      allowUnixSockets: ['/run/devailoop-runtime/docker.sock'],
+    });
+    // The sidecar is not an allowed domain any more: it is reached by the socket.
+    expect(withRuntime.network.allowedDomains).not.toContain('container-runtime');
+  });
+
+  it('mounts the socket directory read-only in a command and a session, and lifts the block only with the mount', () => {
+    const run = (runtimeSocket?: string) =>
+      commandRunArgs({
+        name: 'c',
+        project: 'SHOP',
+        image: 'img',
+        dataVolume: 'v',
+        cwd: '/data/projects/SHOP/working-copies/SHOP-1',
+        script: 'true',
+        allowedDomains: [],
+        denyRead: [],
+        ...(runtimeSocket ? { runtimeSocket } : {}),
+      });
+    expect(run('sock')).toContain('type=volume,source=sock,target=/run/devailoop-runtime,readonly');
+    expect(run().join(' ')).not.toContain('devailoop-runtime');
+    expect(run('sock').join('\n')).toContain('allowAllUnixSockets');
+    expect(run().join('\n')).not.toContain('allowAllUnixSockets');
+    const session = sessionRunArgs({
+      name: 's',
+      project: 'SHOP',
+      image: 'img',
+      dataVolume: 'v',
+      cwd: '/data/projects/SHOP/working-copies/SHOP-1',
+      env: {},
+      args: [],
+      runtimeSocket: 'sock',
+    });
+    expect(session).toContain('type=volume,source=sock,target=/run/devailoop-runtime,readonly');
   });
 });
 
@@ -346,7 +395,7 @@ describe('what a container may take from the host', () => {
   it('bounds memory, processes and CPU, drops every capability and forbids new privileges on every docker run', () => {
     for (const [kind, args] of Object.entries(runs())) {
       const options = before(args);
-      expect(options, kind).toContain('--memory 8g --memory-swap 8g');
+      expect(options, kind).toContain('--memory 3g --memory-swap 3g');
       expect(options, kind).toContain('--pids-limit 4096');
       expect(options, kind).toContain('--cpu-shares 512');
       expect(options, kind).not.toContain('--cpus');
@@ -376,6 +425,7 @@ describe('what a container may take from the host', () => {
       seccomp: 'unconfined' as const,
       apparmor: 'unconfined',
       buildkitImage: 'x/y:1',
+      buildMemory: '16g',
     };
     for (const [kind, args] of Object.entries(runs(limits))) {
       const options = before(args);
@@ -395,12 +445,13 @@ describe('what a container may take from the host', () => {
   it("reads the settings from the runner's environment, with defaults, and refuses what it cannot use", () => {
     expect(agentContainerSettings({})).toEqual({
       settings: {
-        memory: '8g',
+        memory: '3g',
+        buildMemory: '8g',
         pids: 4096,
         cpuShares: 512,
         seccomp: 'devailoop',
         apparmor: 'unconfined',
-        buildkitImage: 'moby/buildkit:buildx-stable-1',
+        buildkitImage: DEFAULT_BUILDKIT_IMAGE,
       },
     });
     expect(
@@ -415,6 +466,7 @@ describe('what a container may take from the host', () => {
     ).toEqual({
       settings: {
         memory: '512m',
+        buildMemory: '512m',
         pids: 100,
         cpuShares: 512,
         cpus: '1.5',
@@ -423,7 +475,8 @@ describe('what a container may take from the host', () => {
         buildkitImage: 'registry.example/buildkit:1',
       },
     });
-    expect(agentContainerSettings({ DEVAILOOP_AGENT_MEMORY: '' })).toHaveProperty('settings');
+    // Unset and empty (what compose passes when it is not set) both leave the defaults: 3g, and 8g for the builder.
+    expect(agentContainerSettings({ DEVAILOOP_AGENT_MEMORY: '' })).toEqual(agentContainerSettings({}));
     expect(agentContainerSettings({ DEVAILOOP_AGENT_MEMORY: 'lots' })).toEqual({
       problem: expect.stringContaining('DEVAILOOP_AGENT_MEMORY'),
     });
@@ -496,6 +549,26 @@ describe("the runner's seccomp profile", () => {
     });
   });
 
+  // runc, starting a child container in the container runtime's rootless sidecar, which runs under this profile, makes a
+  // session key ring; it skips that on ENOSYS but stops on EPERM ("unable to join session keyring").
+  it('leaves the kernel key ring calls to fail with ENOSYS, so runc in the container runtime skips the key ring', () => {
+    for (const name of ['keyctl', 'add_key', 'request_key'])
+      expect(
+        profile.syscalls.find((rule) => rule.names.includes(name)),
+        name,
+      ).toMatchObject({
+        action: 'SCMP_ACT_ERRNO',
+        errnoRet: 38,
+      });
+  });
+
+  // As Docker's default profile does: runc names a child container's UTS namespace (the container runtime's rootless
+  // sidecar runs under this profile), and without a namespace of its own a caller lacks the capability anyway.
+  it('allows sethostname and setdomainname, which runc needs to start a child container', () => {
+    expect(allowed.has('sethostname')).toBe(true);
+    expect(allowed.has('setdomainname')).toBe(true);
+  });
+
   it('allows none of the calls that touch the kernel or the host itself', () => {
     for (const name of [
       'kexec_load',
@@ -534,9 +607,9 @@ describe("a code review's container", () => {
   const mounts = (run: string[]) => run.filter((_, i) => run[i - 1] === '--mount');
   const copy = `type=volume,source=v,target=${cwd},volume-subpath=projects/SHOP/working-copies/SHOP-1,volume-nocopy,readonly`;
 
-  it('mounts the working copy read-only over the Project mount, a session or an engine command', () => {
+  it('mounts the working copy read-only over the Project mount, a session or a command', () => {
     const session = sessionRunArgs({ ...base, env: {}, args: [], readOnly: true });
-    const command = commandRunArgs({ ...base, script: 'true', allowedDomains: [], denyRead: [], readOnly: true });
+    const command = engineContainerRunArgs({ ...base, readOnly: true });
     for (const run of [session, command]) {
       expect(mounts(run)).toContain(copy);
       // The Project's own mount, home included, stays writable.
