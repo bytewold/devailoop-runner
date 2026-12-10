@@ -10,6 +10,9 @@ persistence:
     - ReadWriteMany
 runner:
   enabled: true
+  image:
+    tag: "0.8.0"
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   registry:
     host: registry.example.com
     existingSecret: my-registry-login

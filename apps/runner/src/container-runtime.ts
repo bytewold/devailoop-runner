@@ -143,9 +143,35 @@ export const protectedPathArgs = (cwd: string): string[] =>
     (entry) => `${protectedIsFile(entry.path) ? 'f' : 'd'}:${posix.join(cwd, entry.path)}`,
   );
 
-/** The shell that creates the protected paths a working copy lacks, from the `d:`/`f:` arguments of `protectedPathArgs`; it never follows a symlink. */
-export const PROTECTED_PATHS_SCRIPT =
-  'for p in "$@"; do t="${p#?:}"; [ -L "$t" ] && continue; case "$p" in d:*) mkdir -p "$t";; f:*) mkdir -p "$(dirname "$t")"; [ -e "$t" ] || : > "$t";; esac; done';
+/**
+ * The shell that makes ready the protected paths of a working copy, from `$1` (the working copy) and the `d:`/`f:` arguments of
+ * `protectedPathArgs`. First it refuses, with one line on stderr (and in `/dev/termination-log`, which is what a Kubernetes
+ * init container's message is), any protected path that is a symbolic link, or lies below one inside the working copy: each is
+ * mounted over the session as a subPath of its own, and the mount follows a link to anything on the volume, another Project's
+ * folder included. Every part is tested with `-L` before anything else, so a dangling link is refused too. Only then does it
+ * create what is missing; it never follows a symlink. The link's target is the repository's own text: no control character or
+ * backtick, and at most 80 characters.
+ */
+export const PROTECTED_PATHS_SCRIPT = `set -f; cwd="$1"; shift
+q=$(printf '\\140')
+refuse() { printf '%s\\n' "$1" >&2; { printf '%s\\n' "$1" > /dev/termination-log; } 2>/dev/null; exit 1; }
+check() {
+  cur="$cwd"; walked=""; rel="\${2#?:}"; rel="\${rel#"$cwd"/}"; old="$IFS"; IFS=/; set -- "$1" $rel; IFS="$old"; kind="$1"; shift
+  for c in "$@"; do
+    cur="$cur/$c"; walked="\${walked:+$walked/}$c"
+    [ -L "$cur" ] || continue
+    t=$(readlink "$cur" | tr -d "[:cntrl:]$q"); [ "\${#t}" -gt 80 ] && t="$(printf %s "$t" | cut -c1-80)…"
+    why="is a symbolic link (to $q$t$q), and protected paths may not be links. Replace it with a real"
+    if [ "$walked" != "$rel" ]; then refuse "$q$walked$q (which holds $q$rel$q) $why folder in the repository to use the container runtime."; fi
+    if [ "$kind" = d ]; then w=folder; else w=file; fi
+    refuse "$q$walked$q in the working copy $why $w in the repository to use the container runtime."
+  done
+}
+for p in "$@"; do check "\${p%%:*}" "$p"; done
+for p in "$@"; do t="\${p#?:}"; [ -L "$t" ] && continue; case "$p" in d:*) mkdir -p "$t";; f:*) mkdir -p "$(dirname "$t")"; [ -e "$t" ] || : > "$t";; esac; done`;
+
+/** The arguments of `PROTECTED_PATHS_SCRIPT` for a working copy: the working copy, then each protected path. */
+export const protectedPathsScriptArgs = (cwd: string): string[] => [cwd, ...protectedPathArgs(cwd)];
 
 /**
  * The variables of a session with a container runtime, the same on every backend (protocol 9): the sidecar is reached through the
@@ -386,12 +412,14 @@ export function sidecarRunArgs(input: {
   const rootless = settings.mode === 'rootless';
   const sub = (path: string, ro: boolean) =>
     `type=volume,source=${input.dataVolume},target=${path},volume-subpath=${path.slice(DATA_DIR.length + 1)},volume-nocopy${ro ? ',readonly' : ''}`;
-  const overlays = rootless
-    ? PROTECTED_PATHS.filter((entry) => entry.base === 'working-copy').flatMap((entry) => [
-        '--mount',
-        sub(posix.join(cwd, entry.path), true),
-      ])
-    : [];
+  // A read-only session has the whole working copy read-only, so the overlays protect nothing (and nothing has checked them: the helper is not run).
+  const overlays =
+    rootless && !input.readOnly
+      ? PROTECTED_PATHS.filter((entry) => entry.base === 'working-copy').flatMap((entry) => [
+          '--mount',
+          sub(posix.join(cwd, entry.path), true),
+        ])
+      : [];
   return [
     'run',
     '--detach',
@@ -473,7 +501,7 @@ export function protectedPathsHelperArgs(input: {
     '-c',
     PROTECTED_PATHS_SCRIPT,
     'sh',
-    ...protectedPathArgs(input.cwd),
+    ...protectedPathsScriptArgs(input.cwd),
   ];
 }
 

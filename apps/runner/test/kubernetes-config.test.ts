@@ -40,4 +40,38 @@ describe('the Kubernetes backend’s settings', () => {
     expect(problem({ DEVAILOOP_REGISTRY_USERNAME: 'u' })).toMatch(/together/);
     expect(problem({ DEVAILOOP_PULL_SECRET: 'Bad' })).toMatch(/DEVAILOOP_PULL_SECRET/);
   });
+
+  it('read the session ServiceAccount, the runner pod and the admission policy', () => {
+    expect(
+      kubernetesConfig(
+        {
+          ...env,
+          DEVAILOOP_SESSION_SERVICE_ACCOUNT: 'w-session',
+          DEVAILOOP_POD_NAME: 'w-runner-abc',
+          DEVAILOOP_POD_UID: 'uid-1',
+          DEVAILOOP_ADMISSION_POLICY: 'w-runner-ns',
+        },
+        DEFAULT_CONTAINER_SETTINGS,
+      ),
+    ).toMatchObject({
+      config: {
+        pods: { sessionAccount: 'w-session', ownerPod: { name: 'w-runner-abc', uid: 'uid-1' } },
+        admissionPolicy: 'w-runner-ns',
+      },
+    });
+    expect(kubernetesConfig({ ...env, DEVAILOOP_ADMISSION_POLICY: 'off' }, DEFAULT_CONTAINER_SETTINGS)).toMatchObject({
+      config: { admissionPolicy: 'off' },
+    });
+  });
+
+  it('refuse a wrong session ServiceAccount, a half-set runner pod and a wrong policy name', () => {
+    const problem = (change: Record<string, string>) => {
+      const found = kubernetesConfig({ ...env, ...change }, DEFAULT_CONTAINER_SETTINGS, () => undefined);
+      return 'problem' in found ? found.problem : null;
+    };
+    expect(problem({ DEVAILOOP_SESSION_SERVICE_ACCOUNT: 'Bad Name' })).toMatch(/DEVAILOOP_SESSION_SERVICE_ACCOUNT/);
+    expect(problem({ DEVAILOOP_POD_NAME: 'p' })).toMatch(/DEVAILOOP_POD_NAME and DEVAILOOP_POD_UID/);
+    expect(problem({ DEVAILOOP_POD_UID: 'u' })).toMatch(/set together/);
+    expect(problem({ DEVAILOOP_ADMISSION_POLICY: 'Bad Name' })).toMatch(/DEVAILOOP_ADMISSION_POLICY/);
+  });
 });

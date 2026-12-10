@@ -90,7 +90,9 @@ function runtimeStartProblem(status: PodStatus, late: boolean): string | null {
     if (c.waiting && FATAL_WAITING.has(c.waiting.reason))
       return `${step} could not start: ${c.waiting.reason}: ${firstLine(c.waiting.message)}`;
     if (c.name === 'protected-paths' && c.terminated && c.terminated.exitCode !== 0)
-      return `${step} failed (exit ${c.terminated.exitCode})`;
+      return c.terminated.message
+        ? `${step} failed: ${firstLine(c.terminated.message)}`
+        : `${step} failed (exit ${c.terminated.exitCode})`;
     if (c.name === 'container-runtime' && (c.restarts > 0 || c.terminated))
       return `${step} ended before it was ready (its Docker API did not answer in time or at the version needed, or it could not run here)`;
     if (c.waiting?.reason === 'CrashLoopBackOff') return `${step} keeps crashing`;
@@ -785,8 +787,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
       const selector = ownSelector(settings);
       const pods = [...(await api.listPods(selector)), ...(await api.listPods(screenshotSelector(settings)))];
       await Promise.all(pods.map((pod) => api.deletePod(pod.name)));
-      const secrets = await api.listSecrets(selector);
-      await Promise.all(secrets.map((secret) => api.deleteSecret(secret)));
+      // A session's Secret is named like its pod; the runner cannot list Secrets. Those of other leftovers go with the old runner pod.
+      await Promise.all(pods.map((pod) => api.deleteSecret(pod.name)));
       return { containers: pods.length, images: await images.removeLeftoverCandidates(), baseImages: 0 };
     },
 

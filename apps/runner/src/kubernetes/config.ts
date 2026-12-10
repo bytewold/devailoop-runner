@@ -12,6 +12,8 @@ export interface KubernetesConfig {
     auth?: { username: string; password: string };
   };
   buildkitAddress: string;
+  /** The name of the admission policy that limits the runner, which it checks is in force; "off" (the chart's `runner.admissionPolicy.enabled: false`) skips the check. Unset outside the chart. */
+  admissionPolicy?: string;
 }
 
 const NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
@@ -66,6 +68,18 @@ export function kubernetesConfig(
       problem: `DEVAILOOP_BUILDKIT_ADDRESS is ${buildkitAddress ? `"${buildkitAddress}"` : 'not set'}. It must be where BuildKit listens, such as tcp://devailoop-buildkitd:1234.`,
     };
   const workerNode = value('DEVAILOOP_WORKER_NODE');
+  const sessionAccount = value('DEVAILOOP_SESSION_SERVICE_ACCOUNT');
+  if (sessionAccount !== undefined && !OBJECT_NAME.test(sessionAccount))
+    return {
+      problem: `DEVAILOOP_SESSION_SERVICE_ACCOUNT is "${sessionAccount}". It must be the name of a ServiceAccount.`,
+    };
+  const podName = value('DEVAILOOP_POD_NAME');
+  const podUid = value('DEVAILOOP_POD_UID');
+  if ((podName === undefined) !== (podUid === undefined))
+    return { problem: 'DEVAILOOP_POD_NAME and DEVAILOOP_POD_UID are set together or not at all.' };
+  const policy = value('DEVAILOOP_ADMISSION_POLICY');
+  if (policy !== undefined && policy !== 'off' && !OBJECT_NAME.test(policy))
+    return { problem: `DEVAILOOP_ADMISSION_POLICY is "${policy}". It must be the name of the policy, or off.` };
   return {
     config: {
       pods: {
@@ -74,6 +88,8 @@ export function kubernetesConfig(
         owner: claim.value,
         ...(pullSecret ? { pullSecret } : {}),
         ...(workerNode ? { workerNode } : {}),
+        ...(sessionAccount ? { sessionAccount } : {}),
+        ...(podName && podUid ? { ownerPod: { name: podName, uid: podUid } } : {}),
         seccompProfile: value('DEVAILOOP_AGENT_SECCOMP_PROFILE') ?? DEFAULT_SECCOMP_PROFILE,
         limits,
       },
@@ -84,6 +100,7 @@ export function kubernetesConfig(
         ...(username !== undefined && password !== undefined ? { auth: { username, password } } : {}),
       },
       buildkitAddress,
+      ...(policy ? { admissionPolicy: policy } : {}),
     },
   };
 }

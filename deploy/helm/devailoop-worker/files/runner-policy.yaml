@@ -1,0 +1,57 @@
+# The rules of the runner's admission policy (templates/runner-policy.yaml). They are plain CEL, and the runner's tests
+# (apps/runner/test/kubernetes-policy.test.ts) evaluate this very file against the pods the runner makes and against
+# pods an attacker would make. The template adds the variables of the release: `claim` (the worker's data claim),
+# `pullSecret` ("" for none) and `sessionAccount` (the ServiceAccount of session pods).
+#
+# Every validation holds for the requests the policy does not concern too (it starts with `!variables.x ||`), so each
+# can be read alone.
+variables:
+  - name: isPod
+    expression: "request.resource.resource == 'pods' && request.subResource == ''"
+  - name: isPodCreate
+    expression: "variables.isPod && request.operation == 'CREATE'"
+  - name: isSecret
+    expression: "request.resource.resource == 'secrets'"
+  # The names the runner gives its pods and their Secrets (`podName` in backend.ts).
+  - name: ownName
+    expression: "request.name.matches('^devailoop-(session|command|engine|check|llm-check|screenshot|proxy|probe)-[0-9a-f]{12}$')"
+  - name: containers
+    expression: "variables.isPodCreate ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) : []"
+  - name: claimVolumes
+    expression: "variables.isPodCreate && has(object.spec.volumes) ? object.spec.volumes.filter(v, has(v.persistentVolumeClaim)).map(v, v.name) : []"
+validations:
+  - expression: "variables.ownName"
+    message: "the runner may only create, exec into, attach to and delete its own pods and Secrets, named devailoop-<kind>-<12 hex digits>; never the worker's"
+  - expression: "request.operation != 'UPDATE'"
+    message: "the runner never changes a pod or a Secret it has made"
+  - expression: "!variables.isSecret || request.operation == 'DELETE' || ((!has(object.type) || object.type == 'Opaque') && (!has(object.metadata.ownerReferences) || object.metadata.ownerReferences.all(o, o.kind == 'Pod')))"
+    message: "the runner's Secrets are Opaque (never a service account token), and owned by a pod at most"
+  - expression: "!variables.isPodCreate || (has(object.spec.serviceAccountName) && object.spec.serviceAccountName == variables.sessionAccount && has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)"
+    message: "a session pod runs as the session ServiceAccount, with no token mounted"
+  - expression: "!variables.isPodCreate || (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) && (!has(object.spec.hostPID) || !object.spec.hostPID) && (!has(object.spec.hostIPC) || !object.spec.hostIPC)"
+    message: "a pod may not use the host's network, process or IPC namespace"
+  - expression: "!variables.isPodCreate || !has(object.spec.ephemeralContainers)"
+    message: "a pod may not have ephemeral containers"
+  - expression: "!variables.isPodCreate || !has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls)"
+    message: "a pod may not set sysctls"
+  - expression: "variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)"
+    message: "a container may not be privileged"
+  - expression: "variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add))"
+    message: "a container may not add capabilities"
+  - expression: "variables.containers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
+    message: "a container may not take a port of the host"
+  - expression: "variables.containers.size() == 0 || (has(object.spec.hostUsers) && object.spec.hostUsers == false) || ((!has(object.spec.securityContext) || ((!has(object.spec.securityContext.seccompProfile) || object.spec.securityContext.seccompProfile.type != 'Unconfined') && (!has(object.spec.securityContext.appArmorProfile) || object.spec.securityContext.appArmorProfile.type != 'Unconfined'))) && variables.containers.all(c, has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && (!has(c.securityContext.procMount) || c.securityContext.procMount != 'Unmasked') && (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type != 'Unconfined') && (!has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type != 'Unconfined')))"
+    message: "a pod that may escalate privilege (allowPrivilegeEscalation is not false, which is the default when unset), unmasks /proc or runs unconfined (seccomp or AppArmor) needs a user namespace of its own (hostUsers: false)"
+  - expression: "variables.containers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom)))"
+    message: "a container's variables are values, never taken from a Secret, a ConfigMap or a field"
+  - expression: "variables.containers.all(c, !has(c.envFrom) || c.envFrom.all(e, has(e.secretRef) && !has(e.configMapRef) && e.secretRef.name == object.metadata.name))"
+    message: "a container's environment may come only from the Secret of the pod's own name"
+  - expression: "!variables.isPodCreate || !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == variables.claim))"
+    message: "a pod's volumes are emptyDir, or the worker's data claim; never a Secret, a hostPath, a projected volume or another claim"
+  - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !has(m.subPathExpr)))"
+    message: "a mount may not use subPathExpr"
+  # Of the worker's volume a pod mounts parts of a Project's directories only (the GitHub App's key and the worker's credential are in a volume of their own, not in it).
+  - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !(m.name in variables.claimVolumes) || (has(m.subPath) && (m.subPath.matches('^(projects|claude-configs|relevance-checks)(/[^/]+)+$') || m.subPath.matches('^chat-without-working-copy(/[^/]+)*$')) && !m.subPath.matches('(^|/)[.][.](/|$)'))))"
+    message: "a pod mounts only a subPath of the worker's volume that lies in a Project's directory (projects/, claude-configs/, relevance-checks/ or chat-without-working-copy)"
+  - expression: "!variables.isPodCreate || !has(object.spec.imagePullSecrets) || object.spec.imagePullSecrets.all(s, s.name == variables.pullSecret)"
+    message: "a pod pulls its image with the configured pull Secret only"

@@ -51,7 +51,7 @@ secrets:
 # DEVAILOOP_RUNNER is set by the chart: to off, so that sessions run inside the pod, or with runner.enabled to the runner.
 extraEnv: []
 
-# /data holds the worker's credential, the worker bundle (/data/bundle), the Agent SDK and Claude
+# /data holds the worker bundle (/data/bundle), the Agent SDK and Claude
 # Code per version (/data/sdk), mirrors, working copies and transcripts. Keep it: Tickets are
 # bound to the worker that holds their working copy. It is kept when the release is uninstalled.
 persistence:
@@ -60,6 +60,35 @@ persistence:
   storageClassName: ""
   accessModes:
     - ReadWriteOnce
+
+# The GitHub App's key (github-app/) and the worker's credential (worker-credential/) are kept in a small volume of their own,
+# mounted at /opt/devailoop/secrets (DEVAILOOP_SECRETS_DIR) by the worker pod only: session pods mount parts of /data, and must
+# never reach these, and the mount is outside /data so that nothing on the data volume can rename it away. The claim is kept
+# when the release is uninstalled, because the key may exist nowhere else. ReadWriteOncePod needs a storage driver that supports
+# it (CSI, Kubernetes 1.29 or later); if the claim stays Pending, set accessModes to [ReadWriteOnce] (docs/kubernetes-worker.md,
+# "Upgrading to the separate secrets volume"). Empty storageClassName uses the cluster's default class, not persistence's.
+secretsPersistence:
+  size: 1Gi
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOncePod
+
+# The repository mirrors (/opt/devailoop/mirrors) are kept in a claim of their own, which only the worker pod mounts: a mirror's
+# git config and hooks run in the worker, so session pods must never reach them. It is only a cache of GitHub, so it is NOT kept
+# when the release is uninstalled. Size it from `du -sh /data/mirrors` before upgrading, plus headroom. ReadWriteOncePod needs a
+# storage driver that supports it (CSI, Kubernetes 1.29 or later); if the claim stays Pending, set accessModes to [ReadWriteOnce]
+# (docs/kubernetes-worker.md, "Upgrading to worker-only mirrors and runtime"). Empty storageClassName uses the cluster's default class.
+mirrorsPersistence:
+  size: 50Gi
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOncePod
+
+# The worker's code (bundle) and Claude Code (SDK) are fetched and verified into an emptyDir at /opt/devailoop/runtime each time
+# the pod is created, never kept on the data volume. sizeLimit holds an old and a new Claude Code, their tarballs and a bundle
+# during an update; it is also the worker container's ephemeral-storage request unless resources sets one.
+runtimeVolume:
+  sizeLimit: 4Gi
 
 # All of a worker's sessions run at once in this pod and share these limits: about 1 GiB of
 # memory for each session that runs at once (the concurrent-work setting on the Workers page).
@@ -135,13 +164,20 @@ podLabels: {}
 # that enforces NetworkPolicy, and a registry the cluster can pull from. Off: sessions run in the worker pod.
 runner:
   enabled: false
+  # What the runner's ServiceAccount may do is limited by a ValidatingAdmissionPolicy (templates/runner-policy.yaml), a
+  # cluster-scoped object: without it, a taken-over runner could start a pod that mounts the worker's Secret or the
+  # data volume (which holds the GitHub App's key), or exec into the worker's pod. Needs Kubernetes 1.30 or later
+  # (the chart needs 1.33) and the right to create cluster-scoped objects. Set false only where you cannot: the runner
+  # can then no longer read Secrets, but those paths stay open (docs/kubernetes-worker.md, "What the runner may do").
+  admissionPolicy:
+    enabled: true
   # The published runner, at the version and digest the server recommends (as deploy/worker/compose.yaml pins it;
-  # a test keeps them equal). Needs a runner release with buildctl (0.6.0 or later; the chart refuses an older
-  # tag): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
+  # a test keeps them equal). Needs a runner release with the limited Role (0.8.0 or later; the chart refuses an older
+  # tag, so a default older than 0.8.0 is refused): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
   image:
     repository: ghcr.io/bytewold/devailoop-runner
-    tag: "0.7.1"
-    digest: sha256:cfec3305dc6896804b6ac3d251e65343a1c25cff32062c4e5637f1bbd7ae5636
+    tag: "0.8.1"
+    digest: sha256:6b121d60cfc477521a09cab34f3268e8483aef022c01648f3f99ba2ecbbc831b
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.

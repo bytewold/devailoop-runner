@@ -64,6 +64,63 @@ spec:
           {{- if eq .Values.seccomp.type "Localhost" }}
           localhostProfile: {{ required "seccomp.localhostProfile is required with type Localhost" .Values.seccomp.localhostProfile | quote }}
           {{- end }}
+      initContainers:
+        # Moves the GitHub App's key and the worker's credential off the data volume into the secrets volume (files/move-secrets.sh).
+        - name: move-secrets
+          image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - /bin/sh
+            - -c
+            - |
+              {{- .Files.Get "files/move-secrets.sh" | nindent 14 }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: secrets
+              mountPath: /secrets
+        # Removes the bundle, SDK and mirrors that releases before the runtime volume kept on the data volume, where session pods could
+        # reach them. They now live in the runtime volume and the mirrors claim. Never follows a link: rm removes a symlink itself.
+        - name: remove-old-copies
+          image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          command:
+            - /bin/sh
+            - -c
+            - |
+              for entry in /data/bundle /data/sdk /data/mirrors; do
+                if [ -e "$entry" ] || [ -L "$entry" ]; then
+                  echo "remove-old-copies: removing $entry (expected after the upgrade: the worker now keeps it elsewhere; a failure here is harmless)"
+                  rm -rf "$entry" || echo "remove-old-copies: could not remove $entry; harmless, the worker does not use it"
+                fi
+              done
+              exit 0
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
       containers:
         - name: worker
           image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
@@ -86,6 +143,9 @@ spec:
           env:
             - name: DEVAILOOP_SERVER_URL
               value: {{ required "serverUrl is required: the server's address" .Values.serverUrl | quote }}
+            # The parent of github-app/ and worker-credential/.
+            - name: DEVAILOOP_SECRETS_DIR
+              value: /opt/devailoop/secrets
             {{- if .Values.runner.enabled }}
             # Sessions run in pods of their own, started by the runner (runner.yaml).
             - name: DEVAILOOP_RUNNER
@@ -98,6 +158,11 @@ spec:
             - name: DEVAILOOP_RUNNER
               value: "off"
             {{- end }}
+            # Outside /data, so that no rename on the data volume can swap or detach them (docs/kubernetes-worker.md).
+            - name: DEVAILOOP_RUNTIME_DIR
+              value: /opt/devailoop/runtime
+            - name: DEVAILOOP_MIRRORS_DIR
+              value: /opt/devailoop/mirrors
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -117,10 +182,35 @@ spec:
                   - 'while kill -0 1 2>/dev/null; do kill -USR2 1; sleep 1; done'
           {{- end }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- /* The runtime volume's size is also requested as ephemeral storage, unless resources sets one. */}}
+            {{- $res := deepCopy .Values.resources }}
+            {{- $req := default (dict) $res.requests }}
+            {{- if not (hasKey $req "ephemeral-storage") }}
+            {{- $_ := set $req "ephemeral-storage" .Values.runtimeVolume.sizeLimit }}
+            {{- end }}
+            {{- $_ := set $res "requests" $req }}
+            {{- toYaml $res | nindent 12 }}
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: runtime
+              mountPath: /opt/devailoop/runtime
+            - name: mirrors
+              mountPath: /opt/devailoop/mirrors
+            # Outside /data: a process in another mount namespace that can reach the data volume's root can rename a
+            # mountpoint under /data, which detaches the mount in this pod.
+            - name: secrets
+              mountPath: /opt/devailoop/secrets
+      volumes:
+        - name: runtime
+          emptyDir:
+            sizeLimit: {{ .Values.runtimeVolume.sizeLimit }}
+        - name: mirrors
+          persistentVolumeClaim:
+            claimName: {{ include "devailoop-worker.mirrorsClaim" . }}
+        - name: secrets
+          persistentVolumeClaim:
+            claimName: {{ include "devailoop-worker.secretsClaim" . }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

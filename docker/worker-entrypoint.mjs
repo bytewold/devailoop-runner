@@ -11,6 +11,12 @@ import { join } from 'node:path';
 
 const env = process.env;
 const dataDir = env.DEVAILOOP_DATA_DIR || '/data';
+// Where the worker keeps its credential: a volume of its own on Kubernetes (the chart sets it), else the data volume.
+const secretsDir = env.DEVAILOOP_SECRETS_DIR || dataDir;
+// Where the unpacked bundle and the Agent SDK are kept: in the data volume unless DEVAILOOP_RUNTIME_DIR names a folder.
+// The Helm chart names a folder of the worker pod's own that is not in the data volume (an emptyDir), because session
+// pods mount parts of the data volume and could otherwise change the code the worker runs.
+const runtimeDir = env.DEVAILOOP_RUNTIME_DIR || dataDir;
 const withoutSlash = (url) => (url.endsWith('/') ? withoutSlash(url.slice(0, -1)) : url);
 const server = withoutSlash(env.DEVAILOOP_SERVER_URL || '');
 const registry = withoutSlash(env.DEVAILOOP_NPM_REGISTRY || 'https://registry.npmjs.org');
@@ -18,8 +24,8 @@ const registry = withoutSlash(env.DEVAILOOP_NPM_REGISTRY || 'https://registry.np
 // volume, does not enrol (which would use up the enrolment token the cloud worker needs), and unpacks the
 // bundle into a folder that is removed at the end.
 const exporting = process.argv[2] === 'setup-github' && process.argv.includes('--export');
-const bundlesDir = exporting ? mkdtempSync(join(tmpdir(), 'devailoop-export-')) : join(dataDir, 'bundle');
-const credentialFile = join(dataDir, 'worker-credential', 'credential.json');
+const bundlesDir = exporting ? mkdtempSync(join(tmpdir(), 'devailoop-export-')) : join(runtimeDir, 'bundle');
+const credentialFile = join(secretsDir, 'worker-credential', 'credential.json');
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 function fail(message) {
@@ -48,6 +54,11 @@ async function message(response) {
   }
 }
 
+/** On Kubernetes, a worker that cannot find its credential has most likely been started by a chart that is newer than its image: the credential did not go. */
+function upgradeHint() {
+  return env.KUBERNETES_SERVICE_HOST ? ' (looked for the credential in ' + credentialFile + '. If this worker had enrolled before and you have just upgraded the chart, do not issue a new token: rebuild the worker image with the entrypoint of the chart\'s release and upgrade the server first, see docs/kubernetes-worker.md, "Upgrading to secrets outside /data". A worker that never enrolled, whose token ran out or whose secrets volume was lost needs a new token, see "If the volume is lost, or the token ran out".)' : '';
+}
+
 async function credential() {
   const token = env.DEVAILOOP_ENROLMENT_TOKEN;
   let stored = null;
@@ -55,7 +66,7 @@ async function credential() {
     stored = JSON.parse(readFileSync(credentialFile, 'utf8'));
   } catch {}
   if (stored?.credential && (!token || sha256(token) === stored.enrolledWith)) return stored.credential;
-  if (!token) fail('this worker has no credential yet, and DEVAILOOP_ENROLMENT_TOKEN is not set in worker.env.');
+  if (!token) fail('this worker has no credential yet (looked in ' + credentialFile + '), and DEVAILOOP_ENROLMENT_TOKEN is not set in worker.env.' + upgradeHint());
   const response = await call('/api/worker/enrol', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -66,10 +77,10 @@ async function credential() {
       console.error('devailoop worker: the enrolment token in worker.env was refused; carrying on with the stored credential.');
       return stored.credential;
     }
-    fail('enrolment was refused. ' + (await message(response)));
+    fail('enrolment was refused. ' + (await message(response)) + upgradeHint());
   }
   const { credential } = await response.json();
-  mkdirSync(join(dataDir, 'worker-credential'), { recursive: true, mode: 0o700 });
+  mkdirSync(join(secretsDir, 'worker-credential'), { recursive: true, mode: 0o700 });
   writeFileSync(credentialFile, JSON.stringify({ credential, enrolledWith: sha256(token) }, null, 2) + '\n', { mode: 0o600 });
   return credential;
 }
@@ -144,7 +155,7 @@ async function installSdk(bundleDir) {
   const manifest = JSON.parse(readFileSync(join(bundlesDir, bundleDir, 'manifest.json'), 'utf8'));
   const { sdk } = manifest;
   const platform = sdk.name + '-linux-' + (process.arch === 'arm64' ? 'arm64' : 'x64');
-  const cache = join(dataDir, 'sdk', sdk.version, 'node_modules'); // a node_modules tree, so the SDK finds its platform package from its real path
+  const cache = join(runtimeDir, 'sdk', sdk.version, 'node_modules'); // a node_modules tree, so the SDK finds its platform package from its real path
   const wanted = [[sdk.name, sdk.integrity], [platform, sdk.platforms[platform]]];
   for (const [name, integrity] of wanted) {
     if (!integrity) fail('the manifest has no integrity hash for ' + name + '.');
@@ -155,6 +166,9 @@ async function installSdk(bundleDir) {
       symlinkSync(join(cache, name), link);
     }
   }
+  // The version to run is in place and checked: the others can go.
+  const versions = join(runtimeDir, 'sdk');
+  for (const name of readdirSync(versions)) if (name !== sdk.version) rmSync(join(versions, name), { recursive: true, force: true });
   return manifest;
 }
 
@@ -165,6 +179,9 @@ let sha = current();
 try {
   sha = await fetchBundle(exporting ? exportHeaders() : { authorization: 'Bearer ' + (await credential()) }, sha);
 } catch (error) {
+  if (error instanceof Unreachable && !sha) {
+    fail(error.message + '; there is no cached bundle to start, so this worker cannot start until the server answers (a worker pod on Kubernetes fetches the bundle each time it is created).');
+  }
   if (!(error instanceof Unreachable) || !sha) fail(error.message);
   console.error('devailoop worker: ' + error.message + '; starting the cached bundle ' + sha + '.');
 }

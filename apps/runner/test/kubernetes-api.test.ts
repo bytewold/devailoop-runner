@@ -94,3 +94,85 @@ describe('following a pod log', () => {
     await expect(api.logs('gone', collector().out)).rejects.toThrow(/HTTP 404/);
   });
 });
+
+describe('a dry-run create of a pod', () => {
+  const pod = { metadata: { name: 'p' }, spec: { containers: [] } };
+
+  it('asks for dryRun=All and says it was accepted', async () => {
+    const urls: string[] = [];
+    const api = await apiWith((url, response) => {
+      urls.push(url);
+      response.writeHead(201, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+    expect(await api.dryRunCreatePod(pod)).toEqual({ accepted: true });
+    expect(urls[0]).toContain('/api/v1/namespaces/devailoop/pods');
+    expect(urls[0]).toContain('dryRun=All');
+  });
+
+  it.each([403, 422])('returns the message of a Status refused with %i', async (code) => {
+    const api = await apiWith((_url, response) => {
+      response.writeHead(code, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({ kind: 'Status', code, message: "ValidatingAdmissionPolicy 'p' denied request: no" }),
+      );
+    });
+    expect(await api.dryRunCreatePod(pod)).toEqual({
+      accepted: false,
+      message: "ValidatingAdmissionPolicy 'p' denied request: no",
+    });
+  });
+
+  it('rethrows any other failure', async () => {
+    const api = await apiWith((_url, response) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+    await expect(api.dryRunCreatePod(pod)).rejects.toThrow();
+  });
+});
+
+describe('the status of a pod', () => {
+  const pod = (message?: string) => ({
+    apiVersion: 'v1',
+    kind: 'Pod',
+    metadata: { name: 'p' },
+    status: {
+      initContainerStatuses: [
+        {
+          name: 'protected-paths',
+          restartCount: 0,
+          image: 'i',
+          imageID: 'i',
+          ready: false,
+          state: { terminated: { exitCode: 1, ...(message === undefined ? {} : { message }) } },
+        },
+      ],
+    },
+  });
+  const statusWith = async (body: object) => {
+    const api = await apiWith((_url, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(body));
+    });
+    return api.podStatus('p');
+  };
+
+  it("carries an init container's termination message, which is how a refused protected path reaches the Run's note", async () => {
+    const status = await statusWith(pod('`.vscode` in the working copy is a symbolic link (to `../x`)\n'));
+    expect(status?.init).toEqual([
+      {
+        name: 'protected-paths',
+        restarts: 0,
+        terminated: { exitCode: 1, message: '`.vscode` in the working copy is a symbolic link (to `../x`)\n' },
+      },
+    ]);
+  });
+
+  it('leaves out an empty message, so that the backend keeps its "failed (exit N)"', async () => {
+    for (const body of [pod(''), pod()]) {
+      const status = await statusWith(body);
+      expect(status?.init?.[0]?.terminated).toEqual({ exitCode: 1 });
+    }
+  });
+});

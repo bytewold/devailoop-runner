@@ -10,6 +10,7 @@ import { ownerOfRunnerImage, screenshotImageOf, verifyScreenshotImage } from '..
 import { createRunnerServer } from '../server';
 import { type Cosign, type SelfUpdater, realCosign } from '../self-update';
 import { type KubeApi, createKubeApi } from './api';
+import { admissionPolicyProblem } from './admission-probe';
 import { createKubernetesBackend } from './backend';
 import { type KubernetesConfig, kubernetesConfig } from './config';
 
@@ -71,6 +72,19 @@ export async function createKubernetesRunner(
         log: (line) => log.info(line),
       }),
   });
+  if (config.admissionPolicy === 'off') {
+    log.warn(
+      'runner.admissionPolicy.enabled is false: nothing limits what the runner may create, so a taken-over runner can reach the worker\'s credentials (see "What the runner may do" in docs/kubernetes-worker.md)',
+    );
+  } else if (config.admissionPolicy) {
+    const problem = await admissionPolicyProblem(
+      kube,
+      config.pods,
+      config.admissionPolicy,
+      env.DEVAILOOP_RUNNER_IMAGE?.trim() || 'devailoop-runner',
+    );
+    if (problem) return { problem };
+  }
   const removed = await backend.removeLeftovers();
   const server = createRunnerServer({ backend, updater: noSelfUpdate });
   const { pods } = config;

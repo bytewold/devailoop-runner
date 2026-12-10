@@ -1,0 +1,49 @@
+{{- if and .Values.runner.enabled .Values.runner.admissionPolicy.enabled }}
+{{- $rules := .Files.Get "files/runner-policy.yaml" | fromYaml }}
+{{- $pullSecret := .Values.runner.registry.pullSecret | default "" }}
+{{- $claim := include "devailoop-worker.dataClaim" . }}
+# Limits what the runner's ServiceAccount may do to pods and Secrets: only its own, as it makes them (no mount of the
+# worker's Secret, none of the data volume's credentials, no exec into the worker). The rules are files/runner-policy.yaml.
+# Cluster-scoped, so installing the chart needs the right to create it (runner.admissionPolicy.enabled: false does without).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "devailoop-worker.runnerPolicyName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE", "CONNECT"]
+        resources: ["pods", "pods/*", "secrets"]
+  matchConditions:
+    - name: from-the-runner
+      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace (include "devailoop-worker.runnerName" .) | quote }}
+  variables:
+    - name: claim
+      expression: {{ printf "'%s'" $claim | quote }}
+    - name: pullSecret
+      expression: {{ printf "'%s'" $pullSecret | quote }}
+    - name: sessionAccount
+      expression: {{ printf "'%s'" (include "devailoop-worker.sessionAccount" .) | quote }}
+    {{- toYaml $rules.variables | nindent 4 }}
+  validations:
+    {{- toYaml $rules.validations | nindent 4 }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "devailoop-worker.runnerPolicyName" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "devailoop-worker.runnerPolicyName" . }}
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace | quote }}
+{{- end }}

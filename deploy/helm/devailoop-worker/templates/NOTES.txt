@@ -3,7 +3,11 @@ The worker {{ include "devailoop-worker.fullname" . }} is starting. It enrols wi
   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
   kubectl -n {{ .Release.Namespace }} logs -f statefulset/{{ include "devailoop-worker.fullname" . }}
 
-The log ends with "worker: watching the queue" when it is ready. The enrolment token is used up by the first start; the credential it gets is kept in the /data volume.
+The log ends with "worker: watching the queue" when it is ready. The enrolment token is used up by the first start; the credential it gets is kept in the secrets volume ({{ include "devailoop-worker.secretsClaim" . }}), which only this pod mounts.
+
+Upgrading a release made before the secrets volume? The init container move-secrets moves the credential and any GitHub App key off /data at the next start: see docs/kubernetes-worker.md, "Upgrading to the separate secrets volume" (a rollback loses the credential and a setup-github key, ReadWriteOncePod, and rotating the keys).
+
+Upgrading a release made before the runtime volume? The first start downloads the bundle and mirrors again and deletes the old copies on /data: see docs/kubernetes-worker.md, "Upgrading to worker-only mirrors and runtime" (size mirrorsPersistence first, ReadWriteOncePod, rollback).
 
 {{- if .Values.seccompInstaller.enabled }}
 
@@ -15,4 +19,8 @@ seccomp.type is Localhost: the profile {{ .Values.seccomp.localhostProfile }} mu
 {{- if .Values.userNamespaces.enabled }}
 
 The pod is user-namespaced (hostUsers: false) so that the sandbox can mount /proc. If it does not start, or the log says "The sandbox is unavailable", see docs/kubernetes-worker.md, "The sandbox".
+{{- end }}
+{{- if and .Values.runner.enabled (not .Values.runner.admissionPolicy.enabled) }}
+
+WARNING: runner.admissionPolicy.enabled is false. The runner cannot read Secrets, but nothing stops it from starting a pod that mounts the worker's Secret, its data volume or its secrets volume (the GitHub App's key and the credential, which ReadWriteOncePod keeps only while the worker pod runs), or from running a command in the worker's pod. Anyone who takes over the runner can then read the worker's credentials. See docs/kubernetes-worker.md, "What the runner may do".
 {{- end }}

@@ -33,6 +33,16 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- printf "%s-runner" (include "devailoop-worker.fullname" .) -}}
 {{- end -}}
 
+{{/* The ServiceAccount of session pods, which has nothing: no token, no Role. */}}
+{{- define "devailoop-worker.sessionAccount" -}}
+{{- printf "%s-session" (include "devailoop-worker.runnerName" .) -}}
+{{- end -}}
+
+{{/* The admission policy and its binding are cluster-scoped: the namespace is in the name, so that two releases do not collide. */}}
+{{- define "devailoop-worker.runnerPolicyName" -}}
+{{- printf "%s-%s" (include "devailoop-worker.runnerName" .) .Release.Namespace | trunc 253 | trimSuffix "-" -}}
+{{- end -}}
+
 {{- define "devailoop-worker.buildkitName" -}}
 {{- printf "%s-buildkitd" (include "devailoop-worker.fullname" .) -}}
 {{- end -}}
@@ -73,5 +83,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $r := .Values.runner -}}
 {{- if and (not $r.registry.existingSecret) (ne (not (not $r.registry.username)) (not (not $r.registry.password))) }}{{ fail "Set both runner.registry.username and runner.registry.password, or neither." }}{{ end -}}
 {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $r.image.tag) (not (semverCompare ">=0.6.0-0" $r.image.tag)) }}{{ fail (printf "runner.image.tag is %s, which predates buildctl (image builds on Kubernetes): use a runner release of 0.6.0 or later, or a main-<sha> / dev build (docs/kubernetes-worker.md, \"Installing the runner with the chart\")" $r.image.tag) }}{{ end -}}
+{{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $r.image.tag) (not (semverCompare ">=0.8.0-0" $r.image.tag)) }}{{ fail (printf "runner.image.tag is %s, which predates the runner's limited Role (it lists Secrets at start, which the Role no longer allows, and makes pods with the default ServiceAccount): use a runner release of 0.8.0 or later, or a main-<sha> / dev build (docs/kubernetes-worker.md, \"Upgrading a release that has the runner\")" $r.image.tag) }}{{ end -}}
 {{- required "runner.registry.host is required with runner.enabled: the registry that holds the images the runner builds (devailoop-agent-base and the Environments), such as registry.example.com" $r.registry.host -}}
+{{- end -}}
+
+{{/* The claim holding the GitHub App's key and the worker's credential, mounted in the worker pod only. */}}
+{{- define "devailoop-worker.secretsClaim" -}}
+{{- printf "%s-secrets" (include "devailoop-worker.fullname" .) -}}
+{{- end -}}
+
+{{/* The claim holding the repository mirrors, mounted in the worker pod only. */}}
+{{- define "devailoop-worker.mirrorsClaim" -}}
+{{- printf "%s-mirrors" (include "devailoop-worker.fullname" .) -}}
 {{- end -}}

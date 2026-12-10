@@ -28,7 +28,7 @@ export interface PodStatus {
     name: string;
     restarts: number;
     waiting?: { reason: string; message: string };
-    terminated?: { exitCode: number };
+    terminated?: { exitCode: number; message?: string };
   }[];
 }
 
@@ -49,7 +49,8 @@ export interface KubeApi {
   podStatus(name: string): Promise<PodStatus | null>;
   /** `instance` is the value of the pod's instance label, when it has one. */
   listPods(selector: string): Promise<{ name: string; images: string[]; instance?: string }[]>;
-  listSecrets(selector: string): Promise<string[]>;
+  /** Asks the API server to create the pod without keeping it (a server-side dry run): accepted, or why it was refused. */
+  dryRunCreatePod(pod: V1Pod): Promise<{ accepted: true } | { accepted: false; message: string }>;
   /** Attaches to the container's standard streams, once it is running; `onClose` is called when the stream ends. */
   attach(
     pod: string,
@@ -80,7 +81,14 @@ function statusOf(pod: V1Pod): PodStatus {
     ...(c.state?.waiting
       ? { waiting: { reason: c.state.waiting.reason ?? '', message: c.state.waiting.message ?? '' } }
       : {}),
-    ...(c.state?.terminated ? { terminated: { exitCode: c.state.terminated.exitCode } } : {}),
+    ...(c.state?.terminated
+      ? {
+          terminated: {
+            exitCode: c.state.terminated.exitCode,
+            ...(c.state.terminated.message ? { message: c.state.terminated.message } : {}),
+          },
+        }
+      : {}),
   }));
   return {
     ...(init?.length ? { init } : {}),
@@ -184,9 +192,22 @@ export function createKubeApi(namespace: string, config: KubeConfig = defaultCon
         ...(pod.metadata?.labels?.[INSTANCE_LABEL] ? { instance: pod.metadata.labels[INSTANCE_LABEL] } : {}),
       }));
     },
-    async listSecrets(labelSelector) {
-      const listed = await core.listNamespacedSecret({ namespace, labelSelector });
-      return listed.items.map((secret) => secret.metadata?.name ?? '');
+    async dryRunCreatePod(body) {
+      try {
+        await core.createNamespacedPod({ namespace, body, dryRun: 'All' });
+        return { accepted: true };
+      } catch (error) {
+        const { code, body: raw } = error as { code?: number; body?: unknown };
+        if (code !== 403 && code !== 422) throw error;
+        let message = typeof raw === 'string' ? raw : '';
+        try {
+          const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { message?: string } | null;
+          if (parsed?.message) message = parsed.message;
+        } catch {
+          // Not JSON: the text itself is the message.
+        }
+        return { accepted: false, message: message || (error as Error).message };
+      }
     },
     async attach(pod, io, onClose) {
       const socket = await attacher.attach(namespace, pod, CONTAINER_NAME, io.stdout, io.stderr, io.stdin, false);

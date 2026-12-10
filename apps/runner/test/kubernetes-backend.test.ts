@@ -67,10 +67,7 @@ function fakeApi(over: Partial<KubeApi> = {}) {
             ? { instance: pod.metadata!.labels['devailoop.instance'] }
             : {}),
         })),
-    listSecrets: async (selector) =>
-      [...secrets.values()]
-        .filter((secret) => selects(selector, secret.metadata!.labels))
-        .map((secret) => secret.metadata!.name!),
+    dryRunCreatePod: async () => ({ accepted: true }),
     attach: async (pod, io, onClose) => {
       const end = () => {
         io.stdout.end();
@@ -974,6 +971,17 @@ describe('the Kubernetes backend', () => {
         'a step that failed',
         [{ name: 'protected-paths', restarts: 0, terminated: { exitCode: 1 } }],
         'failed (exit 1)',
+      ],
+      [
+        'a protected path that is a link, with the reason the step gave',
+        [
+          {
+            name: 'protected-paths',
+            restarts: 0,
+            terminated: { exitCode: 1, message: '`.vscode` in the working copy is a symbolic link (to `../x`)\nmore' },
+          },
+        ],
+        'Preparing the working copy for it failed: `.vscode` in the working copy is a symbolic link (to `../x`)',
       ],
       [
         'a sidecar that never gets ready',

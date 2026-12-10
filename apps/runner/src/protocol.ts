@@ -349,6 +349,8 @@ export interface HelloReply {
   updates?: 'on' | 'off';
   /** Which platform the runner runs sessions on (`docker`, `kubernetes`). Absent from a runner that has only Docker. The worker need not act on it, so the protocol version stays. */
   backend?: 'docker' | 'kubernetes';
+  /** How the runner's container runtime runs (`DEVAILOOP_CONTAINER_RUNTIME_MODE`): `none` when it is off. Absent from an older runner; the worker reads that as unknown. */
+  containerRuntimeMode?: 'none' | 'rootless' | 'privileged';
   /** Protocol 4: the result of the last swap, told once, by the runner that started after it. */
   lastUpdate?: LastUpdate;
   /** An update helper is still working: the runner that answers is not the final verdict yet. */

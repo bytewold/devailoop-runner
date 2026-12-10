@@ -29,6 +29,13 @@ importers:
       '@kubernetes/client-node':
         specifier: ^2.0.2
         version: 2.0.2(bare-buffer@3.7.4)
+    devDependencies:
+      '@marcbachmann/cel-js':
+        specifier: ^8.0.0
+        version: 8.0.0
+      yaml:
+        specifier: 2.9.1
+        version: 2.9.1
 
   packages/runner-shared: {}
 
@@ -223,6 +230,11 @@ packages:
 
   '@kubernetes/client-node@2.0.2':
     resolution: {integrity: sha512-AvVq87luFXIoo95dkBsNnzU6pIwKGJM5CZD/iLfxMPXPzVa4w8isIMvXmYly+4TkodQFf3fQzX3KDysVy1OYng==}
+
+  '@marcbachmann/cel-js@8.0.0':
+    resolution: {integrity: sha512-oaTrAziGr3zDLFiMt/yLU3nZuRMawyWQB5X1a0I7s9eGy3JYzX9l8ZXXHyMd64nzbeVFZTewuUShwsZQdK6UCA==}
+    engines: {node: '>=20.19.0'}
+    hasBin: true
 
   '@oxc-project/types@0.153.0':
     resolution: {integrity: sha512-jSNrRIyvPVLL5E1z/tS5zLAprosGz/FuI1PWwEOz59j3E4TTTzSpqKb/RDGqJhhW0QHYISGXxq582wGx6T11Tw==}
@@ -1225,6 +1237,8 @@ snapshots:
       - supports-color
       - utf-8-validate
 
+  '@marcbachmann/cel-js@8.0.0': {}
+
   '@oxc-project/types@0.153.0': {}
 
   '@rolldown/binding-android-arm-eabi@1.2.13':
@@ -1972,5 +1986,4 @@ snapshots:
   xmlchars@2.2.0:
     optional: true
 
-  yaml@2.9.1:
-    optional: true
+  yaml@2.9.1: {}

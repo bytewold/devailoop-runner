@@ -26,7 +26,7 @@ import {
   DEFAULT_MIN_API_VERSION,
   PROTECTED_PATHS_SCRIPT,
   bridgeSocatArgs,
-  protectedPathArgs,
+  protectedPathsScriptArgs,
 } from '../container-runtime';
 import { type EngineProfile, profileOf } from '../engines';
 import { DATA_DIR } from '../request-checks';
@@ -50,6 +50,10 @@ export interface PodSettings {
   owner: string;
   /** The Secret (of type dockerconfigjson) the pods pull their image with; none for a public registry. */
   pullSecret?: string;
+  /** The ServiceAccount of every pod the runner makes (the chart's `<runner>-session`: no token, no Role); the admission policy requires it. */
+  sessionAccount?: string;
+  /** The runner's own pod, which owns the Secrets it makes, so that the cluster removes what a replaced runner leaves. */
+  ownerPod?: { name: string; uid: string };
   /** The node the worker's pod runs on, for a ReadWriteOnce volume that only one node can mount. */
   workerNode?: string;
   /** The seccomp profile's path under the kubelet's seccomp folder, used when the limits say `devailoop`. */
@@ -97,6 +101,10 @@ export const ownSelector = (settings: Pick<PodSettings, 'owner'>) =>
 /** Every pod of any runner in the namespace that is a session's, for finding other instances. */
 export const anySessionSelector = `${SESSION_LABEL} in (${SESSION_KIND},${PAGE_READING_KIND},${PAGE_READING_PROXY_KIND})`;
 
+/** The ServiceAccount of a pod: the session one, which has no token (and the pod mounts none: `automountServiceAccountToken: false`). */
+const serviceAccountOf = (settings: Pick<PodSettings, 'sessionAccount'>) =>
+  settings.sessionAccount ? { serviceAccountName: settings.sessionAccount } : {};
+
 /**
  * What every Agent pod is started with, whatever the image says: the counterpart of `fixedOptions` in docker-args.ts.
  * The user is the Agent's, with no capability and no privilege escalation; the seccomp profile and the AppArmor profile
@@ -132,6 +140,7 @@ function podOf(
     spec: {
       restartPolicy: 'Never',
       automountServiceAccountToken: false,
+      ...serviceAccountOf(settings),
       enableServiceLinks: false,
       hostUsers: false,
       terminationGracePeriodSeconds: 5,
@@ -263,7 +272,7 @@ export function runtimePodParts(input: {
               name: 'protected-paths',
               image: input.agentImage,
               imagePullPolicy: 'IfNotPresent' as const,
-              command: ['sh', '-c', PROTECTED_PATHS_SCRIPT, 'sh', ...protectedPathArgs(input.cwd)],
+              command: ['sh', '-c', PROTECTED_PATHS_SCRIPT, 'sh', ...protectedPathsScriptArgs(input.cwd)],
               securityContext: {
                 allowPrivilegeEscalation: false,
                 capabilities: { drop: ['ALL'] },
@@ -365,7 +374,7 @@ function sessionData(project: string, cwd: string, profile: EngineProfile, readO
 
 /** The Secret holding a session's environment, so that its values are never in the pod's spec. Owned by the runner like the pod, and deleted with it. */
 export function envSecret(
-  settings: PodSettings,
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'ownerPod'>,
   name: string,
   env: Record<string, string>,
   instance?: string,
@@ -373,7 +382,19 @@ export function envSecret(
   return {
     apiVersion: 'v1',
     kind: 'Secret',
-    metadata: { name, namespace: settings.namespace, labels: labelsOf(settings, instance) },
+    metadata: {
+      name,
+      namespace: settings.namespace,
+      labels: labelsOf(settings, instance),
+      // No `blockOwnerDeletion`: with the OwnerReferencesPermissionEnforcement admission plugin it needs a right the runner does not have.
+      ...(settings.ownerPod
+        ? {
+            ownerReferences: [
+              { apiVersion: 'v1', kind: 'Pod', name: settings.ownerPod.name, uid: settings.ownerPod.uid },
+            ],
+          }
+        : {}),
+    },
     type: 'Opaque',
     stringData: env,
   };
@@ -495,6 +516,18 @@ export function sandboxCheckPod(
   });
 }
 
+/**
+ * The pod of the start-time probe (never run: it is only a dry-run create). It is the sandbox check's pod, an allowed pod, with
+ * one difference: it mounts the whole data claim, no subPath. Only the admission policy's volume rule refuses that, so a refusal
+ * that names the policy shows that rule is enforced.
+ */
+export function admissionProbePod(settings: PodSettings, input: { name: string; image: string }): V1Pod {
+  const pod = sandboxCheckPod(settings, input);
+  pod.spec!.volumes = [{ name: 'data', persistentVolumeClaim: { claimName: settings.dataClaim } }];
+  pod.spec!.containers[0]!.volumeMounts = [{ name: 'data', mountPath: '/probe', readOnly: true }];
+  return pod;
+}
+
 /** The pod that asks a Local LLM for one token, set up as a session's is. */
 export function localLlmCheckPod(
   settings: PodSettings,
@@ -526,7 +559,7 @@ export const screenshotSelector = (settings: Pick<PodSettings, 'owner'>) =>
  * that selects the screenshot label (docs/kubernetes-worker.md).
  */
 export function screenshotPod(
-  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>,
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode'>,
   input: { name: string; image: string; instance?: string },
 ): V1Pod {
   return {
@@ -544,6 +577,7 @@ export function screenshotPod(
     spec: {
       restartPolicy: 'Never',
       automountServiceAccountToken: false,
+      ...serviceAccountOf(settings),
       enableServiceLinks: false,
       hostUsers: false,
       terminationGracePeriodSeconds: 5,
@@ -588,7 +622,7 @@ export function screenshotPod(
  * read-only root, no capability and 128Mi of memory, 512Mi for the proxy of a session with a container runtime (the counterpart of `egressContainerOptions`). Nothing of the data volume.
  */
 export function egressPod(
-  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>,
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode'>,
   input: {
     name: string;
     image: string;
@@ -610,6 +644,7 @@ export function egressPod(
     spec: {
       restartPolicy: 'Never',
       automountServiceAccountToken: false,
+      ...serviceAccountOf(settings),
       enableServiceLinks: false,
       terminationGracePeriodSeconds: 5,
       ...(settings.workerNode ? { nodeSelector: { 'kubernetes.io/hostname': settings.workerNode } } : {}),

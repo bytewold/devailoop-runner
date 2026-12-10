@@ -1,0 +1,472 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { evaluate } from '@marcbachmann/cel-js';
+import type { V1Pod, V1Secret } from '@kubernetes/client-node';
+import { parse } from 'yaml';
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
+import {
+  type PodSettings,
+  commandPod,
+  egressPod,
+  engineContainerPod,
+  envSecret,
+  localLlmCheckPod,
+  runtimePodParts,
+  sandboxCheckPod,
+  admissionProbePod,
+  screenshotPod,
+  sessionPod,
+} from '../src/kubernetes/pod-spec';
+
+const chart = join(__dirname, '../../../deploy/helm/devailoop-worker');
+const rules = parse(readFileSync(join(chart, 'files/runner-policy.yaml'), 'utf8')) as {
+  variables: { name: string; expression: string }[];
+  validations: { expression: string; message: string }[];
+};
+
+/** What templates/runner-policy.yaml adds to the rules of the file: the values of the release. */
+const release = { claim: 'data-w-0', pullSecret: 'registry-pull', sessionAccount: 'w-runner-session' };
+const RUNNER = 'system:serviceaccount:devailoop:w-runner';
+
+const settings: PodSettings = {
+  namespace: 'devailoop',
+  dataClaim: release.claim,
+  owner: release.claim,
+  pullSecret: release.pullSecret,
+  sessionAccount: release.sessionAccount,
+  ownerPod: { name: 'w-runner-abc', uid: '1234' },
+  seccompProfile: 'devailoop/agent.json',
+  limits: DEFAULT_CONTAINER_SETTINGS,
+};
+
+type Json = Record<string, unknown>;
+const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+interface Admission {
+  operation: 'CREATE' | 'UPDATE' | 'DELETE' | 'CONNECT';
+  resource: 'pods' | 'secrets';
+  subResource?: string;
+  name: string;
+  object?: unknown;
+  user?: string;
+}
+
+/** The messages of the validations the request fails, as the policy's binding (Deny) would give them; empty when it is admitted. */
+function refusals(admission: Admission): string[] {
+  const context: Json = {
+    object: admission.object ?? null,
+    oldObject: null,
+    request: {
+      operation: admission.operation,
+      name: admission.name,
+      resource: { resource: admission.resource },
+      subResource: admission.subResource ?? '',
+      userInfo: { username: admission.user ?? RUNNER },
+    },
+  };
+  const variables: Json = { ...release };
+  for (const variable of rules.variables)
+    variables[variable.name] = evaluate(variable.expression, { ...context, variables });
+  return rules.validations
+    .filter((validation) => evaluate(validation.expression, { ...context, variables }) !== true)
+    .map((validation) => validation.message);
+}
+
+const create = (pod: V1Pod) =>
+  refusals({ operation: 'CREATE', resource: 'pods', name: pod.metadata!.name!, object: plain(pod) });
+const bad = (
+  pod: V1Pod,
+  change: (spec: NonNullable<V1Pod['spec']> & Json) => void,
+  named = 'devailoop-session-0123456789ab',
+) => {
+  const copy = plain(pod);
+  copy.metadata!.name = named;
+  change(copy.spec as NonNullable<V1Pod['spec']> & Json);
+  return create(copy);
+};
+
+const image = 'registry.example.com/devailoop-agent-base@sha256:abc';
+const cwd = '/data/projects/SHOP/working-copies/SHOP-1';
+const runtime = runtimePodParts({
+  image: 'docker:dind-rootless',
+  agentImage: image,
+  cwd,
+  readOnly: false,
+  memory: '2g',
+  disk: '10g',
+  bridgeImage: 'registry.example.com/devailoop-runner:1',
+  proxyEnv: { HTTP_PROXY: 'http://proxy:3128' },
+});
+const session = sessionPod(settings, {
+  name: 'devailoop-session-0123456789ab',
+  project: 'SHOP',
+  image,
+  instance: 'inst',
+  cwd,
+  args: ['-p'],
+  hasEnv: true,
+});
+
+const everyPod: Record<string, V1Pod> = {
+  'a session': session,
+  'a session with a container runtime': sessionPod(settings, {
+    name: 'devailoop-session-0123456789ab',
+    project: 'SHOP',
+    image,
+    cwd,
+    args: ['-p'],
+    hasEnv: true,
+    pageReading: true,
+    runtime,
+  }),
+  'a read-only session (a review)': sessionPod(settings, {
+    name: 'devailoop-session-0123456789ab',
+    project: 'SHOP',
+    image,
+    cwd,
+    args: ['-p'],
+    hasEnv: false,
+    readOnly: true,
+  }),
+  'a chat without a working copy': sessionPod(settings, {
+    name: 'devailoop-session-0123456789ab',
+    project: 'SHOP',
+    image,
+    cwd: '/data/chat-without-working-copy',
+    args: [],
+    hasEnv: true,
+  }),
+  'a relevance check': sessionPod(settings, {
+    name: 'devailoop-session-0123456789ab',
+    project: 'SHOP',
+    image,
+    cwd: '/data/relevance-checks/SHOP/abc',
+    args: [],
+    hasEnv: true,
+    readOnly: true,
+  }),
+  'a command': commandPod(settings, {
+    name: 'devailoop-command-0123456789ab',
+    project: 'SHOP',
+    image,
+    cwd,
+    script: 'true',
+    allowedDomains: [],
+    denyRead: [],
+  }),
+  'an engine pod': engineContainerPod(settings, {
+    name: 'devailoop-engine-0123456789ab',
+    project: 'SHOP',
+    image,
+    cwd,
+    readOnly: false,
+  }),
+  'the sandbox check': sandboxCheckPod(settings, { name: 'devailoop-check-0123456789ab', image }),
+  'the Local LLM check': localLlmCheckPod(settings, {
+    name: 'devailoop-llm-check-0123456789ab',
+    image,
+    host: 'llm.local',
+    port: 11434,
+    model: 'm',
+  }),
+  'a screenshot pod': screenshotPod(settings, { name: 'devailoop-screenshot-0123456789ab', image }),
+  'an egress proxy': egressPod(settings, {
+    name: 'devailoop-proxy-0123456789ab',
+    image,
+    role: 'proxy',
+    env: { A: 'b' },
+    containerRuntime: true,
+  }),
+  'the egress probe': egressPod(settings, { name: 'devailoop-probe-0123456789ab', image, role: 'probe', env: {} }),
+};
+
+describe('the admission policy of the runner (deploy/helm/devailoop-worker/files/runner-policy.yaml)', () => {
+  describe('admits what the runner makes', () => {
+    for (const [what, pod] of Object.entries(everyPod))
+      it(what, () => {
+        expect(create(pod)).toEqual([]);
+      });
+
+    it('the probe pod is refused by the volume rule alone, and is the sandbox check pod otherwise', () => {
+      const name = 'devailoop-check-0123456789ab';
+      const probe = admissionProbePod(settings, { name, image });
+      expect(create(probe)).toEqual([expect.stringContaining('subPath of the worker')]);
+      const check = sandboxCheckPod(settings, { name, image });
+      const strip = (pod: V1Pod) => ({
+        ...plain(pod),
+        spec: {
+          ...plain(pod).spec,
+          volumes: undefined,
+          containers: [{ ...plain(pod).spec!.containers[0], volumeMounts: undefined }],
+        },
+      });
+      expect(strip(probe)).toEqual(strip(check));
+    });
+
+    it('the Secret of a session, owned by the runner’s pod, and its deletion', () => {
+      const secret = envSecret(settings, 'devailoop-session-0123456789ab', { A: 'b' });
+      expect(secret.metadata?.ownerReferences?.[0]).toEqual({
+        apiVersion: 'v1',
+        kind: 'Pod',
+        name: 'w-runner-abc',
+        uid: '1234',
+      });
+      expect(
+        refusals({ operation: 'CREATE', resource: 'secrets', name: secret.metadata!.name!, object: plain(secret) }),
+      ).toEqual([]);
+      expect(refusals({ operation: 'DELETE', resource: 'secrets', name: secret.metadata!.name! })).toEqual([]);
+    });
+
+    it('the deletion of its pod, and an exec or an attach into it', () => {
+      const name = 'devailoop-engine-0123456789ab';
+      expect(refusals({ operation: 'DELETE', resource: 'pods', name })).toEqual([]);
+      for (const subResource of ['exec', 'attach'])
+        expect(refusals({ operation: 'CONNECT', resource: 'pods', subResource, name })).toEqual([]);
+    });
+  });
+
+  describe('refuses what would reach the worker’s credentials', () => {
+    it('an exec, an attach or a deletion on the worker’s pod, and a deletion of the worker’s Secret', () => {
+      for (const subResource of ['exec', 'attach'])
+        expect(refusals({ operation: 'CONNECT', resource: 'pods', subResource, name: 'w-0' })).not.toEqual([]);
+      expect(refusals({ operation: 'DELETE', resource: 'pods', name: 'w-0' })).not.toEqual([]);
+      expect(refusals({ operation: 'DELETE', resource: 'secrets', name: 'w' })).not.toEqual([]);
+    });
+
+    it('a pod named like the worker’s', () => {
+      expect(bad(session, () => {}, 'w-0')).not.toEqual([]);
+    });
+
+    it('a Secret of the worker’s name, of a token type, or owned by something else, and any change of a Secret or pod', () => {
+      const secret = (change: (s: V1Secret) => void, name = 'devailoop-session-0123456789ab') => {
+        const made = plain(envSecret(settings, name, { A: 'b' }));
+        change(made);
+        return refusals({ operation: 'CREATE', resource: 'secrets', name, object: made });
+      };
+      expect(secret(() => {}, 'w')).not.toEqual([]);
+      expect(secret((s) => (s.type = 'kubernetes.io/service-account-token'))).not.toEqual([]);
+      expect(
+        secret((s) => (s.metadata!.ownerReferences = [{ apiVersion: 'v1', kind: 'Node', name: 'n', uid: 'u' }])),
+      ).not.toEqual([]);
+      expect(
+        refusals({
+          operation: 'UPDATE',
+          resource: 'secrets',
+          name: 'devailoop-session-0123456789ab',
+          object: { metadata: {} },
+        }),
+      ).not.toEqual([]);
+      expect(
+        refusals({
+          operation: 'UPDATE',
+          resource: 'pods',
+          name: 'devailoop-session-0123456789ab',
+          object: { metadata: {}, spec: {} },
+        }),
+      ).not.toEqual([]);
+    });
+
+    it('the worker’s Secret as a volume, in envFrom, or as a variable', () => {
+      expect(bad(session, (s) => s.volumes!.push({ name: 'w', secret: { secretName: 'w' } }))).not.toEqual([]);
+      expect(bad(session, (s) => (s.containers[0]!.envFrom = [{ secretRef: { name: 'w' } }]))).not.toEqual([]);
+      expect(
+        bad(session, (s) => (s.containers[0]!.envFrom = [{ secretRef: { name: 'devailoop-session-ffffffffffff' } }])),
+      ).not.toEqual([]);
+      expect(
+        bad(
+          session,
+          (s) => (s.containers[0]!.envFrom = [{ configMapRef: { name: 'devailoop-session-0123456789ab' } }]),
+        ),
+      ).not.toEqual([]);
+      expect(
+        bad(session, (s) =>
+          s.containers[0]!.env!.push({
+            name: 'K',
+            valueFrom: { secretKeyRef: { name: 'w', key: 'GITHUB_APP_PRIVATE_KEY' } },
+          }),
+        ),
+      ).not.toEqual([]);
+    });
+
+    it('the whole data volume, or the GitHub App’s key or the worker’s credential in it, or a way up out of an allowed directory', () => {
+      const mounts = (subPath: string | undefined) => (s: NonNullable<V1Pod['spec']>) =>
+        (s.containers[0]!.volumeMounts = [
+          { name: 'data', mountPath: '/data/x', ...(subPath === undefined ? {} : { subPath }) },
+        ]);
+      for (const subPath of [
+        undefined,
+        '',
+        'github-app',
+        'worker-credential',
+        'projects',
+        '/projects/SHOP',
+        'projects/../github-app',
+        'projects/SHOP/..',
+        '../data',
+        'sdk-cache/x',
+      ])
+        expect(bad(session, mounts(subPath)), `subPath ${String(subPath)}`).not.toEqual([]);
+      expect(
+        bad(
+          session,
+          (s) =>
+            (s.containers[0]!.volumeMounts![0] = { name: 'data', mountPath: '/x', subPathExpr: '$(HOME)' } as never),
+        ),
+      ).not.toEqual([]);
+      expect(bad(session, mounts('projects/SHOP/home'))).toEqual([]);
+    });
+
+    it('the secrets claim (the GitHub App’s key and the worker’s credential live in it, apart from the data volume)', () => {
+      const secrets = (s: NonNullable<V1Pod['spec']>) => {
+        s.volumes!.push({ name: 'secrets', persistentVolumeClaim: { claimName: 'w-secrets' } });
+        s.containers[0]!.volumeMounts = [{ name: 'secrets', mountPath: '/x', subPath: 'github-app' }];
+      };
+      expect(bad(session, secrets)).toContainEqual(expect.stringContaining('volumes are emptyDir'));
+      expect(
+        bad(session, (s) => {
+          secrets(s);
+          s.containers[0]!.volumeMounts = [{ name: 'secrets', mountPath: '/x' }];
+        }),
+      ).not.toEqual([]);
+    });
+
+    it('the same, in an init container', () => {
+      const runtimePod = everyPod['a session with a container runtime']!;
+      expect(
+        bad(
+          runtimePod,
+          (s) => (s.initContainers![0]!.volumeMounts = [{ name: 'data', mountPath: '/x', subPath: 'github-app' }]),
+        ),
+      ).not.toEqual([]);
+      expect(
+        bad(runtimePod, (s) =>
+          s.initContainers![1]!.env!.push({ name: 'K', valueFrom: { secretKeyRef: { name: 'w', key: 'k' } } }),
+        ),
+      ).not.toEqual([]);
+    });
+
+    it('an ephemeral container', () => {
+      expect(bad(session, (s) => (s.ephemeralContainers = [{ name: 'e', image: 'x' }]))).not.toEqual([]);
+    });
+
+    it('another ServiceAccount (the worker’s, which may carry a cloud role), or a mounted token', () => {
+      expect(bad(session, (s) => (s.serviceAccountName = 'w'))).not.toEqual([]);
+      expect(bad(session, (s) => (s.serviceAccountName = 'default'))).not.toEqual([]);
+      expect(bad(session, (s) => delete s.serviceAccountName)).not.toEqual([]);
+      expect(bad(session, (s) => (s.automountServiceAccountToken = true))).not.toEqual([]);
+      expect(bad(session, (s) => delete s.automountServiceAccountToken)).not.toEqual([]);
+      expect(
+        bad(session, (s) =>
+          s.volumes!.push({ name: 't', projected: { sources: [{ serviceAccountToken: { path: 't' } }] } }),
+        ),
+      ).not.toEqual([]);
+    });
+
+    it('a host path, another claim, a host namespace, a privileged container, capabilities or a host port', () => {
+      expect(bad(session, (s) => s.volumes!.push({ name: 'h', hostPath: { path: '/' } }))).not.toEqual([]);
+      expect(
+        bad(session, (s) => (s.volumes![0] = { name: 'data', persistentVolumeClaim: { claimName: 'other' } })),
+      ).not.toEqual([]);
+      expect(bad(session, (s) => (s.hostNetwork = true))).not.toEqual([]);
+      expect(bad(session, (s) => (s.hostPID = true))).not.toEqual([]);
+      expect(bad(session, (s) => (s.hostIPC = true))).not.toEqual([]);
+      expect(bad(session, (s) => (s.containers[0]!.securityContext = { privileged: true }))).not.toEqual([]);
+      expect(
+        bad(session, (s) => (s.containers[0]!.securityContext = { capabilities: { add: ['SYS_ADMIN'] } })),
+      ).not.toEqual([]);
+      expect(bad(session, (s) => (s.containers[0]!.ports = [{ containerPort: 80, hostPort: 80 }]))).not.toEqual([]);
+      expect(
+        bad(session, (s) => (s.securityContext = { sysctls: [{ name: 'kernel.msgmax', value: '1' }] })),
+      ).not.toEqual([]);
+    });
+
+    it('a container that escalates privilege or unmasks /proc without a user namespace of its own', () => {
+      expect(bad(session, (s) => (s.hostUsers = true))).not.toEqual([]);
+      expect(bad(session, (s) => delete s.hostUsers)).not.toEqual([]);
+    });
+
+    it('a root pod in the host user namespace, unconfined or with the default escalation', () => {
+      const hostRoot = (s: NonNullable<V1Pod['spec']> & Json) => {
+        delete s.hostUsers;
+        s.securityContext = {
+          runAsUser: 0,
+          seccompProfile: { type: 'Unconfined' },
+          appArmorProfile: { type: 'Unconfined' },
+        };
+        s.containers[0]!.securityContext = {
+          runAsUser: 0,
+          seccompProfile: { type: 'Unconfined' },
+          appArmorProfile: { type: 'Unconfined' },
+        };
+      };
+      expect(bad(session, hostRoot)).not.toEqual([]);
+      const confined = (c: NonNullable<V1Pod['spec']>['containers'][number]) => {
+        c.securityContext = { allowPrivilegeEscalation: false };
+      };
+      expect(
+        bad(session, (s) => {
+          delete s.hostUsers;
+          confined(s.containers[0]!);
+          s.containers[0]!.securityContext!.seccompProfile = { type: 'Unconfined' };
+        }),
+      ).not.toEqual([]);
+      expect(
+        bad(session, (s) => {
+          delete s.hostUsers;
+          confined(s.containers[0]!);
+          s.containers[0]!.securityContext!.appArmorProfile = { type: 'Unconfined' };
+        }),
+      ).not.toEqual([]);
+      expect(
+        bad(session, (s) => {
+          delete s.hostUsers;
+          confined(s.containers[0]!);
+          s.securityContext = { appArmorProfile: { type: 'Unconfined' } };
+        }),
+      ).not.toEqual([]);
+      expect(
+        bad(session, (s) => {
+          delete s.hostUsers;
+          s.containers[0]!.securityContext = {};
+        }),
+      ).not.toEqual([]);
+    });
+
+    it('is satisfied by a confined pod without a user namespace of its own', () => {
+      expect(
+        bad(session, (s) => {
+          delete s.hostUsers;
+          s.securityContext = { seccompProfile: { type: 'RuntimeDefault' } };
+          s.containers[0]!.securityContext = { allowPrivilegeEscalation: false };
+        }),
+      ).toEqual([]);
+    });
+
+    it('another pull Secret', () => {
+      expect(bad(session, (s) => (s.imagePullSecrets = [{ name: 'w' }]))).not.toEqual([]);
+    });
+
+    it('any request of someone else is not the policy’s (the binding’s matchConditions say whose it is)', () => {
+      // The policy file itself holds no user check: the chart's template does, so only the template's expression is checked here.
+      const template = readFileSync(join(chart, 'templates/runner-policy.yaml'), 'utf8');
+      expect(template).toContain("request.userInfo.username == 'system:serviceaccount:%s:%s'");
+      expect(template).toContain('failurePolicy: Fail');
+      expect(template).toContain('validationActions: ["Deny"]');
+    });
+  });
+
+  it('the runner’s Role is the pods it makes and execs into, and the Secrets it makes and deletes: never a Secret read, nor a change', () => {
+    // No Helm here: the rules block of the template holds no template action, so it is plain YAML.
+    const template = readFileSync(join(chart, 'templates/runner.yaml'), 'utf8');
+    const role = /^kind: Role\n[\s\S]*?^rules:\n([\s\S]*?)^---$/m.exec(template)?.[1];
+    expect(role).toBeDefined();
+    const rules = parse(role!) as { apiGroups: string[]; resources: string[]; verbs: string[] }[];
+    expect(rules).toEqual([
+      { apiGroups: [''], resources: ['pods'], verbs: ['create', 'get', 'list', 'delete'] },
+      { apiGroups: [''], resources: ['secrets'], verbs: ['create', 'delete'] },
+      { apiGroups: [''], resources: ['pods/attach', 'pods/exec'], verbs: ['create', 'get'] },
+      { apiGroups: [''], resources: ['pods/log'], verbs: ['get'] },
+    ]);
+  });
+});

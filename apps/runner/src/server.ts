@@ -14,7 +14,7 @@ import type { ContainerBackend, EngineContainer, RunEvents } from './backend';
 import { allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
 import { type EngineProfile, profileOf } from './engines';
 import { keepListProblem } from './images';
-import { containerRuntimeProblem } from './container-runtime';
+import { containerRuntimeProblem, containerRuntimeSettings } from './container-runtime';
 import {
   type BaseImageReply,
   type BindInstanceReply,
@@ -600,6 +600,10 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
               runnerVersion: process.env.DEVAILOOP_VERSION?.trim() || 'dev',
               updates: updater.updates(),
               backend: backend.kind,
+              containerRuntimeMode: (() => {
+                const found = containerRuntimeSettings(process.env);
+                return 'settings' in found ? found.settings.mode : 'none';
+              })(),
               ...(lastUpdate ? { lastUpdate } : {}),
               ...(updater.helperRunning() ? { swapping: true } : {}),
             };

@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 import type { SessionSpec } from '../src/backend';
 import {
   BRIDGE_SCRIPT,
@@ -12,7 +16,10 @@ import {
   type ContainerRuntimeSettings,
   createContainerRuntime,
   dockerClientConfig,
+  PROTECTED_PATHS_SCRIPT,
   protectedPathArgs,
+  protectedPathsHelperArgs,
+  protectedPathsScriptArgs,
   runtimeDataRoot,
   sidecarRunArgs,
   socketVolumeArgs,
@@ -229,6 +236,125 @@ describe('the sidecar', () => {
     expect(named).toContain(`d:${cwd}/.git/hooks`);
     expect(named).toContain(`f:${cwd}/.git/config`);
     expect(named.some((n) => n.includes('.bashrc'))).toBe(false);
+  });
+
+  it('lays no protected-path overlays over a read-only session, whose working copy is read-only whole', () => {
+    const run = (readOnly: boolean) =>
+      sidecarRunArgs({
+        name: 'rt1',
+        network: 'n1',
+        owner: 'vol',
+        settings: rootless,
+        dataVolume: 'vol',
+        cwd,
+        readOnly,
+        cacheVolume: 'c',
+        proxyEnv: {},
+      }).join(' ');
+    expect(run(true)).not.toContain(`target=${cwd}/.mcp.json`);
+    expect(run(false)).toContain(`target=${cwd}/.mcp.json`);
+  });
+
+  it('mounts an overlay for exactly the protected paths the helper checks', () => {
+    const mounted = [
+      ...sidecarRunArgs({
+        name: 'rt1',
+        network: 'n1',
+        owner: 'vol',
+        settings: rootless,
+        dataVolume: 'vol',
+        cwd,
+        readOnly: false,
+        cacheVolume: 'c',
+        proxyEnv: {},
+      })
+        .join(' ')
+        .matchAll(/target=(\S+?),volume-subpath/g),
+    ]
+      .map((m) => m[1]!)
+      .filter((path) => path !== cwd);
+    const checked = protectedPathArgs(cwd).map((arg) => arg.slice(2));
+    expect(mounted.sort()).toEqual(checked.sort());
+    const helper = protectedPathsHelperArgs({
+      name: 'h',
+      image: 'i',
+      dataVolume: 'vol',
+      project: 'DM',
+      cwd,
+      owner: 'vol',
+    });
+    expect(helper.slice(-1 - protectedPathArgs(cwd).length)).toEqual(protectedPathsScriptArgs(cwd));
+  });
+});
+
+describe('the protected paths script', () => {
+  const root = mkdtempSync(join(tmpdir(), 'protected-paths-'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  let n = 0;
+  const prepare = (setup: (dir: string) => void) => {
+    const dir = join(root, `wc${n++}`);
+    mkdirSync(dir, { recursive: true });
+    setup(dir);
+    const ran = spawnSync('sh', ['-c', PROTECTED_PATHS_SCRIPT, 'sh', ...protectedPathsScriptArgs(dir)], {
+      encoding: 'utf8',
+    });
+    return { dir, code: ran.status, stderr: ran.stderr.trim() };
+  };
+
+  it('makes the protected paths a working copy lacks', () => {
+    const { dir, code } = prepare(() => {});
+    expect(code).toBe(0);
+    expect(lstatSync(join(dir, '.vscode')).isDirectory()).toBe(true);
+    expect(lstatSync(join(dir, '.mcp.json')).isFile()).toBe(true);
+    expect(lstatSync(join(dir, '.git/hooks')).isDirectory()).toBe(true);
+  });
+
+  it('refuses a protected folder that is a link, naming it and where it goes', () => {
+    const { code, stderr } = prepare((dir) => symlinkSync('../../../OTHER', join(dir, '.vscode')));
+    expect(code).toBe(1);
+    expect(stderr).toBe(
+      '`.vscode` in the working copy is a symbolic link (to `../../../OTHER`), and protected paths may not be links. Replace it with a real folder in the repository to use the container runtime.',
+    );
+  });
+
+  it('refuses a protected file that is a link, a dangling one too, and creates nothing', () => {
+    const { dir, code, stderr } = prepare((d) => symlinkSync('/does/not/exist', join(d, '.mcp.json')));
+    expect(code).toBe(1);
+    expect(stderr).toContain('`.mcp.json` in the working copy is a symbolic link (to `/does/not/exist`)');
+    expect(stderr).toContain('with a real file');
+    expect(existsSync(join(dir, '.vscode'))).toBe(false);
+  });
+
+  it('refuses a link on a folder above a protected path, naming both', () => {
+    const { code, stderr } = prepare((dir) => {
+      mkdirSync(join(dir, 'real'));
+      symlinkSync('real', join(dir, '.claude'));
+    });
+    expect(code).toBe(1);
+    expect(stderr).toMatch(/^`\.claude` \(which holds `\.claude\/[^`]+`\) is a symbolic link \(to `real`\)/);
+  });
+
+  it('refuses a link that stays inside the working copy as well', () => {
+    const { code } = prepare((dir) => {
+      mkdirSync(join(dir, 'tools'));
+      symlinkSync('tools', join(dir, '.idea'));
+    });
+    expect(code).toBe(1);
+  });
+
+  it('does not follow a link elsewhere in the working copy, and does not mind one', () => {
+    const { dir, code } = prepare((d) => {
+      symlinkSync('../..', join(d, 'docs'));
+      writeFileSync(join(d, 'README.md'), 'x');
+    });
+    expect(code).toBe(0);
+    expect(lstatSync(join(dir, 'docs')).isSymbolicLink()).toBe(true);
+  });
+
+  it("strips control characters and backticks from the link's target, and cuts it at 80 characters", () => {
+    const { stderr } = prepare((dir) => symlinkSync(`a\`b${'x'.repeat(100)}`, join(dir, '.ripgreprc')));
+    expect(stderr.split('\n')).toHaveLength(1);
+    expect(stderr).toContain(`(to \`ab${'x'.repeat(78)}…\`)`);
   });
 });
 

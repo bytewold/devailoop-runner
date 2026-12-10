@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { PROTECTED_PATHS_SCRIPT, protectedPathArgs, protectedPathsScriptArgs } from '../src/container-runtime';
 import { DEFAULT_CONTAINER_SETTINGS, SANDBOX_TMPDIR } from '../src/docker-args';
 import {
   type PodSettings,
@@ -9,6 +10,7 @@ import {
   labelValue,
   localLlmCheckPod,
   quantityOf,
+  runtimePodParts,
   sandboxCheckPod,
   screenshotPod,
   sessionPod,
@@ -170,6 +172,37 @@ describe('the pod of a session', () => {
     const placed = session({}, { pullSecret: 'registry-pull', workerNode: 'node-1' });
     expect(placed.spec?.imagePullSecrets).toEqual([{ name: 'registry-pull' }]);
     expect(placed.spec?.nodeSelector).toEqual({ 'kubernetes.io/hostname': 'node-1' });
+  });
+});
+
+describe('what a session pod mounts of the data claim', () => {
+  it('is only the Project’s own two folders when it has no container runtime: no subPath below them that a repository could link out of', () => {
+    const subPaths = (session().spec!.containers[0]!.volumeMounts ?? []).map((m) => m.subPath);
+    expect(subPaths.sort()).toEqual(['claude-configs/SHOP', 'projects/SHOP']);
+  });
+
+  it('is checked, for each protected path the container runtime mounts over the working copy, by the init container that prepares them', () => {
+    const parts = runtimePodParts({
+      image: 'rt',
+      agentImage: 'agent',
+      cwd,
+      readOnly: false,
+      memory: '4g',
+      disk: '20g',
+      bridgeImage: 'runner',
+      proxyEnv: {},
+    });
+    const init = parts.initContainers.find((c) => c.name === 'protected-paths')!;
+    expect(init.command).toEqual(['sh', '-c', PROTECTED_PATHS_SCRIPT, 'sh', ...protectedPathsScriptArgs(cwd)]);
+    const sidecar = parts.initContainers.find((c) => c.name === 'container-runtime')!;
+    const overlays = sidecar
+      .volumeMounts!.filter((m) => m.mountPath !== cwd && m.name === 'data')
+      .map((m) => m.mountPath);
+    expect(overlays.sort()).toEqual(
+      protectedPathArgs(cwd)
+        .map((arg) => arg.slice(2))
+        .sort(),
+    );
   });
 });
 

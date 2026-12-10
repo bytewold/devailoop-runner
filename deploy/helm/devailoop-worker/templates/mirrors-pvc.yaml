@@ -1,0 +1,18 @@
+# Where the worker keeps its bare repository mirrors, off the data volume that session pods mount parts of.
+# Not kept by `helm uninstall`: the mirrors are a cache of GitHub, fetched again at the next start. Not a volumeClaimTemplate,
+# which an existing StatefulSet cannot gain.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "devailoop-worker.mirrorsClaim" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.mirrorsPersistence.accessModes | nindent 4 }}
+  {{- with .Values.mirrorsPersistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.mirrorsPersistence.size }}

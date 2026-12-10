@@ -10,6 +10,15 @@ metadata:
     {{- include "devailoop-worker.labels" . | nindent 4 }}
 automountServiceAccountToken: false
 ---
+# The identity of session pods: no token, no Role, no binding (and no annotation that would give it a cloud role).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "devailoop-worker.sessionAccount" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -17,13 +26,15 @@ metadata:
   labels:
     {{- include "devailoop-worker.labels" . | nindent 4 }}
 rules:
-  # Session, command and check pods, and the Secrets that carry a session's environment variables.
+  # Session, command and check pods, and the Secrets that carry a session's environment variables. The runner makes
+  # and deletes a Secret and never reads one: it cannot read the worker's (which holds the GitHub App key and every
+  # model key). What else it may do with pods and Secrets is limited by the admission policy (runner-policy.yaml).
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "get", "list", "delete"]
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "get", "list", "delete"]
+    verbs: ["create", "delete"]
   - apiGroups: [""]
     resources: ["pods/attach", "pods/exec"]
     verbs: ["create", "get"]
@@ -126,6 +137,20 @@ spec:
                   fieldPath: metadata.namespace
             - name: DEVAILOOP_DATA_CLAIM
               value: {{ include "devailoop-worker.dataClaim" . | quote }}
+            - name: DEVAILOOP_SESSION_SERVICE_ACCOUNT
+              value: {{ include "devailoop-worker.sessionAccount" . | quote }}
+            # The runner's pod owns the Secrets it makes, so that the cluster removes what a replaced runner leaves.
+            - name: DEVAILOOP_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: DEVAILOOP_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            # The admission policy that limits this runner (runner-policy.yaml); the runner checks at start that it is in force.
+            - name: DEVAILOOP_ADMISSION_POLICY
+              value: {{ if $r.admissionPolicy.enabled }}{{ include "devailoop-worker.runnerPolicyName" . | quote }}{{ else }}"off"{{ end }}
             {{- if not (include "devailoop-worker.sharedClaim" .) }}
             # The claim is ReadWriteOnce: session pods must run on the worker's node, which this pod is
             # placed on by its affinity.
