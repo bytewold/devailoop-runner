@@ -37,6 +37,13 @@ export function outOfMemoryMessage(
   ].join('\n');
 }
 
+/** What a session's stderr says when its egress proxy ended and the session lost its way out: `killed` when it ran out of memory. */
+export function egressProxyEndedMessage(killed: boolean, limit?: string): string {
+  return killed
+    ? `The session's egress proxy was killed: it ran out of memory${limit ? ` (its limit is ${memoryForPeople(limit)})` : ''}. The session lost its way out and was stopped.\n`
+    : "The session's egress proxy ended, so the session lost its way out and was stopped.\n";
+}
+
 /** What a container's cgroup (v2) says about the processes the kernel killed in it, as `docker exec` and the Kubernetes exec run it. */
 export const MEMORY_EVENTS_COMMAND = ['cat', '/sys/fs/cgroup/memory.events'];
 

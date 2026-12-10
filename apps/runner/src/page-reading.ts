@@ -1,6 +1,8 @@
 import type { CommandSpec, RunEvents, RunningContainer, SessionSpec } from './backend';
 import {
+  EGRESS_MEMORY_MIB,
   EGRESS_NETWORK_LABEL,
+  EGRESS_RUNTIME_MEMORY_MIB,
   type PageReadingNetwork,
   egressNetworkCreateArgs,
   egressProbeRunArgs,
@@ -10,6 +12,7 @@ import {
 } from './docker-args';
 import type { Docker } from './docker-cli';
 import { modelEndpointOf } from '@devailoop/runner-shared/egress';
+import { egressProxyEndedMessage } from './out-of-memory';
 import type { PageReadingUnavailableReason } from './protocol';
 import { type createContainerRuntime, runtimeDataRoot } from './container-runtime';
 
@@ -182,11 +185,19 @@ export function createPageReadingRunner(deps: PageReadingDeps) {
 
       // The proxy, attached: its first line says where it listens, then each decision is a line.
       const proxy = docker.spawn(
-        egressProxyRunArgs({ name: proxyName, network: networkName, image, owner: deps.owner, instance }),
+        egressProxyRunArgs({
+          name: proxyName,
+          network: networkName,
+          image,
+          owner: deps.owner,
+          instance,
+          containerRuntime: Boolean(spec.containerRuntime),
+        }),
         {
           ...egressProxyEnv({ session: sessionName, sites: spec.pageReading?.sites ?? [], model: model ?? undefined }),
         },
       );
+      const proxyMemory = `${spec.containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB}m`;
       let proxyStderr = '';
       proxy.stderr?.on(
         'data',
@@ -219,11 +230,16 @@ export function createPageReadingRunner(deps: PageReadingDeps) {
         }
         // The session lost its way out: its network stays closed, and the session ends.
         lost = true;
-        events.stderr(
-          Buffer.from("Page reading stopped: the session's egress proxy ended. Starting a new chat may help.\n"),
-        );
-        if (real) real.remove();
-        else proxyDied = true;
+        void (async () => {
+          // Before the removal, which takes the proxy's record with it.
+          const inspected = await docker
+            .exec(['container', 'inspect', '--format', '{{.State.OOMKilled}}', proxyName])
+            .catch(() => undefined);
+          const killed = inspected?.code === 0 && inspected.stdout.trim() === 'true';
+          events.stderr(Buffer.from(egressProxyEndedMessage(killed, killed ? proxyMemory : undefined)));
+          if (real) real.remove();
+          else proxyDied = true;
+        })();
       });
       const listening = await new Promise<string | null>((resolve) => {
         if (address) return resolve(address);

@@ -1044,6 +1044,18 @@ describe('the Kubernetes backend', () => {
       first.remove();
     });
 
+    it('says that the proxy pod was killed for running out of memory, when the kubelet says so', async () => {
+      const { cluster, backend } = withProxy('{"failures":[]}\n');
+      const run = recorder();
+      const container = backend.runSession(pageSpec, run.events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      const proxy = proxyOf(cluster);
+      cluster.status.set(proxy, { started: true, terminated: { exitCode: 137, signal: null, oomKilled: true } });
+      cluster.pods.delete(proxy);
+      await run.done;
+      expect(run.err()).toMatch(/egress proxy was killed: it ran out of memory \(its limit is 128 MiB\)/);
+    });
+
     it('keeps the session when the proxy log stream ends while the proxy pod still runs, and ends it with the pod', async () => {
       const { cluster, backend } = withProxy(
         '{"failures":[]}\n',

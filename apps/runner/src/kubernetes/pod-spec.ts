@@ -3,6 +3,9 @@ import { posix } from 'node:path';
 import type { V1Container, V1HostAlias, V1Pod, V1Secret, V1Volume, V1VolumeMount } from '@kubernetes/client-node';
 import { PROJECTS_DIR, PROTECTED_PATHS, agentHomeOf, projectDirOf } from '@devailoop/runner-shared';
 import {
+  EGRESS_MEMORY_MIB,
+  EGRESS_RUNTIME_MEMORY_MIB,
+  relayNodeFlags,
   COMMAND_WRAPPER,
   EXEC_WRAPPER,
   INSTANCE_LABEL,
@@ -582,12 +585,20 @@ export function screenshotPod(
 /**
  * A pod of a page-reading session's network: its egress proxy (`proxy`), or the self-test (`probe`), which carries the
  * session pod's own labels so that the same NetworkPolicy shapes what it sees. The runner's own image, as nobody, with a
- * read-only root, no capability and 128Mi of memory (the counterpart of `egressContainerOptions`). Nothing of the data volume.
+ * read-only root, no capability and 128Mi of memory, 512Mi for the proxy of a session with a container runtime (the counterpart of `egressContainerOptions`). Nothing of the data volume.
  */
 export function egressPod(
   settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>,
-  input: { name: string; image: string; instance?: string; role: 'proxy' | 'probe'; env: Record<string, string> },
+  input: {
+    name: string;
+    image: string;
+    instance?: string;
+    role: 'proxy' | 'probe';
+    env: Record<string, string>;
+    containerRuntime?: boolean;
+  },
 ): V1Pod {
+  const memoryMib = input.role === 'proxy' && input.containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB;
   return {
     apiVersion: 'v1',
     kind: 'Pod',
@@ -614,14 +625,18 @@ export function egressPod(
           name: CONTAINER_NAME,
           image: input.image,
           imagePullPolicy: 'IfNotPresent',
-          command: ['node', input.role === 'proxy' ? '/app/dist/egress-proxy.js' : '/app/dist/egress-probe.js'],
+          command: [
+            'node',
+            ...(input.role === 'proxy' ? relayNodeFlags(memoryMib) : []),
+            input.role === 'proxy' ? '/app/dist/egress-proxy.js' : '/app/dist/egress-probe.js',
+          ],
           env: Object.entries(input.env).map(([name, value]) => ({ name, value })),
           securityContext: {
             allowPrivilegeEscalation: false,
             readOnlyRootFilesystem: true,
             capabilities: { drop: ['ALL'] },
           },
-          resources: { limits: { memory: '128Mi' }, requests: { cpu: '50m', memory: '64Mi' } },
+          resources: { limits: { memory: `${memoryMib}Mi` }, requests: { cpu: '50m', memory: '64Mi' } },
         },
       ],
     },

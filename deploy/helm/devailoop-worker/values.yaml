@@ -140,8 +140,8 @@ runner:
   # tag): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
   image:
     repository: ghcr.io/bytewold/devailoop-runner
-    tag: "0.7.0"
-    digest: sha256:09426f0a663eaed3b690fa7f3ec07d2b043cd941db9aac9e569415cda0937eac
+    tag: "0.7.1"
+    digest: sha256:cfec3305dc6896804b6ac3d251e65343a1c25cff32062c4e5637f1bbd7ae5636
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.

@@ -251,7 +251,7 @@ services:
       POSTGRES_PASSWORD: pw
     # So that --wait returns once Postgres takes connections, not as soon as the container runs.
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 1s
       retries: 60
 EOF

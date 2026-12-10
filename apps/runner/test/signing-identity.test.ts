@@ -11,7 +11,7 @@ const read = (file: string) => readFileSync(`${root}/${file}`, 'utf8');
 const identity = (repository: string, ref: string, workflow = 'images.yml') =>
   `https://github.com/${repository}/.github/workflows/${workflow}@${ref}`;
 
-/** The `--certificate-identity-regexp '...'` patterns of docs/verify-images.md, in order: server, runner, release files (the same as the server's). */
+/** The `--certificate-identity-regexp '...'` patterns of docs/verify-images.md, in order: server, runner, release files and Helm chart (both the same as the server's). */
 function documentedPatterns(): RegExp[] {
   const found = [...read('docs/verify-images.md').matchAll(/--certificate-identity-regexp '([^']+)'/g)];
   return found.map((match) => new RegExp(match[1] ?? ''));
@@ -20,10 +20,11 @@ function documentedPatterns(): RegExp[] {
 describe.skipIf(!inMonorepo)('the documented signing identities', () => {
   const [server, runner] = inMonorepo ? documentedPatterns() : [];
 
-  it('has a pattern for the server, one for the runner, and one for the release files', () => {
+  it('has a pattern for the server, one for the runner, and one each for the release files and the Helm chart', () => {
     const patterns = documentedPatterns();
-    expect(patterns).toHaveLength(3);
+    expect(patterns).toHaveLength(4);
     expect(patterns[2]?.source).toBe(server?.source);
+    expect(patterns[3]?.source).toBe(server?.source);
   });
 
   it('accepts a server release tag and nothing else', () => {

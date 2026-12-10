@@ -26,6 +26,19 @@ describe('page-reading docker arguments', () => {
     expect(args.at(-1)).toBe('n1');
   });
 
+  it('gives the proxy of a session with a container runtime more memory, and a heap under it', () => {
+    const args = egressProxyRunArgs({
+      name: 'p1',
+      network: 'n1',
+      image: 'sha256:abc',
+      owner: 'vol',
+      containerRuntime: true,
+    });
+    const text = args.join(' ');
+    expect(text).toContain('--memory 512m --memory-swap 512m');
+    expect(args).toContain('--max-old-space-size=128');
+  });
+
   it('runs the proxy locked down, on the internal network alone, from the given image', () => {
     const args = egressProxyRunArgs({ name: 'p1', network: 'n1', image: 'sha256:abc', owner: 'vol' });
     const has = (...pair: string[]) => expect(args.join(' ')).toContain(pair.join(' '));
@@ -38,7 +51,12 @@ describe('page-reading docker arguments', () => {
     has('--pids-limit', '64');
     has('--add-host', 'host.docker.internal:host-gateway');
     has('--entrypoint', 'node');
-    expect(args.slice(-2)).toEqual(['sha256:abc', '/app/dist/egress-proxy.js']);
+    expect(args.slice(-4)).toEqual([
+      'sha256:abc',
+      '--max-old-space-size=32',
+      '--max-semi-space-size=1',
+      '/app/dist/egress-proxy.js',
+    ]);
     expect(args.join(' ')).not.toContain('docker.sock');
     expect(args).not.toContain('--privileged');
     // Settings by name, values never on the command line.
@@ -130,6 +148,7 @@ function harness(
     slow?: 'create' | 'probe';
     imageMs?: number;
     runtime?: PageReadingDeps['runtime'];
+    proxyOomKilled?: boolean;
   } = {},
 ) {
   const execs: string[][] = [];
@@ -144,6 +163,8 @@ function harness(
       if (options.fail === key) return { code: 1, stdout: '', stderr: `${key} failed\nmore` };
       if (args[0] === 'run' && args.includes('/app/dist/egress-probe.js'))
         return { code: options.probeCode ?? 0, stdout: options.probe ?? '{"failures":[]}\n', stderr: '' };
+      if (args[0] === 'container' && args[1] === 'inspect')
+        return { code: 0, stdout: `${options.proxyOomKilled ?? false}\n`, stderr: '' };
       return { code: 0, stdout: '', stderr: '' };
     },
   };
@@ -387,6 +408,20 @@ describe('a page-reading session', () => {
     );
   });
 
+  it('says that the proxy was killed for running out of memory, when it was', async () => {
+    const h = harness({ proxyOomKilled: true });
+    h.run(h.spec(), h.events);
+    await settle();
+    h.listening();
+    await settle();
+    h.proxy.emit('close', 137);
+    await settle();
+    const said = String(h.events.stderr.mock.calls[0]![0]);
+    expect(said).toContain('egress proxy was killed: it ran out of memory (its limit is 128 MiB)');
+    expect(said).not.toContain('Page reading');
+    expect(h.started[0]!.container.remove).toHaveBeenCalled();
+  });
+
   it('stops the session when the proxy dies, and says so in the exit', async () => {
     const h = harness();
     h.run(h.spec(), h.events);
@@ -396,7 +431,7 @@ describe('a page-reading session', () => {
     h.proxy.emit('close', 137);
     await settle();
     expect(h.started[0]!.container.remove).toHaveBeenCalled();
-    expect(String(h.events.stderr.mock.calls[0]![0])).toContain('Page reading stopped');
+    expect(String(h.events.stderr.mock.calls[0]![0])).toContain('egress proxy ended');
     expect(h.events.exit).toHaveBeenCalledWith(expect.objectContaining({ pageReadingLost: true }));
   });
 

@@ -254,7 +254,7 @@ services:
       # The revision of this file, which the worker reports so that the Workers page can flag a file older than
       # the one the server offers. Derived from the file's content (packages/core/src/compose-revision.ts); do not
       # edit it by hand: the test in apps/server/test/compose-environment.test.ts names the value to set. Not interpolated, so .env cannot change it.
-      DEVAILOOP_COMPOSE_REVISION: "a89813d6af3f"
+      DEVAILOOP_COMPOSE_REVISION: "e6167126e176"
       DEVAILOOP_RUNNER: ${DEVAILOOP_RUNNER:-runner:7070}
     volumes:
       # Mirrors, working copies and the Agent's session transcripts. Keep it.
@@ -271,9 +271,9 @@ services:
   # The pin is the version and the digest of the image built from the public source, so a moved tag
   # cannot change what runs here.
   runner:
-    # DIGEST PENDING: 0.7.0 carries the container runtime (a Docker-API sidecar for a session, docs/container-runtime.md). Tag
-    # runner-v0.7.0, then pin devailoop-runner:0.7.0@sha256:<digest of the index> here (docs/ci-cd.md, "Releasing the runner").
-    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.7.0
+    # DIGEST PENDING: 0.7.1 keeps a session's egress proxy from running out of memory under a container runtime's image
+    # pulls (DAIL-2328). Tag runner-v0.7.1, then pin devailoop-runner:0.7.1@sha256:<digest of the index> here (docs/ci-cd.md, "Releasing the runner").
+    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.7.1
     restart: unless-stopped
     environment:
       DEVAILOOP_DATA_VOLUME: ${DEVAILOOP_DATA_VOLUME:-}

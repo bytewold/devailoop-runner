@@ -633,12 +633,31 @@ export function egressNetworkCreateArgs(input: { name: string; owner: string; in
   return ['network', 'create', '--internal', ...egressLabels(input.owner, input.instance, input.name), input.name];
 }
 
+/**
+ * The memory of an egress proxy's container. 128 MiB serves an agent's own requests, but a container runtime pulling
+ * several large images at once through it passes that: Node's buffers are not counted against its heap limit and are freed
+ * only when the collector runs, so its resident size follows the throughput, not the heap. A session with a runtime gets more.
+ */
+export const EGRESS_MEMORY_MIB = 128;
+export const EGRESS_RUNTIME_MEMORY_MIB = 512;
+
+/**
+ * The Node flags that keep a relay's resident size well under its container's memory: a heap of a quarter of it and a
+ * small young generation (the default one alone can grow to 48 MiB), so that the collector also frees the buffers of the
+ * streams passing through. The program's own memory stays small: it only pipes bytes.
+ */
+export const relayNodeFlags = (memoryMib: number): string[] => [
+  `--max-old-space-size=${Math.floor(memoryMib / 4)}`,
+  '--max-semi-space-size=1',
+];
+
 /** What a container of the runner's own image needs to run a program of it, as nobody and with nothing: shared by the proxy and the probe. */
 const egressContainerOptions = (input: {
   name: string;
   network: string;
   owner: string;
   instance?: string;
+  memoryMib?: number;
 }): string[] => [
   '--name',
   input.name,
@@ -652,9 +671,10 @@ const egressContainerOptions = (input: {
   '--security-opt',
   'no-new-privileges',
   '--memory',
-  '128m',
+  `${input.memoryMib ?? EGRESS_MEMORY_MIB}m`,
   '--memory-swap',
-  '128m',
+  `${input.memoryMib ?? EGRESS_MEMORY_MIB}m`,
+  // Node's own threads and its resolver's pool are about 15; a connection is a socket, not a thread.
   '--pids-limit',
   '64',
   '--label',
@@ -673,16 +693,20 @@ export function egressProxyRunArgs(input: {
   image: string;
   owner: string;
   instance?: string;
+  /** The session has a container runtime: its proxy gets the memory of one that relays image pulls. */
+  containerRuntime?: boolean;
 }): string[] {
+  const memoryMib = input.containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB;
   return [
     'run',
-    ...egressContainerOptions(input),
+    ...egressContainerOptions({ ...input, memoryMib }),
     '--add-host',
     'host.docker.internal:host-gateway',
     ...Object.keys(egressProxyEnv({ session: '', sites: [] })).flatMap((name) => ['--env', name]),
     '--entrypoint',
     'node',
     input.image,
+    ...relayNodeFlags(memoryMib),
     '/app/dist/egress-proxy.js',
   ];
 }

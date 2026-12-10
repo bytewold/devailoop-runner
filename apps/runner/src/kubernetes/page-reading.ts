@@ -1,7 +1,8 @@
 import { Writable } from 'node:stream';
 import type { RunEvents, RunningContainer, SessionSpec } from '../backend';
-import { type PageReadingNetwork, egressProxyEnv } from '../docker-args';
+import { EGRESS_MEMORY_MIB, EGRESS_RUNTIME_MEMORY_MIB, type PageReadingNetwork, egressProxyEnv } from '../docker-args';
 import { modelEndpointOf } from '@devailoop/runner-shared/egress';
+import { egressProxyEndedMessage } from '../out-of-memory';
 import type { PageReadingUnavailableReason } from '../protocol';
 import type { KubeApi } from './api';
 import { type PodSettings, egressPod } from './pod-spec';
@@ -119,8 +120,12 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
         refuse('not-configured', `Not configured: the page-reading network could not be set up: ${what}`);
 
       made = true;
+      const containerRuntime = Boolean(spec.containerRuntime);
+      const proxyMemory = `${containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB}m`;
       const proxyEnv = egressProxyEnv({ session: sessionName, sites: spec.pageReading?.sites ?? [], model });
-      await api.createPod(egressPod(deps.settings, { name: proxyName, image, instance, role: 'proxy', env: proxyEnv }));
+      await api.createPod(
+        egressPod(deps.settings, { name: proxyName, image, instance, role: 'proxy', env: proxyEnv, containerRuntime }),
+      );
       {
         const h = halted();
         if (h) return h;
@@ -160,7 +165,7 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
           done();
         },
       });
-      const ended = () => {
+      const ended = (killed: boolean) => {
         heard?.(null);
         if (!proxyReady || finished) return;
         if (!real) {
@@ -169,9 +174,7 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
         }
         // The session lost its way out: its network stays closed, and the session ends.
         lost = true;
-        events.stderr(
-          Buffer.from("Page reading stopped: the session's egress proxy ended. Starting a new chat may help.\n"),
-        );
+        events.stderr(Buffer.from(egressProxyEndedMessage(killed, killed ? proxyMemory : undefined)));
         real.remove();
       };
       // A followed log can end while the pod still runs (a dropped connection, an idle timeout): only the pod's end is the proxy's.
@@ -183,7 +186,7 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
         if (finished) return;
         const status = await api.podStatus(proxyName).catch(() => undefined);
         if (finished) return;
-        if (status === null || status?.terminated) return ended();
+        if (status === null || status?.terminated) return ended(status?.terminated?.oomKilled === true);
         await new Promise((resolve) => setTimeout(resolve, deps.refollowMs ?? 1000));
         if (!finished) follow();
       };

@@ -1,12 +1,14 @@
 import type { ChildProcess } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import {
+  EGRESS_RUNTIME_MEMORY_MIB,
   INSTANCE_LABEL,
   OWNER_LABEL,
   type PageReadingNetwork,
   egressProxyEnv,
   egressProxyRunArgs,
   SESSION_LABEL,
+  relayNodeFlags,
 } from './docker-args';
 import type { Docker } from './docker-cli';
 
@@ -374,6 +376,8 @@ export function createOwnerMirror(deps: OwnerMirrorDeps) {
       image,
       owner,
       instance: deps.instance(),
+      // It carries the image pulls of every session of the owner.
+      containerRuntime: true,
     });
     // It outlives sessions, so it must not carry the session label: `busyReason` counts those, and the runner would never update.
     const at = proxyArgs.indexOf(`${SESSION_LABEL}=1`);
@@ -523,9 +527,9 @@ export function createOwnerMirror(deps: OwnerMirrorDeps) {
           '--security-opt',
           'no-new-privileges',
           '--memory',
-          '128m',
+          `${EGRESS_RUNTIME_MEMORY_MIB}m`,
           '--memory-swap',
-          '128m',
+          `${EGRESS_RUNTIME_MEMORY_MIB}m`,
           '--pids-limit',
           '64',
           ...labels('front'),
@@ -533,6 +537,7 @@ export function createOwnerMirror(deps: OwnerMirrorDeps) {
           '--entrypoint',
           'node',
           image,
+          ...relayNodeFlags(EGRESS_RUNTIME_MEMORY_MIB),
           '/app/dist/mirror-front.js',
         ],
         env,

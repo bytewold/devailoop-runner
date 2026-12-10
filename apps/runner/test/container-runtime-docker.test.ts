@@ -6,6 +6,7 @@ import { realDocker, removeLeftoverContainers } from '../src/docker-backend';
 import { profileOf } from '../src/engines';
 import { MIRROR_LABEL, mirrorNames, removeLeftoverMirror } from '../src/mirror';
 import { createPageReadingRunner, removeLeftoverEgressNetworks } from '../src/page-reading';
+import { DIAGNOSE_MS, START_MS, WAIT_MS, until, type WaitDiagnostic, type WaitSession } from './docker-wait';
 
 // The container runtime in real Docker (DAIL-2148; docs/agent-containers.md, "The spike"): the runner's own flow (internal network,
 // proxy, sidecar) with a stand-in session container that runs a shell script instead of Claude Code, on the network the session
@@ -59,21 +60,54 @@ interface Started {
   done: Promise<Outcome>;
   stdout: () => string;
   stderr: () => string;
+  /** For `until`: a wait for something of this session fails at once when it has ended, and shows its output when it fails. */
+  session: WaitSession;
 }
 
 let counter = 0;
 const scripts = new Map<string, { script: string; image: string }>();
 const outputs = new Map<string, { out: string; err: string }>();
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function until<T>(what: string, look: () => Promise<T | undefined | false>, ms = 120_000): Promise<T> {
-  for (const end = Date.now() + ms; Date.now() < end;) {
-    const found = await look();
-    if (found) return found;
-    await sleep(1_000);
-  }
-  throw new Error(`timed out waiting for ${what}`);
-}
+/** What a failed wait shows of a sidecar: its children, and the end of its own log (never `inspect`, which shows the environment). */
+const sidecarDiagnostics = (sidecar: string): WaitDiagnostic[] => [
+  {
+    title: `${sidecar}: docker ps --all inside it`,
+    collect: async (timeoutMs) => {
+      const ps = await realDocker.exec(['exec', sidecar, 'docker', '-H', 'tcp://127.0.0.1:2375', 'ps', '--all'], {
+        timeoutMs,
+      });
+      return `${ps.stdout}${ps.stderr}`;
+    },
+  },
+  {
+    title: `${sidecar}: its log`,
+    collect: async (timeoutMs) => {
+      const logs = await realDocker.exec(['logs', '--tail', '50', sidecar], { timeoutMs });
+      return `${logs.stdout}${logs.stderr}`;
+    },
+  },
+];
+
+/** What a failed wait shows of this test's containers, when there is no sidecar to name yet: names, images and states only. */
+const containerDiagnostics: WaitDiagnostic[] = [
+  {
+    title: "this test's containers (docker ps --all)",
+    collect: async (timeoutMs) => {
+      const ps = await realDocker.exec(
+        [
+          'ps',
+          '--all',
+          '--filter',
+          `label=devailoop.owner=${owner}`,
+          '--format',
+          '{{.Names}}\t{{.Image}}\t{{.Status}}',
+        ],
+        { timeoutMs },
+      );
+      return `${ps.stdout}${ps.stderr}`;
+    },
+  },
+];
 
 const docker = async (...args: string[]) => (await realDocker.exec(args)).stdout.trim();
 const lines = (text: string) => text.split('\n').filter(Boolean);
@@ -88,8 +122,14 @@ const seen = (stdout: string) =>
 
 function makeRunner(
   env: Record<string, string | undefined> = {},
-  log: (line: string) => void = (line) => process.stdout.write(`${line}\n`),
+  print: (line: string) => void = (line) => process.stdout.write(`${line}\n`),
 ) {
+  // Kept too, so that a failed wait can show what the runner said while its session ran.
+  const logged: string[] = [];
+  const log = (line: string) => {
+    logged.push(line);
+    print(line);
+  };
   const runtimeEnv = () => ({
     DEVAILOOP_CONTAINER_RUNTIME_IMAGE: sidecarImage,
     DEVAILOOP_CONTAINER_RUNTIME_MODE: mode,
@@ -196,7 +236,17 @@ function makeRunner(
         };
         handle = run(spec, events);
       });
-      return { handle, done, stdout: () => out.out, stderr: () => out.err };
+      let outcome: Outcome | undefined;
+      void done.then((ended) => (outcome = ended));
+      const from = logged.length;
+      const session: WaitSession = {
+        name: `the session ${id}`,
+        outcome: () => outcome,
+        stdout: () => out.out,
+        stderr: () => out.err,
+        log: () => logged.slice(from),
+      };
+      return { handle, done, stdout: () => out.out, stderr: () => out.err, session };
     },
   };
 }
@@ -218,22 +268,47 @@ async function leftovers() {
 }
 const nothingLeft = { containers: [], networks: [], scratch: [], sockets: [] };
 
-/** The id of the one sidecar running now for `project`'s session, once it is up. */
-const sidecarOf = (name?: string) =>
-  until('the sidecar', async () => {
-    const found = lines(
-      await docker(
-        'ps',
-        '--filter',
-        `label=devailoop.owner=${owner}`,
-        '--filter',
-        'label=devailoop.runtime-session',
-        '--format',
-        '{{.Names}}',
-      ),
-    );
-    return name ? found.find((n) => n === name) : found[0];
+/** The name of the one sidecar running now for `session`, once it is up: a session that ended first fails the wait at once. */
+const sidecarOf = (session: Started) =>
+  until(
+    'the sidecar',
+    async () =>
+      lines(
+        await docker(
+          'ps',
+          '--filter',
+          `label=devailoop.owner=${owner}`,
+          '--filter',
+          'label=devailoop.runtime-session',
+          '--format',
+          '{{.Names}}',
+        ),
+      )[0],
+    { ms: START_MS, session: session.session, diagnostics: containerDiagnostics },
+  );
+
+/** Waits for a child in `sidecar` (a start of the session's own `docker run` is in it, so the longer budget). */
+const childOf = (what: string, sidecar: string, session: Started) =>
+  until(what, async () => (await sidecarPs(sidecar)) !== '', {
+    ms: START_MS,
+    session: session.session,
+    diagnostics: sidecarDiagnostics(sidecar),
   });
+
+/** Everything of this test's owner that is gone, once a session has ended. */
+const everythingGone = (what: string) =>
+  until(what, async () => (JSON.stringify(await leftovers()) === JSON.stringify(nothingLeft) ? true : undefined), {
+    diagnostics: containerDiagnostics,
+  });
+
+/** What a test's timeout allows for its waits: the budgets, the diagnostics of the ones that fail, and the rest of the test. */
+const budget = (waits: number[], rest = 120_000) => waits.reduce((a, b) => a + b + 2 * DIAGNOSE_MS, 0) + rest;
+const ISOLATION_TEST_MS = budget([START_MS, START_MS, WAIT_MS, WAIT_MS], 300_000);
+const ABORT_TEST_MS = budget([START_MS, START_MS, WAIT_MS]);
+const TWO_STARTS_TEST_MS = budget([START_MS, START_MS]);
+const ONE_START_LONG_TEST_MS = budget([START_MS], 300_000);
+const ONE_START_TEST_MS = budget([START_MS]);
+const ONE_WAIT_LONG_TEST_MS = budget([WAIT_MS], 300_000);
 
 const sidecarPs = async (sidecar: string) =>
   docker('exec', sidecar, 'docker', '-H', 'tcp://127.0.0.1:2375', 'ps', '--all', '--quiet');
@@ -300,7 +375,7 @@ services:
     ports: ["5432"]
     # So that --wait returns once Postgres takes connections, not as soon as the container runs.
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 1s
       retries: 60
 EOF
@@ -478,39 +553,43 @@ echo "mount_options=$(docker run --rm -v "${SHOP}:${SHOP}" alpine:3.20 sh -c "gr
   });
 
   describe('what the sidecar is given, and isolation', () => {
-    it('holds no Docker socket, host network, published port, secret or privilege beyond its mode', async () => {
-      const session = runner.start('sleep 300');
-      try {
-        const sidecar = await sidecarOf();
-        const inspected = JSON.parse(await docker('inspect', sidecar)) as {
-          HostConfig: {
-            Privileged: boolean;
-            NetworkMode: string;
-            PortBindings: Record<string, unknown> | null;
-            Binds: string[] | null;
-          };
-          Mounts: { Type: string; Source: string; Destination: string }[];
-          Config: { Env: string[] };
-        }[];
-        const [one] = inspected;
-        expect(one!.HostConfig.Privileged).toBe(mode === 'privileged');
-        expect(one!.HostConfig.NetworkMode).not.toBe('host');
-        expect(Object.keys(one!.HostConfig.PortBindings ?? {})).toEqual([]);
-        expect(one!.HostConfig.Binds ?? []).toEqual([]);
-        expect(one!.Mounts.every((m) => m.Type === 'volume')).toBe(true);
-        expect(JSON.stringify(one!.Mounts)).not.toContain('docker.sock');
-        const names = one!.Config.Env.map((entry) => entry.split('=')[0]);
-        for (const secret of ['DEVAILOOP_WORKER_TOKEN', 'DATABASE_URL', 'GITHUB_APP_PRIVATE_KEY'])
-          expect(names).not.toContain(secret);
-        const working = one!.Mounts.filter((m) => m.Destination.startsWith('/data/projects'));
-        if (mode === 'rootless') expect(working.some((m) => m.Destination === SHOP)).toBe(true);
-        // The privileged runtime has no working copy: the overlays could not be enforced.
-        else expect(working).toEqual([]);
-      } finally {
-        session.handle.remove();
-        await session.done;
-      }
-    }, 300_000);
+    it(
+      'holds no Docker socket, host network, published port, secret or privilege beyond its mode',
+      async () => {
+        const session = runner.start('sleep 300');
+        try {
+          const sidecar = await sidecarOf(session);
+          const inspected = JSON.parse(await docker('inspect', sidecar)) as {
+            HostConfig: {
+              Privileged: boolean;
+              NetworkMode: string;
+              PortBindings: Record<string, unknown> | null;
+              Binds: string[] | null;
+            };
+            Mounts: { Type: string; Source: string; Destination: string }[];
+            Config: { Env: string[] };
+          }[];
+          const [one] = inspected;
+          expect(one!.HostConfig.Privileged).toBe(mode === 'privileged');
+          expect(one!.HostConfig.NetworkMode).not.toBe('host');
+          expect(Object.keys(one!.HostConfig.PortBindings ?? {})).toEqual([]);
+          expect(one!.HostConfig.Binds ?? []).toEqual([]);
+          expect(one!.Mounts.every((m) => m.Type === 'volume')).toBe(true);
+          expect(JSON.stringify(one!.Mounts)).not.toContain('docker.sock');
+          const names = one!.Config.Env.map((entry) => entry.split('=')[0]);
+          for (const secret of ['DEVAILOOP_WORKER_TOKEN', 'DATABASE_URL', 'GITHUB_APP_PRIVATE_KEY'])
+            expect(names).not.toContain(secret);
+          const working = one!.Mounts.filter((m) => m.Destination.startsWith('/data/projects'));
+          if (mode === 'rootless') expect(working.some((m) => m.Destination === SHOP)).toBe(true);
+          // The privileged runtime has no working copy: the overlays could not be enforced.
+          else expect(working).toEqual([]);
+        } finally {
+          session.handle.remove();
+          await session.done;
+        }
+      },
+      ONE_START_TEST_MS,
+    );
 
     it('keeps an image a build Run planted from a code review and a command, and gives the next build Run the cache', async () => {
       const marker = 'docker run --rm alpine:3.20 cat /marker 2>/dev/null || echo absent';
@@ -537,102 +616,123 @@ echo "marker=$(${marker})"`);
       expect(await test.done, test.stderr()).toEqual({ exit: 0 });
       expect(seen(test.stdout())).toEqual({ marker: 'absent' });
       // None of them left a scratch volume, and the Project's cache is still there.
-      await until('the scratch volumes to go', async () => (await leftovers()).scratch.length === 0);
+      await until('the scratch volumes to go', async () => (await leftovers()).scratch.length === 0, {
+        diagnostics: containerDiagnostics,
+      });
       expect(await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP')}`)).toContain(
         cacheVolumeName(owner, 'SHOP'),
       );
     }, 900_000);
 
-    it("keeps one Project's children and cache from another's, and a second session of a Project gets a scratch volume", async () => {
-      const a = runner.start(
-        'docker run -d --name a-child alpine:3.20 sleep 600 >/dev/null && echo started=yes; sleep 600',
-      );
-      let b: Started | undefined;
-      let c: Started | undefined;
-      try {
-        const sidecarA = await sidecarOf();
-        await until('the child of session A', async () => (await sidecarPs(sidecarA)) !== '');
-        b = runner.start(
-          'echo "children=$(docker ps --all --quiet | wc -l)"; echo "images=$(docker images --quiet | wc -l)"',
-          {
-            project: 'OTHER',
-          },
+    it(
+      "keeps one Project's children and cache from another's, and a second session of a Project gets a scratch volume",
+      async () => {
+        // A `docker run` that fails ends the session, so that the wait for its child fails at once with the output.
+        const a = runner.start(
+          'docker run -d --name a-child alpine:3.20 sleep 600 >/dev/null || exit 1; echo started=yes; sleep 600',
         );
-        expect(await b.done, b.stderr()).toEqual({ exit: 0 });
-        // Another Project's sidecar sees none of A's children and none of A's cached images.
-        expect(seen(b.stdout())).toEqual({ children: '0', images: '0' });
-        c = runner.start('sleep 300', { project: 'SHOP' });
-        const volumes = await until('the scratch volume', async () => {
-          const found = lines(
-            await docker(
-              'volume',
-              'ls',
-              '--quiet',
-              '--filter',
-              `label=devailoop.owner=${owner}`,
-              '--filter',
-              'label=devailoop.runtime-volume=scratch',
-            ),
+        let b: Started | undefined;
+        let c: Started | undefined;
+        try {
+          const sidecarA = await sidecarOf(a);
+          await childOf('the child of session A', sidecarA, a);
+          b = runner.start(
+            'echo "children=$(docker ps --all --quiet | wc -l)"; echo "images=$(docker images --quiet | wc -l)"',
+            {
+              project: 'OTHER',
+            },
           );
-          return found.length >= 1 ? found : undefined;
+          expect(await b.done, b.stderr()).toEqual({ exit: 0 });
+          // Another Project's sidecar sees none of A's children and none of A's cached images.
+          expect(seen(b.stdout())).toEqual({ children: '0', images: '0' });
+          c = runner.start('sleep 300', { project: 'SHOP' });
+          const volumes = await until(
+            'the scratch volume',
+            async () => {
+              const found = lines(
+                await docker(
+                  'volume',
+                  'ls',
+                  '--quiet',
+                  '--filter',
+                  `label=devailoop.owner=${owner}`,
+                  '--filter',
+                  'label=devailoop.runtime-volume=scratch',
+                ),
+              );
+              return found.length >= 1 ? found : undefined;
+            },
+            { session: c.session, diagnostics: containerDiagnostics },
+          );
+          expect(await docker('volume', 'ls', '--quiet')).toContain(cacheVolumeName(owner, 'SHOP'));
+          expect(volumes.some((v) => v.startsWith(`${cacheVolumeName(owner, 'SHOP')}-scratch-`))).toBe(true);
+          // Another Project's cache is its own volume.
+          expect(cacheVolumeName(owner, 'OTHER')).not.toBe(cacheVolumeName(owner, 'SHOP'));
+        } finally {
+          a.handle.remove();
+          c?.handle.remove();
+          await a.done;
+          await c?.done;
+        }
+        // The scratch volume is gone with its session, the Project's cache stays.
+        await until('the scratch volume to go', async () => (await leftovers()).scratch.length === 0, {
+          diagnostics: containerDiagnostics,
         });
-        expect(await docker('volume', 'ls', '--quiet')).toContain(cacheVolumeName(owner, 'SHOP'));
-        expect(volumes.some((v) => v.startsWith(`${cacheVolumeName(owner, 'SHOP')}-scratch-`))).toBe(true);
-        // Another Project's cache is its own volume.
-        expect(cacheVolumeName(owner, 'OTHER')).not.toBe(cacheVolumeName(owner, 'SHOP'));
-      } finally {
-        a.handle.remove();
-        c?.handle.remove();
-        await a.done;
-        await c?.done;
-      }
-      // The scratch volume is gone with its session, the Project's cache stays.
-      await until('the scratch volume to go', async () => (await leftovers()).scratch.length === 0);
-      expect(await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP')}`)).toContain(
-        cacheVolumeName(owner, 'SHOP'),
-      );
-    }, 900_000);
+        expect(await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP')}`)).toContain(
+          cacheVolumeName(owner, 'SHOP'),
+        );
+      },
+      ISOLATION_TEST_MS,
+    );
   });
 
   describe('clean-up', () => {
-    it('leaves nothing after a session ends, with children running', async () => {
-      const session = runner.start(
-        'docker run -d --name keeps-running alpine:3.20 sleep 600 >/dev/null; echo started=yes',
-      );
-      expect(await session.done, session.stderr()).toEqual({ exit: 0 });
-      await until('everything of the session to go', async () =>
-        JSON.stringify(await leftovers()) === JSON.stringify(nothingLeft) ? true : undefined,
-      );
-    }, 300_000);
+    it(
+      'leaves nothing after a session ends, with children running',
+      async () => {
+        const session = runner.start(
+          'docker run -d --name keeps-running alpine:3.20 sleep 600 >/dev/null; echo started=yes',
+        );
+        expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+        await everythingGone('everything of the session to go');
+      },
+      ONE_WAIT_LONG_TEST_MS,
+    );
 
-    it('leaves nothing after an abort', async () => {
-      const session = runner.start('docker run -d alpine:3.20 sleep 600 >/dev/null; sleep 600');
-      const sidecar = await sidecarOf();
-      await until('a child', async () => (await sidecarPs(sidecar)) !== '');
-      session.handle.remove();
-      await session.done;
-      await until('everything of the session to go', async () =>
-        JSON.stringify(await leftovers()) === JSON.stringify(nothingLeft) ? true : undefined,
-      );
-    }, 300_000);
-
-    it('removes what a runner that was killed left, when the next runner starts', async () => {
-      const session = runner.start('docker run -d alpine:3.20 sleep 600 >/dev/null; sleep 600');
-      try {
-        const sidecar = await sidecarOf();
-        await until('a child', async () => (await sidecarPs(sidecar)) !== '');
-        // A second runner of the same owner starts: what main.ts does through backend.removeLeftovers().
-        await removeLeftoverContainers(realDocker, owner);
-        await removeLeftoverEgressNetworks(realDocker, owner);
-        await removeLeftoverRuntimeVolumes(realDocker, owner);
-        expect(await docker('ps', '--all', '--quiet', '--filter', `label=devailoop.owner=${owner}`)).toBe('');
-        expect(await docker('network', 'ls', '--quiet', '--filter', `label=devailoop.owner=${owner}`)).toBe('');
-      } finally {
+    it(
+      'leaves nothing after an abort',
+      async () => {
+        const session = runner.start('docker run -d alpine:3.20 sleep 600 >/dev/null || exit 1; sleep 600');
+        const sidecar = await sidecarOf(session);
+        await childOf('a child', sidecar, session);
         session.handle.remove();
         await session.done;
-      }
-      expect(await leftovers()).toEqual(nothingLeft);
-    }, 300_000);
+        await everythingGone('everything of the session to go');
+      },
+      ABORT_TEST_MS,
+    );
+
+    it(
+      'removes what a runner that was killed left, when the next runner starts',
+      async () => {
+        const session = runner.start('docker run -d alpine:3.20 sleep 600 >/dev/null || exit 1; sleep 600');
+        try {
+          const sidecar = await sidecarOf(session);
+          await childOf('a child', sidecar, session);
+          // A second runner of the same owner starts: what main.ts does through backend.removeLeftovers().
+          await removeLeftoverContainers(realDocker, owner);
+          await removeLeftoverEgressNetworks(realDocker, owner);
+          await removeLeftoverRuntimeVolumes(realDocker, owner);
+          expect(await docker('ps', '--all', '--quiet', '--filter', `label=devailoop.owner=${owner}`)).toBe('');
+          expect(await docker('network', 'ls', '--quiet', '--filter', `label=devailoop.owner=${owner}`)).toBe('');
+        } finally {
+          session.handle.remove();
+          await session.done;
+        }
+        expect(await leftovers()).toEqual(nothingLeft);
+      },
+      TWO_STARTS_TEST_MS,
+    );
   });
 
   describe('the disk cap of the cache volume', () => {
@@ -641,17 +741,13 @@ echo "marker=$(${marker})"`);
       const lines: string[] = [];
       const first = runner.start('docker pull alpine:3.20 >/dev/null && echo pull=ok', { project: 'OTHER' });
       expect(await first.done, first.stderr()).toEqual({ exit: 0 });
-      await until('the first session to go', async () =>
-        JSON.stringify(await leftovers()) === JSON.stringify(nothingLeft) ? true : undefined,
-      );
+      await everythingGone('the first session to go');
       const created = await docker('volume', 'inspect', '--format', '{{.CreatedAt}}', cache);
       // Under the default cap (20g) the pulled image stays.
       const kept = runner.start('docker image inspect alpine:3.20 >/dev/null && echo image=kept', { project: 'OTHER' });
       expect(await kept.done, kept.stderr()).toEqual({ exit: 0 });
       expect(await docker('volume', 'inspect', '--format', '{{.CreatedAt}}', cache)).toBe(created);
-      await until('the second session to go', async () =>
-        JSON.stringify(await leftovers()) === JSON.stringify(nothingLeft) ? true : undefined,
-      );
+      await everythingGone('the second session to go');
       // Over a 1 KiB cap the volume is dropped and made again, empty, and the drop is logged.
       const capped = makeRunner({ DEVAILOOP_CONTAINER_RUNTIME_DISK: '1k' }, (line) => lines.push(line));
       const third = capped.start(
@@ -726,21 +822,26 @@ describe.skipIf(!enabled || !mirrorImage)(`the owner's Docker Hub mirror in real
   const names = mirrorNames(owner);
   const otherNames = mirrorNames(`${owner}-other`);
 
-  const front = () =>
-    until('the front', async () => {
-      const found = lines(
-        await docker(
-          'ps',
-          '--filter',
-          `label=${MIRROR_LABEL}=front`,
-          '--filter',
-          `label=devailoop.owner=${owner}`,
-          '--format',
-          '{{.Names}}',
-        ),
-      );
-      return found[0];
-    });
+  // `session` is the one whose front it is, when the test has it: one that ended fails the wait at once.
+  const front = (session?: Started) =>
+    until(
+      'the front',
+      async () => {
+        const found = lines(
+          await docker(
+            'ps',
+            '--filter',
+            `label=${MIRROR_LABEL}=front`,
+            '--filter',
+            `label=devailoop.owner=${owner}`,
+            '--format',
+            '{{.Names}}',
+          ),
+        );
+        return found[0];
+      },
+      { ms: START_MS, session: session?.session, diagnostics: containerDiagnostics },
+    );
 
   beforeAll(createDataVolume, 300_000);
 
@@ -762,9 +863,11 @@ docker pull ghcr.io/linuxserver/baseimage-alpine:3.20 >/dev/null 2>&1 && echo ot
     expect(seen(session.stdout())).toEqual({ hub_pull: 'pulled', other_registry: 'refused' });
   }, 600_000);
 
-  it('refuses _catalog, tags/list and a push through the front, in registry errors that name the mirror', async () => {
-    const session = runner.start(
-      `cat > /tmp/p.js <<'EOF'
+  it(
+    'refuses _catalog, tags/list and a push through the front, in registry errors that name the mirror',
+    async () => {
+      const session = runner.start(
+        `cat > /tmp/p.js <<'EOF'
 const probe = async (key, method, path) => {
   const r = await fetch('http://registry-mirror:5000' + path, { method, body: method === 'POST' ? '{}' : undefined });
   const text = await r.text();
@@ -779,23 +882,27 @@ const probe = async (key, method, path) => {
 })().catch((e) => { console.error(e); process.exit(1); });
 EOF
 node /tmp/p.js`,
-      { image: NODE_IMAGE, sites: NO_HUB },
-    );
-    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
-    const result = seen(session.stdout());
-    expect(result.ping).toMatch(/^200/);
-    for (const key of ['catalog', 'tags', 'push', 'put']) {
-      expect(result[key], key).toMatch(/^4\d\d named$/);
-    }
-  }, 300_000);
+        { image: NODE_IMAGE, sites: NO_HUB },
+      );
+      expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+      const result = seen(session.stdout());
+      expect(result.ping).toMatch(/^200/);
+      for (const key of ['catalog', 'tags', 'push', 'put']) {
+        expect(result[key], key).toMatch(/^4\d\d named$/);
+      }
+    },
+    ONE_START_TEST_MS,
+  );
 
-  it("refuses, on the mirror's own way out, a site that is not on the operator's list", async () => {
-    const session = runner.start('sleep 600', { sites: NO_HUB });
-    try {
-      await front();
-      const env = JSON.parse(await docker('inspect', '--format', '{{json .Config.Env}}', names.registry)) as string[];
-      const proxy = env.find((e) => e.startsWith('HTTPS_PROXY='))!.slice('HTTPS_PROXY='.length);
-      const probe = `
+  it(
+    "refuses, on the mirror's own way out, a site that is not on the operator's list",
+    async () => {
+      const session = runner.start('sleep 600', { sites: NO_HUB });
+      try {
+        await front(session);
+        const env = JSON.parse(await docker('inspect', '--format', '{{json .Config.Env}}', names.registry)) as string[];
+        const proxy = env.find((e) => e.startsWith('HTTPS_PROXY='))!.slice('HTTPS_PROXY='.length);
+        const probe = `
 const http = require('node:http');
 const [proxy, host] = process.argv.slice(1);
 const u = new URL(proxy);
@@ -804,103 +911,116 @@ req.on('connect', (res) => { console.log(host + '=' + res.statusCode); process.e
 req.on('error', (e) => { console.log(host + '=error'); process.exit(0); });
 req.setTimeout(15000, () => { console.log(host + '=timeout'); process.exit(0); });
 req.end();`;
-      const run = (host: string) =>
-        docker(
-          'run',
-          '--rm',
-          '--network',
-          names.egress,
-          '--entrypoint',
-          'node',
-          runnerImage!,
-          '-e',
-          probe,
-          proxy,
-          host,
-        );
-      expect(await run('example.com')).toMatch(/^example\.com=(403|error)$/);
-      expect(await run('registry-1.docker.io')).toBe('registry-1.docker.io=200');
-    } finally {
-      session.handle.remove();
-      await session.done;
-    }
-  }, 300_000);
-
-  it('falls back to the session proxy, which refuses Docker Hub, when the front is gone', async () => {
-    const session = runner.start(
-      `until ! getent hosts registry-mirror >/dev/null; do sleep 1; done
-docker pull busybox:1.35 >/dev/null 2>&1 && echo hub_pull=pulled || echo hub_pull=refused`,
-      { sites: NO_HUB },
-    );
-    const gone = await front();
-    await docker('rm', '--force', gone);
-    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
-    expect(seen(session.stdout())).toEqual({ hub_pull: 'refused' });
-  }, 600_000);
-
-  it("cannot reach another owner's registry from a front, and nothing but the registry listens on mirror", async () => {
-    // A registry of another owner, on its own mirror network.
-    await docker('network', 'create', '--internal', otherNames.mirror);
-    await docker('run', '-d', '--name', otherNames.registry, '--network', otherNames.mirror, mirrorImage!);
-    const session = runner.start('sleep 600', { sites: NO_HUB });
-    try {
-      const mine = await front();
-      const reach = (target: string) =>
-        realDocker.exec([
-          'exec',
-          mine,
-          'node',
-          '-e',
-          'fetch(`http://${process.argv[1]}:5000/v2/`,{signal:AbortSignal.timeout(5000)}).then((r)=>process.exit(r.status===200?0:1),()=>process.exit(1))',
-          target,
-        ]);
-      expect((await reach(names.registry)).code).toBe(0);
-      expect((await reach(otherNames.registry)).code).not.toBe(0);
-
-      // Every other member of `mirror` refuses a connection there; only the registry answers.
-      const members = JSON.parse(
-        await docker('network', 'inspect', '--format', '{{json .Containers}}', names.mirror),
-      ) as Record<string, { Name: string; IPv4Address: string }>;
-      const probe =
-        "const net=require('node:net');const s=net.connect({host:process.argv[1],port:5000});s.setTimeout(3000,()=>{console.log('closed');process.exit(0)});s.on('connect',()=>{console.log('open');process.exit(0)});s.on('error',()=>{console.log('closed');process.exit(0)})";
-      const states: Record<string, string> = {};
-      for (const member of Object.values(members)) {
-        states[member.Name] = await docker(
-          'run',
-          '--rm',
-          '--network',
-          names.mirror,
-          '--entrypoint',
-          'node',
-          runnerImage!,
-          '-e',
-          probe,
-          member.IPv4Address.split('/')[0]!,
-        );
+        const run = (host: string) =>
+          docker(
+            'run',
+            '--rm',
+            '--network',
+            names.egress,
+            '--entrypoint',
+            'node',
+            runnerImage!,
+            '-e',
+            probe,
+            proxy,
+            host,
+          );
+        expect(await run('example.com')).toMatch(/^example\.com=(403|error)$/);
+        expect(await run('registry-1.docker.io')).toBe('registry-1.docker.io=200');
+      } finally {
+        session.handle.remove();
+        await session.done;
       }
-      expect(states[names.registry]).toBe('open');
-      expect(Object.keys(states).length).toBeGreaterThan(1);
-      for (const [name, state] of Object.entries(states))
-        if (name !== names.registry && !/^devailoop-.*-check-/.test(name)) expect(state, name).toBe('closed');
-    } finally {
-      session.handle.remove();
-      await session.done;
-    }
-  }, 300_000);
+    },
+    ONE_START_TEST_MS,
+  );
+
+  it(
+    'falls back to the session proxy, which refuses Docker Hub, when the front is gone',
+    async () => {
+      const session = runner.start(
+        `until ! getent hosts registry-mirror >/dev/null; do sleep 1; done
+docker pull busybox:1.35 >/dev/null 2>&1 && echo hub_pull=pulled || echo hub_pull=refused`,
+        { sites: NO_HUB },
+      );
+      const gone = await front(session);
+      await docker('rm', '--force', gone);
+      expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+      expect(seen(session.stdout())).toEqual({ hub_pull: 'refused' });
+    },
+    ONE_START_LONG_TEST_MS,
+  );
+
+  it(
+    "cannot reach another owner's registry from a front, and nothing but the registry listens on mirror",
+    async () => {
+      // A registry of another owner, on its own mirror network.
+      await docker('network', 'create', '--internal', otherNames.mirror);
+      await docker('run', '-d', '--name', otherNames.registry, '--network', otherNames.mirror, mirrorImage!);
+      const session = runner.start('sleep 600', { sites: NO_HUB });
+      try {
+        const mine = await front(session);
+        const reach = (target: string) =>
+          realDocker.exec([
+            'exec',
+            mine,
+            'node',
+            '-e',
+            'fetch(`http://${process.argv[1]}:5000/v2/`,{signal:AbortSignal.timeout(5000)}).then((r)=>process.exit(r.status===200?0:1),()=>process.exit(1))',
+            target,
+          ]);
+        expect((await reach(names.registry)).code).toBe(0);
+        expect((await reach(otherNames.registry)).code).not.toBe(0);
+
+        // Every other member of `mirror` refuses a connection there; only the registry answers.
+        const members = JSON.parse(
+          await docker('network', 'inspect', '--format', '{{json .Containers}}', names.mirror),
+        ) as Record<string, { Name: string; IPv4Address: string }>;
+        const probe =
+          "const net=require('node:net');const s=net.connect({host:process.argv[1],port:5000});s.setTimeout(3000,()=>{console.log('closed');process.exit(0)});s.on('connect',()=>{console.log('open');process.exit(0)});s.on('error',()=>{console.log('closed');process.exit(0)})";
+        const states: Record<string, string> = {};
+        for (const member of Object.values(members)) {
+          states[member.Name] = await docker(
+            'run',
+            '--rm',
+            '--network',
+            names.mirror,
+            '--entrypoint',
+            'node',
+            runnerImage!,
+            '-e',
+            probe,
+            member.IPv4Address.split('/')[0]!,
+          );
+        }
+        expect(states[names.registry]).toBe('open');
+        expect(Object.keys(states).length).toBeGreaterThan(1);
+        for (const [name, state] of Object.entries(states))
+          if (name !== names.registry && !/^devailoop-.*-check-/.test(name)) expect(state, name).toBe('closed');
+      } finally {
+        session.handle.remove();
+        await session.done;
+      }
+    },
+    ONE_START_TEST_MS,
+  );
 
   it("keeps the mirror's password out of the registry's logs, its environment and the runner's log", async () => {
     // A changed credential recreates the mirror once no front is active.
-    await until('no front', async () =>
-      (await docker(
-        'ps',
-        '--filter',
-        `label=${MIRROR_LABEL}=front`,
-        '--filter',
-        `label=devailoop.owner=${owner}`,
-        '--quiet',
-      )) === ''
-        ? true
-        : undefined,
+    await until(
+      'no front',
+      async () =>
+        (await docker(
+          'ps',
+          '--filter',
+          `label=${MIRROR_LABEL}=front`,
+          '--filter',
+          `label=devailoop.owner=${owner}`,
+          '--quiet',
+        )) === ''
+          ? true
+          : undefined,
+      { diagnostics: containerDiagnostics },
     );
     const withPassword = makeRunner(
       {
