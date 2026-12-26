@@ -27,7 +27,7 @@ const SHOP = '/data/projects/SHOP/working-copies/SHOP-1';
 const SOCKET = '/run/devailoop-runtime/docker.sock';
 const DAGGER_VERSION = process.env.DEVAILOOP_DAGGER_VERSION ?? '0.18.5';
 
-// What the checks need: Docker Hub (the daemon's pulls), Dagger's engine image.
+// What the checks need: Docker Hub (the daemon's pulls), Dagger's engine image, npm.
 const SITES = [
   'registry-1.docker.io',
   'auth.docker.io',
@@ -39,6 +39,8 @@ const SITES = [
   'registry.dagger.io',
   // registry.dagger.io is served by GitHub's registry: its layers come from here.
   'pkg-containers.githubusercontent.com',
+  // The Testcontainers test installs its packages.
+  'registry.npmjs.org',
 ];
 
 const TEST_IMAGE_DOCKERFILE = `FROM devailoop-agent-base
@@ -197,7 +199,7 @@ describe.skipIf(!enabled)(`the container runtime under the real srt sandbox (${m
       'sh',
       'alpine:3.20',
       '-c',
-      `mkdir -p /d/${PROJECTS_DIR}/SHOP/working-copies/SHOP-1/.git /d/${PROJECTS_DIR}/SHOP/home /d/${CLAUDE_CONFIGS_DIR}/SHOP && chmod -R 0777 /d/${PROJECTS_DIR} /d/${CLAUDE_CONFIGS_DIR}`,
+      `mkdir -p /d/${PROJECTS_DIR}/SHOP/working-copies/SHOP-1/.git /d/${PROJECTS_DIR}/SHOP/home /d/${PROJECTS_DIR}/SHOP/transfer /d/${CLAUDE_CONFIGS_DIR}/SHOP && chmod -R 0777 /d/${PROJECTS_DIR} /d/${CLAUDE_CONFIGS_DIR}`,
     ]);
     expect(seed.code, seed.stderr).toBe(0);
   }, 600_000);
@@ -277,7 +279,7 @@ dagger -c 'db=$(container | from postgres:16-alpine | with-env-variable POSTGRES
     900_000,
   );
 
-  it('does not reach a published port from the shell, which the docs say (psql is expected to fail)', async () => {
+  it("does not reach a published port through the sidecar's own name (psql to container-runtime is expected to fail)", async () => {
     const session = runner.start(`
 docker run -d --name pg -p 5432 -e POSTGRES_PASSWORD=pw postgres:16-alpine >/dev/null
 port=$(docker port pg 5432 | head -n1 | sed 's/.*://')
@@ -291,6 +293,114 @@ if nc -z -w 3 container-runtime 2375 2>/dev/null; then echo tcp_2375=open; else 
     process.stdout.write(`psql to a published port from the shell under srt: ${result.psql_says}\n`);
     expect(result.psql).toBe('failed');
     expect(result.tcp_2375).toBe('closed');
+  }, 600_000);
+
+  // DAIL-2282: the bounded port forward. Under srt, in both modes: the hook starts the listener, a published port in 40000-40099 answers.
+  it('reaches a published port at 127.0.0.1 with psql, and the variables are set', async () => {
+    const session = runner.start(`
+set -eo pipefail
+echo "ports_var=$DEVAILOOP_RUNTIME_PORTS"
+echo "host_override=$TESTCONTAINERS_HOST_OVERRIDE"
+mkdir -p ~/w && cd ~/w
+cat > compose.yaml <<'EOF'
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: pw
+    ports: ["5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      retries: 60
+EOF
+docker compose up -d --wait
+port=$(docker compose port db 5432 | sed 's/.*://')
+echo "in_range=$([ "$port" -ge 40000 ] && [ "$port" -le 40099 ] && echo yes || echo no)"
+PGPASSWORD=pw PGCONNECT_TIMEOUT=10 psql -h 127.0.0.1 -p "$port" -U postgres -tAc 'select 21*2' | sed 's/^/answer=/'
+docker compose down -v
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toEqual({
+      ports_var: '40000-40099',
+      host_override: '127.0.0.1',
+      in_range: 'yes',
+      answer: '42',
+    });
+  }, 900_000);
+
+  it('runs a Testcontainers test under srt against a container it started', async () => {
+    const session = runner.start(`
+set -eo pipefail
+mkdir -p ~/tc && cd ~/tc
+npm init -y >/dev/null
+npm install --no-audit --no-fund --loglevel=error testcontainers@10 @testcontainers/postgresql@10 pg >/dev/null
+cat > tc.mjs <<'EOF'
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import pg from 'pg';
+const container = await new PostgreSqlContainer('postgres:16-alpine').start();
+const client = new pg.Client({ connectionString: container.getConnectionUri() });
+await client.connect();
+console.log('tc_answer=' + (await client.query('select 21*2 as a')).rows[0].a);
+console.log('tc_host=' + container.getHost());
+await client.end();
+await container.stop();
+EOF
+node tc.mjs
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toEqual({ tc_answer: '42', tc_host: '127.0.0.1' });
+  }, 900_000);
+
+  it('refuses a published port outside the range, and any other host', async () => {
+    const session = runner.start(`
+docker run -d --name pg -p 5432 -e POSTGRES_PASSWORD=pw postgres:16-alpine >/dev/null
+docker run -d --name fixed -p 5433:5432 -e POSTGRES_PASSWORD=pw postgres:16-alpine >/dev/null 2>&1 || echo fixed_start=refused
+sleep 5
+port=$(docker port pg 5432 | head -n1 | sed 's/.*://')
+if nc -z -w 3 127.0.0.1 "$port"; then echo in_range=open; else echo in_range=closed; fi
+# A port outside 40000-40099 is not listened on in the sandbox at all.
+if nc -z -w 3 127.0.0.1 5433; then echo fixed_port=open; else echo fixed_port=closed; fi
+if nc -z -w 3 127.0.0.1 39999; then echo below_range=open; else echo below_range=closed; fi
+# Another host: the listener is on 127.0.0.1 only, and the sandbox has no other route.
+if nc -z -w 3 container-runtime "$port" 2>/dev/null; then echo other_host=open; else echo other_host=closed; fi
+if nc -z -w 3 10.255.255.1 "$port" 2>/dev/null; then echo other_ip=open; else echo other_ip=closed; fi
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toMatchObject({
+      in_range: 'open',
+      fixed_port: 'closed',
+      below_range: 'closed',
+      other_host: 'closed',
+      other_ip: 'closed',
+    });
+  }, 600_000);
+
+  // DAIL-2280: srt's proxy tunnels a proxy-aware client to any allowlisted host, so the sidecar must not be one, on any port.
+  it('refuses a proxy-aware client a way to the sidecar on any port, while the proxy serves an allowlisted host', async () => {
+    const session = runner.start(`
+docker run -d --name pg -p 5432 -e POSTGRES_PASSWORD=pw postgres:16-alpine >/dev/null
+port=$(docker port pg 5432 | head -n1 | sed 's/.*://')
+code() { curl -s --max-time 8 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null || true; }
+# Positive control: the proxy is up and its variables are set, so a refusal below is the proxy's own.
+echo "proxy_set=$([ -n "$HTTP_PROXY$http_proxy$ALL_PROXY$all_proxy" ] && echo yes || echo no)"
+echo "control=$(code https://registry-1.docker.io/v2/)"
+echo "http_2375=$(code http://container-runtime:2375/version)"
+echo "http_port=$(code "http://container-runtime:$port/")"
+# The proxy's own reply to the CONNECT, not what came after the tunnel.
+connect() { curl -s --max-time 8 -o /dev/null -w '%{http_connect}' "$@" 2>/dev/null || true; }
+echo "connect_2375=$(connect --proxytunnel https://container-runtime:2375/version)"
+echo "connect_port=$(connect --proxytunnel "https://container-runtime:$port/")"
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    const result = seen(session.stdout());
+    expect(result.proxy_set).toBe('yes');
+    // Docker Hub's registry answers 401 to an unauthenticated request: any status shows the tunnel worked.
+    expect(result.control).not.toMatch(/^0+$/);
+    // srt answers every allowlist denial with 403; anything else means the request got past the allowlist.
+    for (const name of ['http_2375', 'http_port', 'connect_2375', 'connect_port']) {
+      expect(result[name], name).toBe('403');
+    }
   }, 600_000);
 
   it('reaches no network of its own from a child container, and only the allowlisted registries', async () => {
@@ -361,6 +471,14 @@ python3 -c "import socket; socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0)"
     });
     expect(result.abstract).toBe('0');
   }, 600_000);
+
+  it('gives a command a temporary folder it can write to', async () => {
+    const session = runner.start('f=$(mktemp) && echo written > "$f" && echo "tmp=$(cat "$f")"; echo "dir=$TMPDIR"', {
+      runtime: false,
+    });
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toEqual({ tmp: 'written', dir: '/tmp/claude' });
+  }, 300_000);
 
   it('gives a command without the setting no socket, no variable and no unix-socket switch', async () => {
     const session = runner.start(

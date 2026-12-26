@@ -26,6 +26,30 @@ async function listen(make: () => Server): Promise<string> {
   return `127.0.0.1:${(server!.address() as AddressInfo).port}`;
 }
 
+/** A server that answers every request with `bytes` and keeps the connection open. */
+const answering = (bytes: Buffer) => () =>
+  createServer((socket) => {
+    socket.on('error', () => {});
+    socket.on('data', () => socket.write(bytes));
+  });
+
+describe('a malformed answer from the runner', () => {
+  it('is an unreachable runner, not an uncaught error, when the reply is not JSON', async () => {
+    const address = await listen(answering(encodeFrame(Frame.reply, 'not json {')));
+    const result = await helloInContainer(address);
+    expect(result).toMatchObject({ unreachable: true });
+    expect((result as { reason: string }).reason).toContain('could not be read');
+  });
+
+  it('is an unreachable runner when a frame announces more than the limit', async () => {
+    const header = Buffer.alloc(5);
+    header.writeUInt8(Frame.reply, 0);
+    header.writeUInt32BE(0xffffffff, 1);
+    const address = await listen(answering(header));
+    expect(await helloInContainer(address)).toMatchObject({ unreachable: true });
+  });
+});
+
 describe('hello', () => {
   it('is answered with the protocol version and the image’s published version', async () => {
     process.env.DEVAILOOP_VERSION = '0.2.0';
@@ -43,7 +67,28 @@ describe('hello', () => {
       runnerVersion: '0.2.0',
       updates: 'off',
       backend: 'docker',
+      containerRuntimeMode: 'none',
+      dockerHubMirror: false,
     });
+  });
+
+  it('says whether the runner has a Docker Hub mirror', async () => {
+    const env = { ...process.env };
+    process.env.DEVAILOOP_CONTAINER_RUNTIME_IMAGE = 'dind:1';
+    process.env.DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE = 'registry:2';
+    try {
+      const address = await listen(() => createRunner({ docker, image: 'base', dataVolume: 'vol', log: () => {} }));
+      expect(await helloInContainer(address)).toMatchObject({
+        containerRuntimeMode: 'rootless',
+        dockerHubMirror: true,
+      });
+      delete process.env.DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE;
+      expect(await helloInContainer(address)).toMatchObject({ dockerHubMirror: false });
+    } finally {
+      for (const name of ['DEVAILOOP_CONTAINER_RUNTIME_IMAGE', 'DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE'])
+        if (env[name] === undefined) delete process.env[name];
+        else process.env[name] = env[name];
+    }
   });
 
   it('is told as dev when the image carries no version', async () => {
@@ -104,5 +149,68 @@ describe('hello', () => {
     const address = await listen(() => createServer());
     server!.close();
     expect(await helloInContainer(address)).toMatchObject({ unreachable: true });
+  });
+});
+
+describe('the limits on a connection to the runner', () => {
+  const make = () => listen(() => createRunner({ docker, image: 'base', dataVolume: 'vol', log: () => {} }));
+  const open = async (address: string) => {
+    const [host, port] = address.split(':');
+    const socket = connect({ host: host!, port: Number(port) });
+    socket.on('error', () => {});
+    await new Promise<void>((resolve) => socket.once('connect', resolve));
+    return socket;
+  };
+  const closed = (socket: ReturnType<typeof connect>) =>
+    new Promise<void>((resolve) => socket.once('close', () => resolve()));
+
+  it('drops a connection whose first frame claims more than a request may hold', async () => {
+    const socket = await open(await make());
+    const header = Buffer.alloc(5);
+    header.writeUInt8(Frame.request, 0);
+    header.writeUInt32BE(33 * 1024 * 1024, 1);
+    socket.write(header);
+    await closed(socket);
+  });
+
+  it('closes a connection that sends no request, and leaves one that has sent its request', async () => {
+    const [host, port] = (
+      await listen(() =>
+        createRunner({ docker, image: 'base', dataVolume: 'vol', log: () => {}, requestFrameTimeoutMs: 100 }),
+      )
+    ).split(':');
+    const silent = await open(`${host}:${port}`);
+    await closed(silent);
+    const talking = await open(`${host}:${port}`);
+    const replies: Buffer[] = [];
+    talking.on('data', (chunk: Buffer) => replies.push(chunk));
+    talking.write(encodeFrame(Frame.request, JSON.stringify({ kind: 'hello' })));
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(Buffer.concat(replies).length).toBeGreaterThan(0);
+    talking.destroy();
+  });
+
+  it('reads a screenshot request of four 1 MiB variants whose JSON is larger than 4 MiB', async () => {
+    const address = await make();
+    const socket = await open(address);
+    const replies: Buffer[] = [];
+    socket.on('data', (chunk: Buffer) => replies.push(chunk));
+    const html = '\n'.repeat(1024 * 1024);
+    socket.write(
+      encodeFrame(Frame.request, JSON.stringify({ kind: 'screenshot', variants: [html, html, html, html] })),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(Buffer.concat(replies).length).toBeGreaterThan(0);
+    socket.destroy();
+  });
+
+  it('refuses connections beyond its maximum', async () => {
+    const address = await make();
+    (server as Server).maxConnections = 1;
+    const first = await open(address);
+    const second = await open(address);
+    await closed(second);
+    expect(first.destroyed).toBe(false);
+    first.destroy();
   });
 });

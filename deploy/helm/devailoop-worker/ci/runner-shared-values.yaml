@@ -1,3 +1,4 @@
+# For chart tests only (kept out of the packaged chart by .helmignore). It weakens isolation: never use it to install.
 serverUrl: https://devailoop.example.com
 image:
   repository: registry.example.com/devailoop-worker

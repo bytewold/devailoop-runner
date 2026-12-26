@@ -6,6 +6,7 @@ import type { RunEvents } from '../src/backend';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import type { KubernetesImages } from '../src/kubernetes-images';
 import type { KubeApi, PodStatus } from '../src/kubernetes/api';
+import { hostAllowed } from '@devailoop/runner-shared/egress';
 import { createKubernetesBackend } from '../src/kubernetes/backend';
 import { sessionPod, type PodSettings } from '../src/kubernetes/pod-spec';
 import { profileOf } from '../src/engines';
@@ -258,25 +259,6 @@ describe('the Kubernetes backend', () => {
     expect(exits).toHaveBeenCalledTimes(1);
     expect(cluster.pods.size).toBe(0);
   });
-
-  it.each([{ pageReading: { sites: ['example.com'] } }, { containerRuntime: { kind: 'docker-api' as const } }])(
-    'refuses a command with pageReading or a container runtime, with the coded refusal, and makes no pod',
-    async (more) => {
-      const cluster = fakeApi();
-      const run = recorder();
-      const error = vi.fn();
-      backendOf(cluster).runCommand(
-        { project: 'SHOP', cwd: spec.cwd, script: 'true', allowedDomains: [], denyRead: [], ...more },
-        { ...run.events, error },
-      );
-      await vi.waitFor(() => expect(error).toHaveBeenCalled());
-      expect(error).toHaveBeenCalledWith(expect.stringContaining('container runtime is not available'), {
-        code: 'container-runtime-unavailable',
-        reason: 'not-supported',
-      });
-      expect(cluster.pods.size).toBe(0);
-    },
-  );
 
   it('reports one exit when the removal comes during the image lookup', async () => {
     const cluster = fakeApi();
@@ -591,6 +573,24 @@ describe('the Kubernetes backend', () => {
     }
   });
 
+  it('says it could not try a target whose name does not resolve', async () => {
+    const cluster = fakeApi();
+    cluster.api.logs = async (_pod, out) =>
+      void out.write(
+        Buffer.from('{"failures":[{"check":"unresolved","reason":"check-failed","detail":"runner:7070 (x)"}]}\n'),
+      );
+    const base = cluster.api.createPod;
+    cluster.api.createPod = async (pod) => {
+      await base(pod);
+      cluster.status.set(pod.metadata!.name!, {
+        started: true,
+        terminated: { exitCode: 0, signal: null, oomKilled: false },
+      });
+    };
+    const found = await backendOf(cluster, undefined, { egressProxyImage: 'runner:1' }).networkProbe(['runner:7070']);
+    expect(found).toMatchObject({ problem: expect.stringContaining('could not try runner:7070') });
+  });
+
   it('runs the Local LLM check in a pod at the host it is given', async () => {
     const cluster = failingCheck(7, 'curl: (7) Failed to connect to ollama.llm.svc port 11434\n');
     let url = '';
@@ -811,6 +811,8 @@ describe('the Kubernetes backend', () => {
       probeEnds?: boolean;
       /** Held while the self-test pod's log is read. */
       probeLog?: () => Promise<void>;
+      /** What a self-test pod says, when it differs from one pod to the next. */
+      probeFor?: (pod: V1Pod) => string;
     }
     const listening = '{"event":"listening","session":"s","address":"10.1.2.3:3128"}\n';
     const withProxy = (
@@ -824,6 +826,17 @@ describe('the Kubernetes backend', () => {
       cluster.api.createPod = async (pod) => {
         await base(pod);
         created.push(pod);
+        // The runtime pod is up with an address, and the session pod's bridge runs (it waits there for its key).
+        if (
+          pod.metadata!.labels!['devailoop.session'] === 'container-runtime' &&
+          pod.metadata!.name!.includes('-runtime-')
+        )
+          cluster.status.set(pod.metadata!.name!, { started: true, ip: '10.9.9.9' });
+        if (pod.spec!.initContainers?.some((c) => c.name === 'runtime-bridge'))
+          cluster.status.set(pod.metadata!.name!, {
+            started: true,
+            init: [{ name: 'runtime-bridge', restarts: 0, running: true }],
+          });
         // The self-test pod runs to its end at once.
         if (pod.metadata!.name!.includes('-probe-') && hooks.probeEnds !== false)
           cluster.status.set(pod.metadata!.name!, {
@@ -835,12 +848,15 @@ describe('the Kubernetes backend', () => {
       cluster.api.logs = async (pod, out) => {
         if (pod.includes('-proxy-')) {
           if (hooks.proxyLog) return hooks.proxyLog(out, pod, calls++);
-          out.write(Buffer.from(listening));
+          // The runtime's proxy is at another address than the session's.
+          const runtime = cluster.pods.get(pod)?.metadata?.labels?.['devailoop.session'] === 'container-runtime-proxy';
+          out.write(Buffer.from(runtime ? listening.replace('10.1.2.3', '10.1.2.4') : listening));
           // The proxy runs until it is deleted.
           await vi.waitFor(() => expect(cluster.pods.has(pod)).toBe(false), { timeout: 5000 });
         } else {
           await hooks.probeLog?.();
-          out.write(Buffer.from(probe));
+          const made = created.find((candidate) => candidate.metadata!.name === pod);
+          out.write(Buffer.from(hooks.probeFor && made ? hooks.probeFor(made) : probe));
         }
       };
       const backend = backendOf(cluster, undefined, { egressProxyImage: 'runner:1', ...extra });
@@ -889,71 +905,405 @@ describe('the Kubernetes backend', () => {
       expect(cluster.pods.size).toBe(0);
     });
 
-    it('gives a session that asked for a container runtime a native sidecar in its own pod, and the variables', async () => {
-      const { cluster, backend } = withProxy('{"failures":[]}\n', {
-        containerRuntime: { settings: runtimeSettings },
+    it('gives the self-test pod the addresses a session pod must not reach', async () => {
+      const { cluster, backend, created } = withProxy('{"failures":[]}\n', {
+        forbiddenTargets: ['runner:7070', '10.96.0.1:443'],
       });
+      const container = backend.runSession(pageSpec, recorder().events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      const probe = created.find((pod) => pod.metadata!.name!.includes('-probe-'))!;
+      expect(probe.spec!.containers[0]!.env).toContainEqual({
+        name: 'DEVAILOOP_EGRESS_FORBIDDEN',
+        value: 'runner:7070,10.96.0.1:443',
+      });
+    });
+
+    const envOf = (pod: V1Pod) => Object.fromEntries(pod.spec!.containers[0]!.env!.map((e) => [e.name, e.value ?? '']));
+    const withRuntime = (probe = '{"failures":[]}\n', hooks: Hooks = {}) => {
+      const made = withProxy(probe, { containerRuntime: { settings: runtimeSettings } }, hooks);
+      // The key is delivered by exec into the bridge, with the key on standard input.
+      const delivered: { pod: string; container?: string; command: string[]; text: string }[] = [];
+      const exec = made.cluster.api.exec;
+      made.cluster.api.exec = async (pod, command, io) => {
+        if (io.container !== 'runtime-bridge') return exec(pod, command, io);
+        let text = '';
+        for await (const chunk of io.stdin!) text += chunk.toString();
+        delivered.push({ pod, container: io.container, command, text });
+        return { exit: Promise.resolve(0), close: () => {} };
+      };
+      return { ...made, delivered };
+    };
+    const runtimeSpec = { ...pageSpec, containerRuntime: { kind: 'docker-api' as const } };
+
+    it('runs the container runtime in a pod of its own, with the bridge as the only part of it in the session pod', async () => {
+      const { cluster, backend, created, delivered } = withRuntime();
       const run = recorder();
-      const container = backend.runSession({ ...pageSpec, containerRuntime: { kind: 'docker-api' } }, run.events);
+      const container = backend.runSession(runtimeSpec, run.events);
       await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
 
-      const pod = cluster.pods.get(container.name)!.spec!;
-      expect(pod.hostAliases).toEqual([{ ip: '127.0.0.1', hostnames: ['container-runtime'] }]);
-      const sidecar = pod.initContainers!.find((c) => c.name === 'container-runtime')!;
+      const labelled = (kind: string) => created.filter((pod) => pod.metadata!.labels!['devailoop.session'] === kind);
+      const runtimePod = labelled('container-runtime').find((pod) => pod.metadata!.name!.includes('-runtime-'))!;
+      expect(runtimePod).toBeDefined();
+      const sidecar = runtimePod.spec!.initContainers!.find((c) => c.name === 'container-runtime')!;
       expect(sidecar).toMatchObject({
         image: 'docker:27-dind-rootless',
         restartPolicy: 'Always',
         securityContext: { capabilities: { drop: ['ALL'] } },
       });
       expect(sidecar.securityContext?.privileged).toBeUndefined();
-      // No variable of the worker's: only the proxy's and the Docker daemon's own.
+      // No variable of the worker's: only the proxy's and the Docker daemon's own, and nothing from a Secret.
       expect(sidecar.env!.map((e) => e.name).sort()).toEqual(
         ['DOCKER_TLS_CERTDIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy'].sort(),
       );
+      // The runtime's own proxy is its way out, not the session's.
+      expect(sidecar.env).toContainEqual({ name: 'HTTPS_PROXY', value: 'http://10.1.2.4:3128' });
       expect(sidecar.envFrom).toBeUndefined();
-      // The working copy is mounted, each protected path laid over it read-only, and the data-root is a capped emptyDir.
       const mounts = sidecar.volumeMounts!;
       expect(mounts.find((m) => m.mountPath === spec.cwd)).toMatchObject({ name: 'data' });
-      const overlay = mounts.find((m) => m.mountPath === `${spec.cwd}/.claude/hooks`);
-      expect(overlay).toMatchObject({ readOnly: true });
-      expect(pod.volumes).toContainEqual({ name: 'runtime-data', emptyDir: { sizeLimit: '20Gi' } });
-      expect(pod.initContainers!.some((c) => c.name === 'protected-paths')).toBe(true);
+      expect(mounts.find((m) => m.mountPath === `${spec.cwd}/.claude/hooks`)).toMatchObject({ readOnly: true });
+      expect(runtimePod.spec!.volumes).toContainEqual({ name: 'runtime-data', emptyDir: { sizeLimit: '20Gi' } });
+
+      // The session pod has the bridge and nothing of the sidecar: its network is the session's, so a child there reaches the model.
+      const pod = cluster.pods.get(container.name)!.spec!;
+      expect(pod.initContainers!.map((c) => c.name)).toEqual(['runtime-bridge', 'mount-points']);
+      expect(pod.hostAliases).toBeUndefined();
       expect(cluster.secrets.get(container.name)?.stringData).toMatchObject({
         DOCKER_HOST: 'unix:///run/devailoop-runtime/docker.sock',
         TESTCONTAINERS_RYUK_DISABLED: 'true',
       });
       expect(cluster.secrets.get(container.name)?.stringData).not.toHaveProperty('TESTCONTAINERS_HOST_OVERRIDE');
-      // The bridge: socat from the runner's image, hard-wired to the sidecar, as nobody, with nothing but the socket's volume.
-      const bridge = pod.initContainers!.find((c) => c.name === 'runtime-bridge')!;
-      expect(bridge).toMatchObject({
-        image: 'runner:1',
-        restartPolicy: 'Always',
-        command: [
-          'socat',
-          '-t',
-          '86400',
-          'UNIX-LISTEN:/run/devailoop-runtime/docker.sock,fork,mode=0666',
-          'TCP:container-runtime:2375',
-        ],
-        securityContext: {
-          runAsNonRoot: true,
-          runAsUser: 65534,
-          runAsGroup: 65534,
-          allowPrivilegeEscalation: false,
-          readOnlyRootFilesystem: true,
-          capabilities: { drop: ['ALL'] },
-        },
-        volumeMounts: [{ name: 'runtime-socket', mountPath: '/run/devailoop-runtime' }],
+
+      // The token is in the runtime pod's own Secret, delivered to the bridge on standard input, and nowhere else.
+      const secret = cluster.secrets.get(runtimePod.metadata!.name!)!;
+      const token = secret.stringData!.DEVAILOOP_RUNTIME_TOKEN!;
+      expect(token).toMatch(/^[0-9a-f]{64}$/);
+      expect(secret.stringData!.DEVAILOOP_RUNTIME_API).toBe('127.0.0.1:2375');
+      expect(runtimePod.spec!.containers[0]!.envFrom).toEqual([{ secretRef: { name: runtimePod.metadata!.name! } }]);
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      expect(delivered[0]).toMatchObject({
+        pod: container.name,
+        container: 'runtime-bridge',
+        text: `${token}\n10.9.9.9:2376\n`,
       });
-      expect(bridge.env).toBeUndefined();
-      expect(bridge.envFrom).toBeUndefined();
-      // The agent's own container mounts the socket's directory read-only, so it cannot write or replace the socket.
-      expect(pod.containers).toHaveLength(1);
-      expect(pod.containers![0]!.volumeMounts).toContainEqual({
-        name: 'runtime-socket',
-        mountPath: '/run/devailoop-runtime',
-        readOnly: true,
+      expect(delivered[0]!.command.join(' ')).not.toContain(token);
+      const everywhereElse = JSON.stringify([
+        cluster.secrets.get(container.name),
+        cluster.pods.get(container.name),
+        created.filter((made) => made !== runtimePod),
+        run.err(),
+      ]);
+      expect(everywhereElse).not.toContain(token);
+
+      // It all goes with the session.
+      cluster.status.set(container.name, {
+        started: true,
+        terminated: { exitCode: 0, signal: null, oomKilled: false },
       });
+      cluster.attached.get(container.name)!.end();
+      expect(await run.done).toMatchObject({ code: 0 });
+      expect(cluster.pods.size).toBe(0);
+      expect(cluster.secrets.size).toBe(0);
+    });
+
+    // DAIL-2649: a child container of the runtime is NATed to the address of the pod it runs in, and the proxy cannot tell it from
+    // the pod. The runtime is in a pod whose only way out is a proxy that has the site list and no model endpoint.
+    it('refuses a child a tunnel to the model endpoint, while the session still reaches it', async () => {
+      const { cluster, backend, created } = withRuntime();
+      const container = backend.runSession(runtimeSpec, recorder().events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+
+      const proxies = created.filter((pod) => pod.metadata!.name!.includes('-proxy-'));
+      const sessionProxy = proxies.find((pod) => pod.metadata!.labels!['devailoop.session'] === 'page-reading-proxy')!;
+      const runtimeProxy = proxies.find(
+        (pod) => pod.metadata!.labels!['devailoop.session'] === 'container-runtime-proxy',
+      )!;
+      const rulesOf = (pod: V1Pod) => {
+        const env = envOf(pod);
+        const [host, port] = env.DEVAILOOP_EGRESS_MODEL!.split(/:(?=[^:]*$)/);
+        return {
+          sites: JSON.parse(env.DEVAILOOP_EGRESS_SITES!) as string[],
+          ...(host ? { model: { host, port: Number(port) } } : {}),
+        };
+      };
+      // The session's proxy has the model endpoint, pinned (the session reaches its model through it) ...
+      expect(hostAllowed('api.anthropic.com', 443, rulesOf(sessionProxy))).toMatchObject({
+        allowed: true,
+        pinned: true,
+      });
+      // ... the runtime's has the Project's sites and no model endpoint, so a child's CONNECT to it is refused.
+      expect(envOf(runtimeProxy).DEVAILOOP_EGRESS_MODEL).toBe('');
+      expect(hostAllowed('api.anthropic.com', 443, rulesOf(runtimeProxy)).allowed).toBe(false);
+      expect(hostAllowed('example.com', 443, rulesOf(runtimeProxy)).allowed).toBe(true);
+      // The session's own self-test checks the model endpoint is reached through its proxy; the runtime's checks it is refused through
+      // the runtime's, and that the session's proxy is out of direct reach.
+      const probes = created.filter((pod) => pod.metadata!.name!.includes('-probe-'));
+      const sessionProbe = envOf(probes.find((pod) => pod.metadata!.labels!['devailoop.session'] === 'page-reading')!);
+      const runtimeProbe = envOf(
+        probes.find((pod) => pod.metadata!.labels!['devailoop.session'] === 'container-runtime')!,
+      );
+      expect(sessionProbe).toMatchObject({
+        DEVAILOOP_EGRESS_PROXY: '10.1.2.3:3128',
+        DEVAILOOP_EGRESS_MODEL: 'api.anthropic.com:443',
+      });
+      expect(runtimeProbe).toMatchObject({
+        DEVAILOOP_EGRESS_PROXY: '10.1.2.4:3128',
+        DEVAILOOP_EGRESS_MODEL: '',
+        DEVAILOOP_EGRESS_REFUSED: 'api.anthropic.com:443',
+        DEVAILOOP_EGRESS_FORBIDDEN: '10.1.2.3:3128',
+      });
+    });
+
+    it('does not ask for the model endpoint to be refused when the Project’s own site list names it', async () => {
+      const { cluster, backend, created } = withRuntime();
+      const container = backend.runSession(
+        { ...runtimeSpec, pageReading: { sites: ['api.anthropic.com'] } },
+        recorder().events,
+      );
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      const probe = created.find(
+        (pod) =>
+          pod.metadata!.labels!['devailoop.session'] === 'container-runtime' && pod.metadata!.name!.includes('-probe-'),
+      )!;
+      expect(envOf(probe)).not.toHaveProperty('DEVAILOOP_EGRESS_REFUSED');
+    });
+
+    it('refuses the session, makes no session pod and removes everything, when a tunnel to the model endpoint is not refused on the runtime’s network', async () => {
+      const failure = {
+        check: 'refused target',
+        reason: 'check-failed',
+        detail: 'the proxy answered 200 for api.anthropic.com:443, not a refusal',
+      };
+      const { cluster, backend, created } = withRuntime('{"failures":[]}\n', {
+        probeFor: (pod) =>
+          pod.metadata!.labels!['devailoop.session'] === 'container-runtime'
+            ? `${JSON.stringify({ failures: [failure] })}\n`
+            : '{"failures":[]}\n',
+      });
+      const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+        backend.runSession(runtimeSpec, {
+          ...recorder().events,
+          error: (message, refusal) => resolve({ message, refusal }),
+        }),
+      );
+      expect(result.message).toMatch(
+        /^Network check failed: the container runtime's network: the proxy answered 200 for api\.anthropic\.com:443, not a refusal;/,
+      );
+      // Not a chart that is too old: that is told only when the network is open.
+      expect(result.message).not.toContain('Helm');
+      expect(result.refusal).toEqual({ code: 'page-reading-unavailable', reason: 'check-failed' });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+      expect(cluster.secrets.size).toBe(0);
+      expect(created.some((pod) => pod.metadata!.name!.includes('-session-'))).toBe(false);
+      expect(created.some((pod) => pod.metadata!.name!.includes('-runtime-'))).toBe(false);
+    });
+
+    it('says to update the chart when the runtime’s network is open, as it is under no NetworkPolicy', async () => {
+      const failure = {
+        check: 'direct IPv4',
+        reason: 'check-failed',
+        detail: 'the container reached 1.1.1.1 directly',
+      };
+      const { backend } = withRuntime('{"failures":[]}\n', {
+        probeFor: (pod) =>
+          pod.metadata!.labels!['devailoop.session'] === 'container-runtime'
+            ? `${JSON.stringify({ failures: [failure] })}\n`
+            : '{"failures":[]}\n',
+      });
+      const result = await new Promise<string>((resolve) =>
+        backend.runSession(runtimeSpec, { ...recorder().events, error: (message) => resolve(message) }),
+      );
+      expect(result).toContain("the container runtime's network: the container reached 1.1.1.1 directly");
+      expect(result).toContain('update the Helm chart to the same version');
+    });
+
+    it('fails the session, and removes its pods, when the key cannot be delivered to the bridge', async () => {
+      const { cluster, backend } = withRuntime();
+      cluster.api.exec = async () => ({ exit: Promise.resolve(1), close: () => {} });
+      const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+        backend.runSession(runtimeSpec, {
+          ...recorder().events,
+          error: (message, refusal) => resolve({ message, refusal }),
+        }),
+      );
+      expect(result.message).toContain('the runtime bridge did not receive its key (exit 1)');
+      expect(result.refusal).toEqual({ code: 'container-runtime-unavailable', reason: 'failed' });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+      expect(cluster.secrets.size).toBe(0);
+    });
+
+    describe('a command (a Test step)', () => {
+      const commandSpec = {
+        project: 'SHOP',
+        cwd: spec.cwd,
+        script: 'pnpm test',
+        allowedDomains: ['example.com'],
+        denyRead: [],
+        pageReading: { sites: ['example.com'] },
+      };
+      const runtimeCommand = { ...commandSpec, containerRuntime: { kind: 'docker-api' as const } };
+      const ends = (cluster: ReturnType<typeof fakeApi>, name: string, exitCode = 0) =>
+        cluster.status.set(name, { started: true, terminated: { exitCode, signal: null, oomKilled: false } });
+
+      it('gets the runtime in a pod of its own behind proxies that have no model endpoint, and all of it goes with the command', async () => {
+        const { cluster, backend, created, delivered } = withRuntime();
+        const run = recorder();
+        const container = backend.runCommand(runtimeCommand, run.events);
+        await vi.waitFor(() => expect(delivered).toHaveLength(1));
+
+        const labelled = (kind: string) => created.filter((pod) => pod.metadata!.labels!['devailoop.session'] === kind);
+        const commandPod = cluster.pods.get(container.name)!;
+        expect(container.name).toContain('-command-');
+        expect(commandPod.metadata!.labels!['devailoop.session']).toBe('page-reading');
+        expect(commandPod.spec!.initContainers!.map((c) => c.name)).toContain('runtime-bridge');
+        // The command's environment is the proxy's and the runtime client's variables, and nothing of a session's.
+        const env = cluster.secrets.get(container.name)!.stringData!;
+        expect(env).toMatchObject({
+          HTTPS_PROXY: 'http://10.1.2.3:3128',
+          DOCKER_HOST: 'unix:///run/devailoop-runtime/docker.sock',
+        });
+        expect(Object.keys(env).join(' ')).not.toMatch(/ANTHROPIC|TOKEN|KEY/);
+        // Neither of its proxies, nor either self-test, has a model endpoint to reach or to refuse.
+        for (const pod of [...created.filter((p) => p.metadata!.name!.includes('-proxy-'))])
+          expect(envOf(pod).DEVAILOOP_EGRESS_MODEL).toBe('');
+        for (const pod of created.filter((p) => p.metadata!.name!.includes('-probe-'))) {
+          expect(envOf(pod).DEVAILOOP_EGRESS_MODEL).toBe('');
+          expect(envOf(pod)).not.toHaveProperty('DEVAILOOP_EGRESS_REFUSED');
+        }
+        expect(labelled('container-runtime').some((pod) => pod.metadata!.name!.includes('-runtime-'))).toBe(true);
+        expect(run.err()).toContain('Published ports are not reachable from the shell: Kubernetes runners');
+
+        // The token goes to the bridge on standard input, and is nowhere in the command's pod, Secret or output.
+        const runtimeName = [...cluster.pods.keys()].find((name) => name.includes('-runtime-'))!;
+        const token = cluster.secrets.get(runtimeName)!.stringData!.DEVAILOOP_RUNTIME_TOKEN!;
+        expect(delivered[0]).toMatchObject({ pod: container.name, text: `${token}\n10.9.9.9:2376\n` });
+        expect(delivered[0]!.command.join(' ')).not.toContain(token);
+        expect(JSON.stringify([env, commandPod, run.err(), run.out()])).not.toContain(token);
+
+        ends(cluster, container.name, 0);
+        expect(await run.done).toMatchObject({ code: 0 });
+        expect(cluster.pods.size).toBe(0);
+        expect(cluster.secrets.size).toBe(0);
+      });
+
+      it('says "this command" when the runtime’s pod ends mid-command', async () => {
+        const { cluster, backend, delivered } = withRuntime();
+        const run = recorder();
+        const container = backend.runCommand(runtimeCommand, run.events);
+        await vi.waitFor(() => expect(delivered).toHaveLength(1));
+        gone(
+          cluster,
+          [...cluster.pods.keys()].find((name) => name.includes('-runtime-'))!,
+        );
+        await vi.waitFor(() => expect(run.err()).toContain('for the rest of this command'), { timeout: 8000 });
+        container.remove();
+      });
+
+      it('runs behind the proxy alone, with no runtime pod, when it asks for none', async () => {
+        const { cluster, backend } = withProxy('{"failures":[]}\n');
+        const run = recorder();
+        const container = backend.runCommand(commandSpec, run.events);
+        await vi.waitFor(() => expect(cluster.pods.has(container.name)).toBe(true));
+        expect([...cluster.pods.keys()].some((name) => name.includes('-runtime-'))).toBe(false);
+        expect(cluster.secrets.get(container.name)!.stringData).toMatchObject({ HTTPS_PROXY: 'http://10.1.2.3:3128' });
+        expect(run.err()).toBe('');
+        ends(cluster, container.name, 2);
+        expect(await run.done).toMatchObject({ code: 2 });
+        expect(cluster.pods.size).toBe(0);
+        expect(cluster.secrets.size).toBe(0);
+      });
+
+      it.each([
+        ['the operator has not enabled it', undefined, 'not-enabled'],
+        ['is privileged', { settings: { ...runtimeSettings, mode: 'privileged' as const } }, 'not-supported'],
+      ])('refuses a runtime when %s, and makes no pod', async (_why, containerRuntime, reason) => {
+        const cluster = fakeApi();
+        const error = vi.fn();
+        backendOf(cluster, undefined, { containerRuntime }).runCommand(runtimeCommand, { ...recorder().events, error });
+        await vi.waitFor(() =>
+          expect(error).toHaveBeenCalledWith(expect.stringContaining('container runtime'), {
+            code: 'container-runtime-unavailable',
+            reason,
+          }),
+        );
+        expect(cluster.pods.size).toBe(0);
+      });
+
+      it('refuses a runtime when the runner does not know its own image, and makes no runtime pod', async () => {
+        const cluster = fakeApi();
+        const backend = backendOf(cluster, undefined, { containerRuntime: { settings: runtimeSettings } });
+        const refusal = await new Promise<unknown>((resolve) =>
+          backend.runCommand(runtimeCommand, { ...recorder().events, error: (_message, found) => resolve(found) }),
+        );
+        expect(refusal).toMatchObject({ code: 'page-reading-unavailable' });
+        expect(cluster.pods.size).toBe(0);
+      });
+
+      it('refuses with the check’s own message when the working directory is a link, and removes everything', async () => {
+        const message = 'The working copy was not used: `/data/projects/SHOP/working-copies` is a symbolic link.';
+        const { cluster, backend } = withProxy(
+          '{"failures":[]}\n',
+          { containerRuntime: { settings: runtimeSettings }, runtimeStartMs: 20 },
+          {},
+        );
+        const create = cluster.api.createPod;
+        cluster.api.createPod = async (pod) => {
+          await create(pod);
+          if (pod.metadata!.name!.includes('-runtime-'))
+            cluster.status.set(pod.metadata!.name!, {
+              started: false,
+              init: [{ name: 'working-copy-check', restarts: 0, terminated: { exitCode: 3, message } }],
+            });
+        };
+        const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+          backend.runCommand(runtimeCommand, {
+            ...recorder().events,
+            error: (text, refusal) => resolve({ message: text, refusal }),
+          }),
+        );
+        expect(result.message).toContain(message);
+        expect(result.refusal).toBeUndefined();
+        await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+        expect(cluster.secrets.size).toBe(0);
+      });
+
+      it('removes every pod and Secret when it is cancelled during the set-up, and when it is cancelled running', async () => {
+        const early = withRuntime();
+        const first = early.backend.runCommand(runtimeCommand, recorder().events);
+        first.remove();
+        await vi.waitFor(() => expect(early.cluster.pods.size).toBe(0));
+        expect(early.cluster.secrets.size).toBe(0);
+
+        const { cluster, backend, delivered } = withRuntime();
+        const run = recorder();
+        const container = backend.runCommand(runtimeCommand, run.events);
+        await vi.waitFor(() => expect(delivered).toHaveLength(1));
+        container.remove();
+        expect(await run.done).toMatchObject({ signal: 'SIGKILL' });
+        await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+        expect(cluster.secrets.size).toBe(0);
+      });
+    });
+
+    it('says so on the session’s stderr when the runtime’s pod ends mid-session', async () => {
+      const { cluster, backend } = withRuntime();
+      const run = recorder();
+      const container = backend.runSession(runtimeSpec, run.events);
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      const runtime = [...cluster.pods.keys()].find((name) => name.includes('-runtime-'))!;
+      cluster.pods.delete(runtime);
+      cluster.status.delete(runtime);
+      await vi.waitFor(() => expect(run.err()).toContain("The container runtime's pod ended"), { timeout: 8000 });
+      container.remove();
+    });
+
+    it('refuses a runtime when the runner does not know its own image, which the gate and the bridge run from', async () => {
+      const cluster = fakeApi();
+      const backend = backendOf(cluster, undefined, { containerRuntime: { settings: runtimeSettings } });
+      const refusal = await new Promise<unknown>((resolve) =>
+        backend.runSession(runtimeSpec, { ...recorder().events, error: (_message, found) => resolve(found) }),
+      );
+      expect(refusal).toMatchObject({ code: 'page-reading-unavailable', reason: 'not-configured' });
+      expect(cluster.pods.size).toBe(0);
     });
 
     it.each([
@@ -997,7 +1347,10 @@ describe('the Kubernetes backend', () => {
       const create = cluster.api.createPod;
       cluster.api.createPod = async (pod) => {
         await create(pod);
-        if (pod.metadata!.labels!['devailoop.session'] === 'page-reading' && !pod.metadata!.name!.includes('-probe-'))
+        if (
+          pod.metadata!.labels!['devailoop.session'] === 'container-runtime' &&
+          pod.metadata!.name!.includes('-runtime-')
+        )
           cluster.status.set(pod.metadata!.name!, { started: false, init });
       };
       const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
@@ -1010,6 +1363,81 @@ describe('the Kubernetes backend', () => {
       expect(result.refusal).toEqual({ code: 'container-runtime-unavailable', reason: 'failed' });
       await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
       expect(cluster.secrets.size).toBe(0);
+    });
+
+    it('fails the session with the check’s own message, and does not go on without a runtime, when the working directory is a link', async () => {
+      const message =
+        'The working copy was not used: `/data/projects/SHOP/working-copies` is a symbolic link (to `../..`).';
+      const { cluster, backend } = withProxy(
+        '{"failures":[]}\n',
+        { containerRuntime: { settings: runtimeSettings }, runtimeStartMs: 20 },
+        {},
+      );
+      const create = cluster.api.createPod;
+      cluster.api.createPod = async (pod) => {
+        await create(pod);
+        if (
+          pod.metadata!.labels!['devailoop.session'] === 'container-runtime' &&
+          pod.metadata!.name!.includes('-runtime-')
+        )
+          cluster.status.set(pod.metadata!.name!, {
+            started: false,
+            init: [
+              { name: 'working-copy-check', restarts: 0, terminated: { exitCode: 3, message: `${message}\nmore` } },
+              { name: 'protected-paths', restarts: 0, waiting: { reason: 'PodInitializing', message: '' } },
+            ],
+          });
+      };
+      const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+        backend.runSession(
+          { ...pageSpec, containerRuntime: { kind: 'docker-api' } },
+          { ...recorder().events, error: (text, refusal) => resolve({ message: text, refusal }) },
+        ),
+      );
+      expect(result).toEqual({ message });
+      await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+    });
+
+    it('fails a review with the check’s message, from the runner’s image, and a failed check without a message says so', async () => {
+      for (const [terminated, expected] of [
+        [
+          { exitCode: 3, message: 'The working copy was not used: `/x` is a symbolic link (to `/y`).' },
+          'The working copy was not used: `/x` is a symbolic link (to `/y`).',
+        ],
+        [{ exitCode: 1 }, 'The working copy was not used: its check failed (exit 1).'],
+      ] as const) {
+        const cluster = fakeApi();
+        const create = cluster.api.createPod;
+        let created: V1Pod | undefined;
+        cluster.api.createPod = async (pod) => {
+          await create(pod);
+          created = pod;
+          cluster.status.set(pod.metadata!.name!, {
+            started: false,
+            init: [{ name: 'working-copy-check', restarts: 0, terminated }],
+          });
+        };
+        const backend = backendOf(cluster, undefined, { egressProxyImage: 'runner:1' });
+        const result = await new Promise<{ message: string; refusal?: unknown }>((resolve) =>
+          backend.runSession(
+            { ...spec, readOnly: true },
+            { ...recorder().events, error: (text, refusal) => resolve({ message: text, refusal }) },
+          ),
+        );
+        expect(result).toEqual({ message: expected });
+        expect(created?.spec?.initContainers?.[0]).toMatchObject({ name: 'working-copy-check', image: 'runner:1' });
+        await vi.waitFor(() => expect(cluster.pods.size).toBe(0));
+      }
+    });
+
+    it('fails a review that has no runner image to be checked by, and makes no pod', async () => {
+      const cluster = fakeApi();
+      const backend = backendOf(cluster);
+      const result = await new Promise<string>((resolve) =>
+        backend.runSession({ ...spec, readOnly: true }, { ...recorder().events, error: (text) => resolve(text) }),
+      );
+      expect(result).toContain('does not know its own image');
+      expect(cluster.pods.size).toBe(0);
     });
 
     it('refuses the session, and removes its pods, when the self-test finds the network open', async () => {

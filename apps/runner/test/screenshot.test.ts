@@ -4,6 +4,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { screenshotInContainer } from '../src/client';
 import { type Cosign } from '../src/self-update';
+import { SECCOMP_PROFILE } from '../src/docker-args';
 import { type Docker, createRunner } from '../src/docker-backend';
 import {
   screenshotCopyTag,
@@ -35,6 +36,15 @@ describe('the screenshot image', () => {
     expect(args).toContain('--cap-drop ALL');
     expect(args).toContain('--read-only');
     expect(args.endsWith(IMAGE)).toBe(true);
+  });
+
+  it('has the Agent’s seccomp and AppArmor profiles, which let Chromium’s own sandbox make namespaces', () => {
+    const args = screenshotRunArgs(IMAGE, 'n');
+    expect(args).toContain(`seccomp=${SECCOMP_PROFILE}`);
+    expect(args).toContain('apparmor=unconfined');
+    const set = screenshotRunArgs(IMAGE, 'n', { seccomp: 'unconfined', apparmor: 'my-profile' });
+    expect(set).toContain('seccomp=unconfined');
+    expect(set).toContain('apparmor=my-profile');
   });
 
   it('is checked for its signature against the owner’s images.yml, and the digest it is on is given', async () => {

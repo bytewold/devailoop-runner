@@ -1,6 +1,9 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import type { AddressInfo, Server } from 'node:net';
+import { homeDenyWrite } from '@devailoop/runner-shared';
 import { afterEach, describe, expect, it } from 'vitest';
+
+const HOME = '/data/projects/SHOP/home';
 import {
   bindInstanceInContainer,
   openEngineContainer,
@@ -14,6 +17,7 @@ import {
   engineExecArgs,
   engineExecKillArgs,
 } from '../src/docker-args';
+import { WORKING_COPY_CHAIN_SCRIPT } from '../src/container-runtime';
 import { RUNNER_PROTOCOL_VERSION } from '../src/protocol';
 import { type Docker, createRunner } from '../src/docker-backend';
 
@@ -35,6 +39,8 @@ function fakeDocker(script: string, killsExec = true) {
   /** The container's `oom_kill` count (null: unreadable); `onExec` is what the command's start does to it. */
   const memory = {
     kills: null as number | null,
+    /** The `oom` count: how often the container reached its own limit (null: the line is missing). */
+    hits: null as number | null,
     oomKilled: false,
     onExec: (_exec: ChildProcess, _run?: ChildProcess) => {},
   };
@@ -56,7 +62,11 @@ function fakeDocker(script: string, killsExec = true) {
       if (args.includes('/sys/fs/cgroup/memory.events'))
         return memory.kills === null
           ? { code: 1, stdout: '', stderr: 'gone' }
-          : { code: 0, stdout: `low 0\noom_kill ${memory.kills}\n`, stderr: '' };
+          : {
+              code: 0,
+              stdout: `low 0\n${memory.hits === null ? '' : `oom ${memory.hits}\n`}oom_kill ${memory.kills}\n`,
+              stderr: '',
+            };
       if (args.includes('{{.State.OOMKilled}}')) return { code: 0, stdout: `${memory.oomKilled}\n`, stderr: '' };
       if (args[0] === 'rm') for (const run of runs) run.child.kill('SIGKILL');
       if (killsExec && args[0] === 'exec' && args.includes('kill -KILL "-$(cat "$1")" 2>/dev/null; rm -f "$1"'))
@@ -95,7 +105,11 @@ describe('a session container of the new engine', () => {
     ]);
     expect(options).not.toContain('--env-file');
     expect(args.join(' ')).not.toMatch(/API_KEY|AWS_|OPENAI|GOOGLE_GENERATIVE/);
-    expect(args.join(' ')).not.toMatch(/readonly/);
+    // Only transfer and working-copies are read-only; the working copy is writable.
+    expect(args.filter((a) => a.endsWith(',readonly')).map((a) => /target=([^,]+)/.exec(a)![1])).toEqual([
+      '/data/projects/SHOP/transfer',
+      '/data/projects/SHOP/working-copies',
+    ]);
     const readOnly = engineContainerRunArgs({
       name: 'c1',
       image: 'devailoop-agent-base',
@@ -103,18 +117,19 @@ describe('a session container of the new engine', () => {
       ...open,
       readOnly: true,
     });
-    expect(readOnly.join(' ')).toMatch(/target=\/data\/projects\/SHOP\/working-copies\/SHOP-1,.*readonly/);
+    expect(readOnly.join(' ')).toMatch(/target=\/data\/projects\/SHOP\/working-copies\/SHOP-1,[^ ]*readonly/);
   });
 
   it('makes its sandbox settings afresh for each command, with the writes chosen by the runner', () => {
     const base = { name: 'c1', pidFile: '/p', ...command };
     const first = settingsOf(engineExecArgs(base));
     expect(first.filesystem.allowWrite).toEqual(['/data/projects/SHOP/home', cwd]);
-    expect(first.filesystem.denyWrite).toEqual(command.denyWrite);
+    expect(first.filesystem.denyWrite).toEqual([...command.denyWrite, ...homeDenyWrite(HOME)]);
     const second = settingsOf(
       engineExecArgs({ ...base, readOnly: true, allowedDomains: [], denyWrite: [...command.denyWrite, cwd] }),
     );
     expect(second.filesystem.allowWrite).toEqual([]);
+    expect(second.filesystem.denyWrite).toEqual([...command.denyWrite, cwd]);
     expect(second.network.allowedDomains).toEqual([]);
     expect(engineExecArgs(base).join(' ')).not.toMatch(/--env|API_KEY/);
     expect(engineExecKillArgs('c1', '/p')).toContain('/p');
@@ -136,8 +151,8 @@ describe('a session container of the new engine', () => {
     expect(out).toContain('out');
     expect(runs).toHaveLength(1);
     expect(execs).toHaveLength(2);
-    expect(settingsOf(execs[0]!.args).filesystem.denyWrite).toEqual(command.denyWrite);
-    expect(settingsOf(execs[1]!.args).filesystem.denyWrite).toEqual([]);
+    expect(settingsOf(execs[0]!.args).filesystem.denyWrite).toEqual([...command.denyWrite, ...homeDenyWrite(HOME)]);
+    expect(settingsOf(execs[1]!.args).filesystem.denyWrite).toEqual(homeDenyWrite(HOME));
     expect(settingsOf(execs[1]!.args).network.allowedDomains).toEqual([]);
     container.close();
   });
@@ -226,6 +241,41 @@ describe('a session container of the new engine', () => {
     container.close();
   });
 
+  it('checks the working directory chain before it starts a read-only container, and starts none when it is refused', async () => {
+    const line =
+      'The working copy was not used: `/data/projects/SHOP/working-copies/SHOP-1` is a symbolic link (to `../x`).';
+    const { docker, runs, calls } = fakeDocker('process.exit(0)');
+    const checked: Docker = {
+      ...docker,
+      async exec(args, options) {
+        if (args.includes(WORKING_COPY_CHAIN_SCRIPT)) {
+          calls.push(args);
+          return { code: 3, stdout: '', stderr: `${line}\n` };
+        }
+        return docker.exec(args, options);
+      },
+    };
+    server = createRunner({
+      docker: checked,
+      image: 'devailoop-agent-base',
+      egressProxyImage: 'runner:1',
+      dataVolume: 'vol',
+      log: () => {},
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = `127.0.0.1:${(server!.address() as AddressInfo).port}`;
+    await bindInstanceInContainer(address, 'test-instance-0001');
+    await expect(openEngineContainer(address, { ...open, readOnly: true })).rejects.toThrow(line);
+    expect(runs).toHaveLength(0);
+    const helper = calls.find((c) => c.includes(WORKING_COPY_CHAIN_SCRIPT))!;
+    expect(helper).toContain('runner:1');
+    expect(helper.join(' ')).toContain('volume-subpath=projects/SHOP,volume-nocopy,readonly');
+    // A writable container mounts only the Project's directory: nothing to check.
+    expect(calls.filter((c) => c.includes(WORKING_COPY_CHAIN_SCRIPT))).toHaveLength(1);
+    await openEngineContainer(address, open);
+    expect(calls.filter((c) => c.includes(WORKING_COPY_CHAIN_SCRIPT))).toHaveLength(1);
+  });
+
   it("refuses another Project's working copy and a foreign image, starting nothing", async () => {
     const { docker, runs } = fakeDocker('process.exit(0)');
     const address = await listen(docker);
@@ -277,6 +327,33 @@ describe('a command of the new engine that runs out of memory', () => {
       kind: 'finished',
       exitCode: 0,
     });
+    container.close();
+  });
+
+  it('is told as the machine running out when kills rose but the container never reached its own limit', async () => {
+    const { docker, memory } = fakeDocker('process.exit(137)');
+    memory.kills = 4;
+    memory.hits = 2;
+    memory.onExec = () => void (memory.kills = 5);
+    const address = await listen(docker);
+    const container = await openEngineContainer(address, open);
+    const result = await runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {});
+    expect(result).toEqual({ kind: 'out_of_memory', oom: { ...oomLimit, cause: 'machine' }, exitCode: 137 });
+    container.close();
+  });
+
+  it('is told as passing its limit when both the kills and the limit hits rose', async () => {
+    const { docker, memory } = fakeDocker('process.exit(137)');
+    memory.kills = 4;
+    memory.hits = 2;
+    memory.onExec = () => {
+      memory.kills = 5;
+      memory.hits = 3;
+    };
+    const address = await listen(docker);
+    const container = await openEngineContainer(address, open);
+    const result = await runEngineExecInContainer(address, { ...command, handle: container.handle }, () => {});
+    expect(result).toEqual({ kind: 'out_of_memory', oom: oomLimit, exitCode: 137 });
     container.close();
   });
 
@@ -384,19 +461,20 @@ describe('the sandbox of an engine-exec command', () => {
   it('lets the runner choose what is writable and adds the worker’s denials', () => {
     const settings = JSON.parse(commandSandboxSettings(sandboxInput));
     expect(settings.filesystem.allowWrite).toEqual(['/data/projects/SHOP/home', sandboxInput.cwd]);
-    expect(settings.filesystem.denyWrite).toEqual(sandboxInput.denyWrite);
+    expect(settings.filesystem.denyWrite).toEqual([...sandboxInput.denyWrite, ...homeDenyWrite(HOME)]);
     expect(settings.filesystem.denyRead).toEqual(['/data/claude-configs/SHOP', '/data/secrets/key.pem']);
   });
 
   it('does not offer the working directory as writable when the worker denies all of it (a code review)', () => {
     const settings = JSON.parse(commandSandboxSettings({ ...sandboxInput, denyWrite: [sandboxInput.cwd] }));
     expect(settings.filesystem.allowWrite).toEqual(['/data/projects/SHOP/home']);
-    expect(settings.filesystem.denyWrite).toEqual([sandboxInput.cwd]);
+    expect(settings.filesystem.denyWrite).toEqual([sandboxInput.cwd, ...homeDenyWrite(HOME)]);
   });
 
   it('writes nowhere when read-only, but can still read its home and working copy', () => {
     const settings = JSON.parse(commandSandboxSettings({ ...sandboxInput, readOnly: true }));
     expect(settings.filesystem.allowWrite).toEqual([]);
+    expect(settings.filesystem.denyWrite).toEqual(sandboxInput.denyWrite);
     expect(settings.filesystem.allowRead).toEqual(['/data/projects/SHOP/home', sandboxInput.cwd]);
   });
 

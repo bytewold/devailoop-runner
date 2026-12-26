@@ -1,22 +1,45 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { SessionSpec } from '../src/backend';
 import {
+  BRIDGE_PORTS_SCRIPT,
   BRIDGE_SCRIPT,
+  CACHE_KEEP,
+  CLEAR_CACHE_SCRIPT,
   CONTAINER_RUNTIME_ENV_NAMES,
   apiVersionAtLeast,
   bridgeRunArgs,
+  cacheClearHelperArgs,
   cacheVolumeName,
   parseSize,
+  PORT_RANGE_SCRIPT,
+  STOP_FORWARDER_SCRIPT,
+  pinnedSidecarAddress,
+  portForwardCheck,
+  portForwardEnv,
+  ROOTLESS_PRELUDE,
   containerRuntimeProblem,
   containerRuntimeSettings,
   type ContainerRuntimeSettings,
   createContainerRuntime,
   dockerClientConfig,
+  CHAIN_REFUSED_EXIT,
   PROTECTED_PATHS_SCRIPT,
+  WORKING_COPY_CHAIN_SCRIPT,
+  workingCopyChainHelperArgs,
   protectedPathArgs,
   protectedPathsHelperArgs,
   protectedPathsScriptArgs,
@@ -41,8 +64,8 @@ const cwd = '/data/projects/DM/working-copies/DM-1';
 const net = { network: 'n1', proxy: '172.20.0.2:3128' };
 
 describe('the container runtime request', () => {
-  it('is protocol 9 and has only the docker-api kind', () => {
-    expect(RUNNER_PROTOCOL_VERSION).toBe(9);
+  it('is protocol 10 and has only the docker-api kind', () => {
+    expect(RUNNER_PROTOCOL_VERSION).toBe(10);
     expect(containerRuntimeProblem({ kind: 'docker-api' })).toBeNull();
     expect(containerRuntimeProblem({ kind: 'docker-api', minApiVersion: '1.43' })).toBeNull();
     expect(containerRuntimeProblem({ kind: 'dagger' })).toMatch(/only kind/);
@@ -287,6 +310,93 @@ describe('the sidecar', () => {
   });
 });
 
+describe('the working copy chain script', () => {
+  const root = mkdtempSync(join(tmpdir(), 'chain-'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  let n = 0;
+  /** A Project directory with a working copy, changed by `setup` (given the Project directory), then checked. */
+  const check = (setup: (project: string) => void) => {
+    const project = join(root, `P${n++}`);
+    mkdirSync(join(project, 'working-copies', 'P-1'), { recursive: true });
+    setup(project);
+    const cwd = join(project, 'working-copies', 'P-1');
+    const ran = spawnSync('sh', ['-c', WORKING_COPY_CHAIN_SCRIPT, 'sh', project, cwd], { encoding: 'utf8' });
+    return { project, code: ran.status, stderr: ran.stderr.trim() };
+  };
+
+  it('passes a working copy that is a real folder in real folders, and creates nothing', () => {
+    const { project, code, stderr } = check(() => {});
+    expect([code, stderr]).toEqual([0, '']);
+    expect(readdirSync(project)).toEqual(['working-copies']);
+  });
+
+  it('refuses a working copy that is a link, naming it and where it goes, and tells what to do', () => {
+    const { project, code, stderr } = check((p) => {
+      rmSync(join(p, 'working-copies', 'P-1'), { recursive: true });
+      symlinkSync('../../Q/working-copies/Q-3', join(p, 'working-copies', 'P-1'));
+    });
+    expect(code).toBe(CHAIN_REFUSED_EXIT);
+    expect(stderr).toContain(
+      `\`${project}/working-copies/P-1\` is a symbolic link (to \`../../Q/working-copies/Q-3\`)`,
+    );
+    expect(stderr).toContain('broken out of its sandbox');
+    expect(stderr).toContain('remove the link itself');
+  });
+
+  it('refuses working-copies being a link, and a link that dangles', () => {
+    const { project, code, stderr } = check((p) => {
+      rmSync(join(p, 'working-copies'), { recursive: true });
+      symlinkSync('../..', join(p, 'working-copies'));
+    });
+    expect(code).toBe(CHAIN_REFUSED_EXIT);
+    expect(stderr).toContain(`\`${project}/working-copies\` is a symbolic link (to \`../..\`)`);
+    const dangling = check((p) => {
+      rmSync(join(p, 'working-copies', 'P-1'), { recursive: true });
+      symlinkSync('/does/not/exist', join(p, 'working-copies', 'P-1'));
+    });
+    expect(dangling.code).toBe(CHAIN_REFUSED_EXIT);
+    expect(dangling.stderr).toContain('a symbolic link (to `/does/not/exist`)');
+  });
+
+  it('refuses a working copy that is missing or a file', () => {
+    const missing = check((p) => rmSync(join(p, 'working-copies', 'P-1'), { recursive: true }));
+    expect(missing.code).toBe(CHAIN_REFUSED_EXIT);
+    expect(missing.stderr).toContain('is missing or is not a folder');
+    const file = check((p) => {
+      rmSync(join(p, 'working-copies', 'P-1'), { recursive: true });
+      writeFileSync(join(p, 'working-copies', 'P-1'), '');
+    });
+    expect(file.code).toBe(CHAIN_REFUSED_EXIT);
+  });
+
+  it('writes a link target with no control character or backtick, cut at 80 characters', () => {
+    const { stderr } = check((p) => {
+      rmSync(join(p, 'working-copies', 'P-1'), { recursive: true });
+      symlinkSync(`a\`b\n${'x'.repeat(200)}`, join(p, 'working-copies', 'P-1'));
+    });
+    expect(stderr.split('\n')).toHaveLength(1);
+    expect(stderr).toContain(`(to \`ab${'x'.repeat(78)}…\`)`);
+  });
+
+  it('is run by a helper of the runner’s own image with no network and the Project’s directory only, read-only', () => {
+    const args = workingCopyChainHelperArgs({
+      name: 'h',
+      image: 'runner',
+      dataVolume: 'vol',
+      project: 'DM',
+      cwd: '/data/projects/DM/working-copies/DM-1',
+      owner: 'vol',
+    });
+    expect(args.slice(args.indexOf('--network'), args.indexOf('--network') + 2)).toEqual(['--network', 'none']);
+    const mounts = args.filter((a) => a.startsWith('type=volume'));
+    expect(mounts).toEqual([
+      'type=volume,source=vol,target=/data/projects/DM,volume-subpath=projects/DM,volume-nocopy,readonly',
+    ]);
+    expect(args.slice(-3)).toEqual(['sh', '/data/projects/DM', '/data/projects/DM/working-copies/DM-1']);
+    expect(args).toContain('runner');
+  });
+});
+
 describe('the protected paths script', () => {
   const root = mkdtempSync(join(tmpdir(), 'protected-paths-'));
   afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -355,6 +465,159 @@ describe('the protected paths script', () => {
     const { stderr } = prepare((dir) => symlinkSync(`a\`b${'x'.repeat(100)}`, join(dir, '.ripgreprc')));
     expect(stderr.split('\n')).toHaveLength(1);
     expect(stderr).toContain(`(to \`ab${'x'.repeat(78)}…\`)`);
+  });
+});
+
+describe('the offline clear of a cache volume', () => {
+  const root = mkdtempSync(join(tmpdir(), 'clear-cache-'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  let n = 0;
+  const A = 'a'.repeat(64);
+  const B = 'b'.repeat(64);
+  const file = (path: string, text = 'x') => {
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, text);
+  };
+  /** A data-root as a dockerd leaves it, with one container (layer `A`) and one image layer (`B`). */
+  const tree = () => {
+    const dir = join(root, `dr${n++}`);
+    for (const path of [
+      'containers/c1/config.v2.json',
+      'containers/c1/hostconfig.json',
+      'network/files/local-kv.db',
+      'volumes/metadata.db',
+      'plugins/p/config.json',
+      'swarm/state.json',
+      'tmp/t',
+      'engine-id',
+      `overlay2/${A}/diff/planted`,
+      `overlay2/${A}-init/diff/x`,
+      `overlay2/${B}/diff/layer`,
+      'buildkit/cache.db',
+      'image/overlay2/imagedb/content/sha256/abc',
+      'image/overlay2/repositories.json',
+    ])
+      file(join(dir, path));
+    file(join(dir, 'image/overlay2/layerdb/mounts/c1/mount-id'), A);
+    file(join(dir, 'image/overlay2/layerdb/mounts/c1/init-id'), `${A}-init`);
+    return dir;
+  };
+  const clear = (dir: string) =>
+    spawnSync('sh', ['-c', CLEAR_CACHE_SCRIPT, 'sh', dir], { encoding: 'utf8', timeout: 20_000 });
+
+  it('removes the records of containers, networks, volumes, plugins and swarm, and the containers layers, and keeps images and the build cache', () => {
+    const dir = tree();
+    const ran = clear(dir);
+    expect(ran.status, ran.stderr).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual(['buildkit', 'image', 'overlay2']);
+    expect(readdirSync(join(dir, 'overlay2'))).toEqual([B]);
+    expect(existsSync(join(dir, 'image/overlay2/layerdb/mounts'))).toBe(false);
+    expect(existsSync(join(dir, 'image/overlay2/imagedb/content/sha256/abc'))).toBe(true);
+    expect(existsSync(join(dir, 'image/overlay2/repositories.json'))).toBe(true);
+    expect(existsSync(join(dir, 'buildkit/cache.db'))).toBe(true);
+  });
+
+  it('is repeatable, and succeeds on an empty volume', () => {
+    const dir = tree();
+    expect(clear(dir).status).toBe(0);
+    expect(clear(dir).status).toBe(0);
+    const empty = join(root, `dr${n++}`);
+    mkdirSync(empty);
+    expect(clear(empty).status).toBe(0);
+  });
+
+  it('removes entries with odd names, hidden ones included', () => {
+    const dir = tree();
+    file(join(dir, '.hidden/x'));
+    file(join(dir, '..dots/x'));
+    file(join(dir, 'image buildkit/x'));
+    expect(clear(dir).status).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual(['buildkit', 'image', 'overlay2']);
+  });
+
+  it('does not follow an id that leads out of the layer folder', () => {
+    const dir = tree();
+    // 64 characters that would reach the build cache through `overlay2/..`.
+    const sneaky = '../buildkit/'.padEnd(64, 'y');
+    file(join(dir, 'buildkit', ''.padEnd(52, 'y')));
+    file(join(dir, 'image/overlay2/layerdb/mounts/c2/mount-id'), sneaky);
+    expect(clear(dir).status).toBe(0);
+    expect(existsSync(join(dir, 'buildkit', ''.padEnd(52, 'y')))).toBe(true);
+  });
+
+  it('ignores an id that is too long, has several lines, or is not hexadecimal, and reads no more than a few bytes of it', () => {
+    const dir = tree();
+    file(join(dir, 'image/overlay2/layerdb/mounts/c2/mount-id'), `${B}\n${'z'.repeat(5)}`);
+    file(join(dir, 'image/overlay2/layerdb/mounts/c3/mount-id'), 'b'.repeat(2_000_000));
+    file(join(dir, 'image/overlay2/layerdb/mounts/c4/mount-id'), 'B'.repeat(64));
+    file(join(dir, 'image/overlay2/layerdb/mounts/c5/mount-id'), `${B}-init-init`);
+    expect(clear(dir).status).toBe(0);
+    expect(existsSync(join(dir, `overlay2/${B}/diff/layer`))).toBe(true);
+    expect(existsSync(join(dir, `overlay2/${A}`))).toBe(false);
+  });
+
+  it('does not open a FIFO or a link where an id file belongs', () => {
+    const dir = tree();
+    mkdirSync(join(dir, 'image/overlay2/layerdb/mounts/c2'), { recursive: true });
+    expect(spawnSync('mkfifo', [join(dir, 'image/overlay2/layerdb/mounts/c2/mount-id')]).status).toBe(0);
+    mkdirSync(join(dir, 'image/overlay2/layerdb/mounts/c3'), { recursive: true });
+    file(join(dir, 'outside-id'), B);
+    symlinkSync(join(dir, 'outside-id'), join(dir, 'image/overlay2/layerdb/mounts/c3/mount-id'));
+    symlinkSync(join(dir, 'overlay2'), join(dir, 'image/overlay2/layerdb/mounts/c4'));
+    const ran = clear(dir);
+    expect(ran.status, ran.stderr).toBe(0);
+    expect(existsSync(join(dir, `overlay2/${B}/diff/layer`))).toBe(true);
+  });
+
+  it('removes a link where a container record belongs without following it', () => {
+    const dir = tree();
+    const outside = join(root, `outside${n++}`);
+    file(join(outside, 'keep'));
+    symlinkSync(outside, join(dir, 'containers/link'));
+    symlinkSync(outside, join(dir, 'volumes-link'));
+    expect(clear(dir).status).toBe(0);
+    expect(existsSync(join(outside, 'keep'))).toBe(true);
+    expect(existsSync(join(dir, 'volumes-link'))).toBe(false);
+  });
+
+  it.each([...CACHE_KEEP])('refuses a kept folder that is a link (%s), and removes nothing under it', (name) => {
+    const dir = tree();
+    const outside = join(root, `outside${n++}`);
+    file(join(outside, 'keep'));
+    rmSync(join(dir, name), { recursive: true, force: true });
+    symlinkSync(outside, join(dir, name));
+    const ran = clear(dir);
+    expect(ran.status).toBe(1);
+    expect(ran.stderr).toContain(`${name} is not a plain folder`);
+    expect(existsSync(join(outside, 'keep'))).toBe(true);
+  });
+
+  it('refuses an image folder whose layerdb is a link', () => {
+    const dir = tree();
+    const outside = join(root, `outside${n++}`);
+    mkdirSync(join(outside, 'mounts/c9'), { recursive: true });
+    rmSync(join(dir, 'image/overlay2/layerdb'), { recursive: true });
+    symlinkSync(outside, join(dir, 'image/overlay2/layerdb'));
+    const ran = clear(dir);
+    expect(ran.status).toBe(1);
+    expect(existsSync(join(outside, 'mounts/c9'))).toBe(true);
+  });
+
+  it('runs as the helper: no network, a read-only root, two capabilities, the volume only, and the script', () => {
+    const args = cacheClearHelperArgs({ name: 'h', image: 'img', volume: 'vol', owner: 'o', instance: 'i' });
+    const after = (flag: string) => args[args.indexOf(flag) + 1];
+    expect(after('--network')).toBe('none');
+    expect(args).toContain('--read-only');
+    expect(after('--user')).toBe('0');
+    expect(after('--cap-drop')).toBe('ALL');
+    expect(args.filter((a, i) => args[i - 1] === '--cap-add')).toEqual(['DAC_OVERRIDE', 'FOWNER']);
+    expect(args).toContain('no-new-privileges');
+    expect(args.filter((a, i) => args[i - 1] === '--mount')).toEqual([
+      'type=volume,source=vol,target=/cache,volume-nocopy',
+    ]);
+    expect(args).toContain(`${OWNER_LABEL}=o`);
+    expect(args.slice(-5)).toEqual(['img', '-c', CLEAR_CACHE_SCRIPT, 'sh', '/cache']);
+    expect(args.some((a) => a.includes('/var/run/docker.sock'))).toBe(false);
   });
 });
 
@@ -569,7 +832,7 @@ describe('preparing a runtime', () => {
     await build.prepared.release();
   });
 
-  it('runs no helper for a read-only session', async () => {
+  it('runs only the check of the working directory for a read-only session, not the helper that writes', async () => {
     const { runtime, calls } = make('1.45');
     const made = await runtime.prepare({
       spec: { ...spec, readOnly: true },
@@ -579,7 +842,43 @@ describe('preparing a runtime', () => {
     });
     expect('prepared' in made).toBe(true);
     // The bridge starts with sh too, to write the docker client's configuration; no other container may.
-    expect(calls.some((c) => c[c.indexOf('--entrypoint') + 1] === 'sh' && !c.includes(BRIDGE_SCRIPT))).toBe(false);
+    const helpers = calls.filter(
+      (c) => c[c.indexOf('--entrypoint') + 1] === 'sh' && !c.includes(BRIDGE_SCRIPT) && !c.includes(ROOTLESS_PRELUDE),
+    );
+    expect(helpers.map((c) => c.includes(WORKING_COPY_CHAIN_SCRIPT))).toEqual([true]);
+  });
+
+  it('refuses a session whose working directory chain is refused, with the helper’s line, starting no sidecar and not offering to go on without a runtime', async () => {
+    const calls: string[][] = [];
+    const line = 'The working copy was not used: `/data/projects/DM/working-copies` is a symbolic link.';
+    const docker = {
+      exec: async (args: string[]) => {
+        calls.push(args);
+        const chain = args.includes(WORKING_COPY_CHAIN_SCRIPT);
+        return { code: chain ? CHAIN_REFUSED_EXIT : 0, stdout: '', stderr: chain ? `${line}\n` : '' };
+      },
+    } as unknown as Docker;
+    const runtime = createContainerRuntime({
+      docker,
+      log: () => undefined,
+      owner: 'vol',
+      dataVolume: 'vol',
+      instance: () => undefined,
+      helperImage: async () => 'sha256:abc',
+      env: () => ({ DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'dind' }),
+      name: (kind) => `devailoop-${kind}`,
+      sleep: async () => undefined,
+    });
+    for (const readOnly of [true, false]) {
+      const made = await runtime.prepare({
+        spec: { ...spec, readOnly },
+        dataRoot: 'scratch',
+        net,
+        isStopped: () => false,
+      });
+      expect(made).toEqual({ problem: line });
+    }
+    expect(calls.some((c) => c.includes('--network-alias'))).toBe(false);
   });
 
   it("clears the sidecar's children after it is ready and before it is removed, keeping images", async () => {
@@ -588,7 +887,11 @@ describe('preparing a runtime', () => {
     if (!('prepared' in made)) throw new Error(made.problem);
     const clears = () =>
       calls
-        .map((c, i) => (c[0] === 'exec' && c.includes('sh') && !c.join(' ').includes('mountinfo') ? i : -1))
+        .map((c, i) =>
+          c[0] === 'exec' && c.includes('sh') && !c.join(' ').includes('mountinfo') && !c.includes(PORT_RANGE_SCRIPT)
+            ? i
+            : -1,
+        )
         .filter((i) => i >= 0);
     const ready = calls.findIndex((c) => c[0] === 'exec' && c.includes('version'));
     expect(clears()).toHaveLength(1);
@@ -600,6 +903,186 @@ describe('preparing a runtime', () => {
     await made.prepared.release();
     expect(clears()).toHaveLength(2);
     expect(clears()[1]).toBeLessThan(calls.findIndex((c) => c[0] === 'rm'));
+  });
+
+  describe('the offline clear', () => {
+    type Override = (args: string[]) => { code: number; stdout?: string; stderr?: string } | undefined;
+    const build = (override: Override = () => undefined, noImageAt = 0) => {
+      const calls: string[][] = [];
+      const lines: string[] = [];
+      const docker = {
+        exec: async (args: string[]) => {
+          calls.push(args);
+          const given = override(args);
+          if (given) return { stdout: '', stderr: '', ...given };
+          const volumeInspect = args[0] === 'volume' && args[1] === 'inspect';
+          return {
+            code: 0,
+            stdout:
+              args[0] === 'exec'
+                ? args.includes('sh')
+                  ? 'rw,nosuid,nodev'
+                  : '1.45'
+                : volumeInspect
+                  ? '{"Mountpoint":"/x"}'
+                  : '',
+            stderr: '',
+          };
+        },
+      } as unknown as Docker;
+      let n = 0;
+      let asked = 0;
+      const runtime = createContainerRuntime({
+        docker,
+        log: (l) => lines.push(l),
+        owner: 'vol',
+        dataVolume: 'vol',
+        instance: () => undefined,
+        helperImage: async () => (++asked === noImageAt ? null : 'sha256:abc'),
+        env: () => ({ DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'dind' }),
+        name: (kind) => `devailoop-${kind}-0000000${n++}`,
+        sleep: async () => undefined,
+      });
+      return { runtime, calls, lines };
+    };
+    const isClear = (c: string[]) => c[0] === 'run' && c.includes(CLEAR_CACHE_SCRIPT);
+    const isSidecar = (c: string[]) => c[0] === 'run' && c.includes('--network-alias');
+    const cache = cacheVolumeName('vol', 'DM');
+    const mounted = (c: string[]) => c.filter((a) => a.startsWith('type=volume,source=')).map((a) => a.split(',')[1]);
+
+    it('clears the cache before the sidecar starts on it, and again after the sidecar is removed', async () => {
+      const { runtime, calls } = build();
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      const first = calls.findIndex(isClear);
+      expect(first).toBeGreaterThan(-1);
+      expect(first).toBeLessThan(calls.findIndex(isSidecar));
+      expect(calls[first]).toContain(`type=volume,source=${cache},target=/cache,volume-nocopy`);
+      // Not after the daemon answers: the clear that counts must not depend on it.
+      expect(first).toBeLessThan(calls.findIndex((c) => c[0] === 'exec' && c.includes('version')));
+      await made.prepared.release();
+      const last = calls.findLastIndex(isClear);
+      expect(last).toBeGreaterThan(first);
+      expect(last).toBeGreaterThan(calls.findLastIndex((c) => c[0] === 'rm' && c.includes('--volumes')));
+      expect(calls.filter(isClear)).toHaveLength(2);
+    });
+
+    it('does not clear a scratch volume, which starts empty', async () => {
+      const { runtime, calls } = build();
+      const made = await runtime.prepare({ spec, dataRoot: 'scratch', net, isStopped: () => false });
+      if (!('prepared' in made)) throw new Error(made.problem);
+      await made.prepared.release();
+      expect(calls.some(isClear)).toBe(false);
+    });
+
+    const dropsCache = (c: string[]) =>
+      c[0] === 'volume' && c[1] === 'rm' && !c.includes('--force') && c.at(-1) === cache;
+
+    it('drops the cache volume when the clear fails on a volume nothing uses, and starts on a fresh cache', async () => {
+      const { runtime, calls, lines } = build((c) =>
+        isClear(c) ? { code: 1, stderr: 'image holds a link or a file where a folder belongs\n' } : undefined,
+      );
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      const dropped = calls.findIndex(dropsCache);
+      expect(dropped).toBeGreaterThan(calls.findIndex(isClear));
+      expect(dropped).toBeLessThan(calls.findIndex(isSidecar));
+      // Made again, empty, and mounted: one planted file does not turn the cache off for the Project.
+      expect(calls.filter((c) => c[0] === 'volume' && c[1] === 'create' && c.at(-1) === cache)).toHaveLength(2);
+      expect(mounted(calls.find(isSidecar)!)[0]).toBe(`source=${cache}`);
+      expect(calls.some((c) => c[0] === 'rm' && c.includes('--force') && c.at(-1)!.includes('clear'))).toBe(true);
+      expect(lines.some((l) => l.includes('was dropped') && l.includes('a file where a folder belongs'))).toBe(true);
+      expect(calls.some((c) => c[0] === 'volume' && c[1] === 'create' && c.at(-1)!.includes('-scratch-'))).toBe(false);
+      await made.prepared.release();
+    });
+
+    it('gives the session an empty volume, never the cache, when the failing cache cannot be dropped, and says why', async () => {
+      const { runtime, calls, lines } = build((c) =>
+        isClear(c)
+          ? { code: 1, stderr: 'overlay2 is not a plain folder\n' }
+          : dropsCache(c)
+            ? { code: 1, stderr: 'volume is in use\n' }
+            : undefined,
+      );
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      expect(mounted(calls.find(isSidecar)!)[0]).toMatch(new RegExp(`^source=${cache}-scratch-`));
+      expect(calls.some((c) => c[0] === 'rm' && c.includes('--force') && c.at(-1)!.includes('clear'))).toBe(true);
+      expect(
+        lines.some(
+          (l) =>
+            l.includes('is not used') && l.includes('overlay2 is not a plain folder') && l.includes('volume is in use'),
+        ),
+      ).toBe(true);
+      await made.prepared.release();
+      // The scratch volume goes, and the cache is not cleared again (nothing ran on it).
+      expect(calls.some((c) => c[0] === 'volume' && c[1] === 'rm' && c.at(-1)!.includes('-scratch-'))).toBe(true);
+      expect(calls.filter(isClear)).toHaveLength(1);
+      // The next session tries the cache again from the start.
+      const next = await prepare(runtime);
+      if (!('prepared' in next)) throw new Error(next.problem);
+      expect(calls.filter(isClear)).toHaveLength(2);
+      await next.prepared.release();
+    });
+
+    it('does not use the cache when the runner has no image to clear it with', async () => {
+      const { runtime, calls, lines } = build(undefined, 2); // the size check asks first, the clear second
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      expect(calls.some(isClear)).toBe(false);
+      expect(calls.some(dropsCache)).toBe(false);
+      expect(mounted(calls.find(isSidecar)!)[0]).toContain('-scratch-');
+      expect(lines.some((l) => l.includes('own image'))).toBe(true);
+      await made.prepared.release();
+    });
+
+    it('does not clear, or use, a cache that a container of another session still uses', async () => {
+      const { runtime, calls } = build((c) => (c[0] === 'ps' ? { code: 0, stdout: 'abc123\n' } : undefined));
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      expect(calls.some((c) => c[0] === 'ps' && c.includes(`volume=${cache}`))).toBe(true);
+      expect(calls.some(isClear)).toBe(false);
+      expect(calls.some(dropsCache)).toBe(false);
+      expect(mounted(calls.find(isSidecar)!)[0]).toContain('-scratch-');
+      await made.prepared.release();
+    });
+
+    it('does not use the cache when it cannot be told whether it is in use', async () => {
+      const { runtime, calls } = build((c) => (c[0] === 'ps' ? { code: 1, stderr: 'no daemon\n' } : undefined));
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      expect(calls.some(isClear)).toBe(false);
+      expect(calls.some(dropsCache)).toBe(false);
+      expect(mounted(calls.find(isSidecar)!)[0]).toContain('-scratch-');
+      await made.prepared.release();
+    });
+
+    it('only logs a clear after the session that fails, and keeps the cache for the next session', async () => {
+      let sessionEnded = false;
+      const { runtime, calls, lines } = build((c) =>
+        sessionEnded && isClear(c) ? { code: 1, stderr: 'timed out\n' } : undefined,
+      );
+      const made = await prepare(runtime);
+      if (!('prepared' in made)) throw new Error(made.problem);
+      sessionEnded = true;
+      await made.prepared.release();
+      expect(lines.some((l) => l.includes('was not cleared after the session') && l.includes('timed out'))).toBe(true);
+      sessionEnded = false;
+      const next = await prepare(runtime);
+      if (!('prepared' in next)) throw new Error(next.problem);
+      expect(mounted(calls.filter(isSidecar).at(-1)!)[0]).toBe(`source=${cache}`);
+      await next.prepared.release();
+    });
+
+    it('clears the cache after a sidecar that failed to start, and not when none was made', async () => {
+      const failing = build((c) => (isSidecar(c) ? { code: 125, stderr: 'no such image\n' } : undefined));
+      expect(await prepare(failing.runtime)).toMatchObject({ refusal: { reason: 'failed' } });
+      expect(failing.calls.filter(isClear)).toHaveLength(2);
+      const stopped = build();
+      const refused = await stopped.runtime.prepare({ spec, dataRoot: 'project-cache', net, isStopped: () => true });
+      expect('problem' in refused).toBe(true);
+      expect(stopped.calls.filter(isClear)).toHaveLength(0);
+    });
   });
 
   it('starts the bridge after the sidecar answers, and waits for its socket', async () => {
@@ -633,5 +1116,237 @@ describe('which requests share the Project cache', () => {
     expect(runtimeDataRoot({ ...command, readOnly: false })).toBe('scratch');
     expect(runtimeDataRoot({})).toBe('scratch');
     expect(runtimeDataRoot({ readOnly: 'no' })).toBe('scratch');
+  });
+});
+
+describe('the bounded port forward', () => {
+  const sidecar = (settings: ContainerRuntimeSettings) =>
+    sidecarRunArgs({
+      name: 'rt1',
+      network: 'n1',
+      owner: 'vol',
+      settings,
+      dataVolume: 'vol',
+      cwd,
+      cacheVolume: 'c',
+      proxyEnv: {},
+    });
+
+  it('sets the range with a sysctl in privileged mode, and reserves it only in rootless mode', () => {
+    const privileged = sidecar({ ...rootless, mode: 'privileged' });
+    expect(privileged).toContain('net.ipv4.ip_local_port_range=40000 40099');
+    expect(privileged.join(' ')).not.toContain('ip_local_reserved_ports');
+    const text = sidecar(rootless).join(' ');
+    expect(text).toContain('--sysctl net.ipv4.ip_local_reserved_ports=40000-40099');
+    expect(text).not.toContain('ip_local_port_range=');
+  });
+
+  it('starts the rootless daemon through a wrapper that sets the range, then the image entrypoint', () => {
+    const args = sidecar(rootless);
+    const image = args.indexOf(rootless.image);
+    expect(args.slice(image - 2, image)).toEqual(['--entrypoint', 'sh']);
+    expect(args.slice(image + 1, image + 4)).toEqual(['-c', ROOTLESS_PRELUDE, 'sh']);
+    expect(ROOTLESS_PRELUDE).toContain('40000 40099');
+    expect(ROOTLESS_PRELUDE).toContain('exec dockerd-entrypoint.sh "$@"');
+    expect(sidecar({ ...rootless, mode: 'privileged' })).not.toContain('--entrypoint');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'has a `dockerd` started by name go through the wrapper to the real one',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'prelude-'));
+      try {
+        const bin = join(dir, 'bin');
+        mkdirSync(bin);
+        // As the image's entrypoint does: `dockerd` by name, sometimes with a folder of its own put first on the PATH.
+        writeFileSync(
+          join(bin, 'dockerd-entrypoint.sh'),
+          '#!/bin/sh\nPATH="/first:$PATH"\nexec dockerd --host=x "$@"\n',
+          { mode: 0o755 },
+        );
+        writeFileSync(join(bin, 'dockerd'), '#!/bin/sh\necho "real $*"\necho "$PATH"\n', { mode: 0o755 });
+        // The write to /proc is left out: here it would change (or be refused by) this machine's own range.
+        const prelude = ROOTLESS_PRELUDE.replace('/proc/sys/net/ipv4/ip_local_port_range', join(dir, 'range'));
+        const ran = spawnSync('sh', ['-c', prelude, 'sh', '--registry-mirror=http://m a'], {
+          encoding: 'utf8',
+          env: { PATH: `${bin}:${process.env.PATH}`, TMPDIR: dir },
+        });
+        expect(ran.stderr).toBe('');
+        expect(ran.stdout).toBe(`real --host=x --registry-mirror=http://m a\n/first:${bin}:${process.env.PATH}\n`);
+        // `pgrep -x dockerd` finds the daemon only when it was started by its name.
+        expect(ROOTLESS_PRELUDE).toContain('exec dockerd "$@"');
+        expect(readFileSync(join(dir, 'range'), 'utf8')).toBe('40000 40099\n');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('is on only when dockerd reports the range (and, rootless, the reserved ports)', () => {
+    expect(portForwardCheck('privileged', 'range=40000 40099\n')).toBeNull();
+    expect(portForwardCheck('rootless', 'range=40000 40099\nreserved=40000-40099\n')).toBeNull();
+    expect(portForwardCheck('privileged', 'range=32768 60999\n')).toBe(
+      "dockerd's port range is 32768-60999, not 40000-40099",
+    );
+    expect(portForwardCheck('privileged', '')).toContain('unknown');
+    expect(portForwardCheck('rootless', 'range=40000 40099\nreserved=\n')).toContain('reserves no ports');
+    expect(portForwardCheck('rootless', 'range=40000 40099\nreserved=40000-40050\n')).toContain('40000-40050');
+    expect(PORT_RANGE_SCRIPT).toContain('nsenter -t "$pid" $ns cat /proc/sys/net/ipv4/ip_local_port_range');
+  });
+
+  it('pins only a literal IPv4 address', () => {
+    expect(pinnedSidecarAddress('172.20.0.3\n')).toBe('172.20.0.3');
+    for (const bad of ['', 'container-runtime', '172.20.0.300', '172.20.0.3; rm', '<no value>']) {
+      expect(pinnedSidecarAddress(bad)).toBeNull();
+    }
+  });
+
+  it('gives the bridge the forwarder, its target and 128m, only when there is a target', () => {
+    const base = {
+      name: 'b',
+      network: 'n1',
+      owner: 'vol',
+      image: 'runner:1',
+      socketVolume: 'sock',
+      clientConfig: '{}',
+    };
+    const without = bridgeRunArgs(base);
+    expect(without).toContain('64m');
+    expect(without.join(' ')).not.toContain('port-forwarder');
+    const withForward = bridgeRunArgs({ ...base, forwardTarget: '172.20.0.3' });
+    expect(withForward).toContain('DEVAILOOP_PORTS_TARGET=172.20.0.3');
+    expect(withForward).toContain('128m');
+    expect(withForward).toContain(BRIDGE_PORTS_SCRIPT);
+    expect(BRIDGE_PORTS_SCRIPT).toContain('/app/dist/port-forwarder.js');
+    expect(BRIDGE_PORTS_SCRIPT.endsWith('exec socat "$@"')).toBe(true);
+  });
+
+  it('has three variables, none of them a secret', () => {
+    expect(portForwardEnv()).toEqual({
+      DEVAILOOP_RUNTIME_PORTS: '40000-40099',
+      TESTCONTAINERS_HOST_OVERRIDE: '127.0.0.1',
+      BASH_ENV: '/usr/local/lib/devailoop-ports.sh',
+    });
+  });
+
+  const fake = (range: string) => {
+    const calls: string[][] = [];
+    const docker = {
+      exec: async (args: string[]) => {
+        calls.push(args);
+        const stdout = args.includes(PORT_RANGE_SCRIPT)
+          ? range
+          : args[0] === 'inspect'
+            ? '172.20.0.3\n'
+            : args[0] === 'exec' && args.includes('sh')
+              ? 'rw,nosuid,nodev'
+              : args[0] === 'exec'
+                ? '1.45'
+                : '';
+        return { code: 0, stdout, stderr: '' };
+      },
+    } as unknown as Docker;
+    let n = 0;
+    const runtime = createContainerRuntime({
+      docker,
+      log: () => undefined,
+      owner: 'vol',
+      dataVolume: 'vol',
+      instance: () => undefined,
+      helperImage: async () => 'sha256:abc',
+      env: () => ({ DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'dind', DEVAILOOP_CONTAINER_RUNTIME_MODE: 'rootless' }),
+      name: (kind) => `devailoop-${kind}-0000000${n++}`,
+      sleep: async () => undefined,
+    });
+    return { runtime, calls };
+  };
+  const prepared = (runtime: ReturnType<typeof fake>['runtime']) =>
+    runtime.prepare({
+      spec: {
+        project: 'DM',
+        cwd,
+        readOnly: false,
+        containerRuntime: { kind: 'docker-api' },
+      },
+      dataRoot: 'project-cache',
+      net,
+      isStopped: () => false,
+    });
+
+  it('starts the forwarder at the pinned address and adds the variables when the range is right', async () => {
+    const { runtime, calls } = fake('range=40000 40099\nreserved=40000-40099\n');
+    const made = await prepared(runtime);
+    if (!('prepared' in made)) throw new Error(made.problem);
+    expect(made.prepared.env).toMatchObject(portForwardEnv());
+    expect(made.prepared.portForwardUnavailable).toBeUndefined();
+    expect(calls.some((c) => c.includes('DEVAILOOP_PORTS_TARGET=172.20.0.3'))).toBe(true);
+    await made.prepared.release();
+  });
+
+  const lateSocket = (killFails: boolean) => {
+    const calls: string[][] = [];
+    const docker = {
+      exec: async (args: string[]) => {
+        calls.push(args);
+        const socketTest =
+          args.includes('test') && args.includes('-S') && args.includes('/run/devailoop-runtime/ports.sock');
+        if (socketTest) return { code: 1, stdout: '', stderr: '' };
+        if (args.includes(STOP_FORWARDER_SCRIPT))
+          return { code: killFails ? 1 : 0, stdout: '', stderr: killFails ? 'kill: no\n' : '' };
+        const stdout = args.includes(PORT_RANGE_SCRIPT)
+          ? 'range=40000 40099\nreserved=40000-40099\n'
+          : args[0] === 'inspect'
+            ? '172.20.0.3\n'
+            : args[0] === 'exec' && args.includes('sh')
+              ? 'rw,nosuid,nodev'
+              : args[0] === 'exec'
+                ? '1.45'
+                : '';
+        return { code: 0, stdout, stderr: '' };
+      },
+    } as unknown as Docker;
+    let n = 0;
+    const runtime = createContainerRuntime({
+      docker,
+      log: () => undefined,
+      owner: 'vol',
+      dataVolume: 'vol',
+      instance: () => undefined,
+      helperImage: async () => 'sha256:abc',
+      env: () => ({ DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'dind', DEVAILOOP_CONTAINER_RUNTIME_MODE: 'rootless' }),
+      name: (kind) => `devailoop-${kind}-0000000${n++}`,
+      sleep: async () => undefined,
+    });
+    return { runtime, calls };
+  };
+
+  it('stops a forwarder that is late, with tools the image has, and goes on without the forward', async () => {
+    const { runtime, calls } = lateSocket(false);
+    const made = await prepared(runtime);
+    if (!('prepared' in made)) throw new Error(made.problem);
+    expect(calls.some((c) => c.includes(STOP_FORWARDER_SCRIPT))).toBe(true);
+    expect(calls.some((c) => c.includes('pkill'))).toBe(false);
+    expect(made.prepared.portForwardUnavailable).toBe('the forwarder did not make its socket in time');
+    expect(made.prepared.env).not.toHaveProperty('BASH_ENV');
+    await made.prepared.release();
+  });
+
+  it('refuses the runtime when the late forwarder cannot be stopped', async () => {
+    const { runtime } = lateSocket(true);
+    const made = await prepared(runtime);
+    expect('prepared' in made).toBe(false);
+    if ('prepared' in made) return;
+    expect(made.problem).toContain('the late port forwarder could not be stopped');
+  });
+
+  it('starts no forwarder and says what it found when the range is wrong', async () => {
+    const { runtime, calls } = fake('range=32768 60999\n');
+    const made = await prepared(runtime);
+    if (!('prepared' in made)) throw new Error(made.problem);
+    expect(made.prepared.env).not.toHaveProperty('BASH_ENV');
+    expect(made.prepared.env).not.toHaveProperty('TESTCONTAINERS_HOST_OVERRIDE');
+    expect(made.prepared.portForwardUnavailable).toBe("dockerd's port range is 32768-60999, not 40000-40099");
+    expect(calls.some((c) => c.join(' ').includes('port-forwarder'))).toBe(false);
+    await made.prepared.release();
   });
 });

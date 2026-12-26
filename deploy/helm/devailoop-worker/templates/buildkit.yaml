@@ -35,7 +35,9 @@ spec:
       containers:
         - name: buildkitd
           image: {{ $b.image | quote }}
-          args: ["--addr", "tcp://0.0.0.0:1234", "--oci-worker-no-process-sandbox"]
+          # BuildKit prunes its cache (--oci-worker-gc-keepstorage: kept 2000 MB, no free-space rule, at most 75% of the state
+          # volume) before the volume's own limit is reached, which would evict the pod and end the build in progress.
+          args: ["--addr", "tcp://0.0.0.0:1234", "--oci-worker-no-process-sandbox", "--oci-worker-gc-keepstorage", "2000,0,{{ mul (int $b.state.sizeLimitGi) 768 }}"]
           ports:
             - containerPort: 1234
           readinessProbe:
@@ -52,13 +54,21 @@ spec:
           # The limits every build runs under: the counterpart of DEVAILOOP_AGENT_MEMORY / _CPUS. Kubernetes has
           # no process limit for a pod: the kubelet's podPidsLimit has to be set.
           resources:
-            {{- toYaml $b.resources | nindent 12 }}
+            {{- /* The state volume's size is also requested as ephemeral storage, unless resources sets one. */}}
+            {{- $res := deepCopy $b.resources }}
+            {{- $req := default (dict) $res.requests }}
+            {{- if not (hasKey $req "ephemeral-storage") }}
+            {{- $_ := set $req "ephemeral-storage" (printf "%dGi" (int $b.state.sizeLimitGi)) }}
+            {{- end }}
+            {{- $_ := set $res "requests" $req }}
+            {{- toYaml $res | nindent 12 }}
           volumeMounts:
             - name: state
               mountPath: /home/user/.local/share/buildkit
       volumes:
         - name: state
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ printf "%dGi" (int $b.state.sizeLimitGi) }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

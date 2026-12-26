@@ -27,7 +27,7 @@ describe('the runner engine profiles', () => {
   it('gives the same Docker arguments for Claude whether the profile is named or not', () => {
     const args = sessionRunArgs(input);
     expect(sessionRunArgs({ ...input, profile: profileOf('claude-code') })).toEqual(args);
-    expect(args.slice(-2)).toEqual(['claude', '-p']);
+    expect(args.slice(-1)).toEqual(['-p']);
     expect(args).toContain('CLAUDE_CONFIG_DIR=/data/claude-configs/SHOP');
   });
 

@@ -91,7 +91,7 @@ describe('the signing identity', () => {
     const pattern = signingIdentityRegexp('Ac.me', 'dev.ail');
     expect(pattern.startsWith('^')).toBe(true);
     expect(pattern.endsWith('$')).toBe(true);
-    expect(pattern).toContain('(?i:Ac\\.me/dev\\.ail)|(?i:rbfarrugia/devailoop))');
+    expect(pattern).toContain('(?i:Ac\\.me/dev\\.ail)/\\.github');
     const re = regexp('acme');
     const good = `https://github.com/Acme/DevAILoop/${tag}`;
     expect(re.test(good)).toBe(true);
@@ -111,12 +111,11 @@ describe('the signing identity', () => {
     expect(regexp('bytewold', 'fork').test(`https://github.com/bytewold/fork/${tag}`)).toBe(true);
     expect(regexp('bytewold', 'fork').test(`https://github.com/bytewold/devailoop/${tag}`)).toBe(false);
   });
-  it('also accepts the legacy repository rbfarrugia/devailoop, for images signed before the move to bytewold', () => {
+  it('no longer accepts the legacy repository rbfarrugia/devailoop, for any owner', () => {
     const legacy = 'https://github.com/rbfarrugia/devailoop/.github/workflows/images.yml@refs/tags/runner-v0.6.0';
-    expect(regexp('bytewold').test(legacy)).toBe(true);
-    expect(regexp('rbfarrugia').test(legacy)).toBe(true);
-    expect(regexp('bytewold').test(legacy.replace('rbfarrugia', 'rbfarrugia-evil'))).toBe(false);
-    expect(regexp('bytewold').test(legacy.replace('/devailoop/', '/other/'))).toBe(false);
+    expect(regexp('bytewold').test(legacy)).toBe(false);
+    expect(regexp('rbfarrugia').test(legacy)).toBe(true); // a fork's own owner is still its own owner
+    expect(signingIdentityRegexp('bytewold', 'devailoop')).not.toContain('rbfarrugia');
   });
   it('takes the repository from DEVAILOOP_SIGNING_REPOSITORY: unset and empty are the default, a bad name is a problem', () => {
     expect(signingRepositoryOf({})).toEqual({ repository: 'devailoop' });

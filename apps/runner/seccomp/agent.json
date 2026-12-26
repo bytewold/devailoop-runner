@@ -5,7 +5,6 @@
   {
    "architecture": "SCMP_ARCH_X86_64",
    "subArchitectures": [
-    "SCMP_ARCH_X86",
     "SCMP_ARCH_X32"
    ]
   },
@@ -319,8 +318,6 @@
     "signalfd4",
     "sigprocmask",
     "sigreturn",
-    "socket",
-    "socketcall",
     "socketpair",
     "splice",
     "stat",
@@ -389,6 +386,32 @@
     "uretprobe"
    ],
    "action": "SCMP_ACT_ALLOW"
+  },
+  {
+   "names": [
+    "socket"
+   ],
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "value": 40,
+     "op": "SCMP_CMP_NE"
+    }
+   ]
+  },
+  {
+   "names": [
+    "socketcall"
+   ],
+   "action": "SCMP_ACT_ALLOW",
+   "args": [
+    {
+     "index": 0,
+     "value": 1,
+     "op": "SCMP_CMP_NE"
+    }
+   ]
   },
   {
    "names": [

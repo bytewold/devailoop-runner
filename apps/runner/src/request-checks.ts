@@ -12,6 +12,9 @@ import { type EngineProfile, profileOf } from './engines';
 /** Where the worker's data volume is mounted in the worker, and where a session's parts of it are in its container. */
 export const DATA_DIR = '/data';
 
+/** The working directory of a chat that has no working copy. A container gets an empty read-only one of its own, never this directory of the volume, which every Project shares. */
+export const CHAT_DIR = `${DATA_DIR}/${CHAT_WITHOUT_WORKING_COPY_DIR}`;
+
 /**
  * The environment a session may be given. Anything else the worker sends is dropped, so the
  * database address or any other secret of the worker's never reaches a container, whatever it sends.
@@ -44,7 +47,7 @@ export function cwdProblem(cwd: unknown, project: string): string | null {
   if (posix.normalize(cwd) !== cwd || cwd.split('/').includes('..')) {
     return 'the working directory must be written plainly, without "." or ".." parts';
   }
-  if (cwd === `${DATA_DIR}/${CHAT_WITHOUT_WORKING_COPY_DIR}`) return null;
+  if (cwd === CHAT_DIR) return null;
   const check = RELEVANCE_CHECK_PATTERN.exec(cwd);
   if (check) {
     return check[1] === project

@@ -23,9 +23,19 @@ function within(ms, work) {
 }
 
 const { variants, timeoutMs } = await readInput();
-// The container's own isolation (no network, no capabilities, read-only, not root) is the sandbox: Chromium's
-// own needs user namespaces, which the container's system-call filter refuses.
-const browser = await chromium.launch({ args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+// Chromium's own sandbox stays on inside the container's isolation. It needs user namespaces, which the runner's
+// system-call profile allows and the container runtime's default one refuses. Without `chromiumSandbox`, Playwright adds
+// --no-sandbox itself. There is no second try without the sandbox: the variants are then judged from their HTML.
+const browser = await chromium.launch({ chromiumSandbox: true, args: ['--disable-dev-shm-usage'] }).catch((error) => {
+  // The runner passes on the first line only, so the cause has to be in it.
+  const message = String(error?.message ?? error);
+  console.error(
+    /sandboxing failed|No usable sandbox/i.test(message)
+      ? "Chromium's sandbox could not start: the host must allow unprivileged user namespaces, and the container must run with the runner's seccomp profile"
+      : `Chromium could not start: ${message.split('\n')[0]}`,
+  );
+  process.exit(1);
+});
 try {
   for (const [index, variant] of variants.entries()) {
     const context = await browser.newContext({ viewport: VIEWPORT, javaScriptEnabled: false, offline: true });

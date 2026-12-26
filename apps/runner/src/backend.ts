@@ -1,6 +1,7 @@
 import type { EnsureBaseImageInput } from './agent-base';
 import type {
   BuildImageReply,
+  NoticeFrame,
   PageReadingRefusal,
   ContainerRuntimeRefusal,
   ContainerRuntimeRequest,
@@ -21,6 +22,8 @@ export interface RunEvents {
   stderr(chunk: Buffer): void;
   /** It could not be run at all; the message says why. Nothing follows. */
   error(message: string, refusal?: PageReadingRefusal | ContainerRuntimeRefusal): void;
+  /** Informational, during the run: the run goes on. A backend or caller that has no way to tell it leaves it out. */
+  notice?(notice: NoticeFrame): void;
   /** It ended and everything it wrote has been passed on. `outOfMemory` is also told on stderr, by the backend. */
   exit(result: {
     code: number | null;
@@ -29,6 +32,8 @@ export interface RunEvents {
     pageReadingLost?: boolean;
     /** An engine command's: the whole container ended, for memory (`outOfMemory` is then true). */
     containerEnded?: boolean;
+    /** `outOfMemory` with the container far below its own limit: the machine ran out of memory. */
+    machineMemory?: boolean;
   }): void;
 }
 
@@ -66,11 +71,15 @@ export interface CommandSpec {
   script: string;
   allowedDomains: string[];
   denyRead: string[];
+  denyWrite?: string[];
   /** The command runs behind the egress proxy for these sites, with no model endpoint (protocol 8). */
   pageReading?: { sites: string[] };
   /** A container runtime for the command (protocol 8); always with `pageReading`. */
   containerRuntime?: ContainerRuntimeRequest;
 }
+
+/** Whether a request is a Project command (a Test step's) rather than a session. */
+export const isCommandSpec = (spec: SessionSpec | CommandSpec): spec is CommandSpec => 'script' in spec;
 
 export interface EngineExecSpec {
   project: string;
@@ -137,7 +146,7 @@ export interface ContainerBackend {
   startEngineContainer(
     spec: EngineContainerSpec,
     signal: AbortSignal,
-    onEnded: (result: { outOfMemory: boolean }) => void,
+    onEnded: (result: { outOfMemory: boolean; machineMemory?: boolean }) => void,
   ): Promise<EngineContainer | { problem: string } | null>;
   /** Whether the sandbox works in the default image. */
   checkSandbox(): Promise<SandboxCheckReply>;

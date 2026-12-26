@@ -9,6 +9,7 @@ import {
   ensureBaseImageProblem,
 } from '../src/agent-base';
 import { ensureBaseImageInContainer } from '../src/client';
+import { baseBuilderName } from '../src/builder';
 import { removeLeftoverBaseCandidates } from '../src/images';
 import { Frame, encodeFrame } from '../src/protocol';
 import { type Docker, createRunner } from '../src/docker-backend';
@@ -76,12 +77,15 @@ describe('the generated agent-base Dockerfile', () => {
   });
 
   it("holds today's agent-base: the sandbox's packages, the agent user, the sandbox's directory and the display launcher", () => {
-    expect(dockerfile).toMatch(/^FROM node:24-bookworm-slim/);
+    expect(dockerfile).toMatch(/^FROM node:24-bookworm-slim@sha256:[0-9a-f]{64}\n/);
     expect(dockerfile).toContain('git bubblewrap socat ripgrep ca-certificates procps curl python3-minimal');
-    expect(dockerfile).toContain('@anthropic-ai/sandbox-runtime@0.0.82');
+    expect(dockerfile).toContain('npm ci --ignore-scripts --prefix /usr/local/lib/devailoop-tools');
+    expect(dockerfile).toContain('COPY tools /usr/local/lib/devailoop-tools');
     expect(dockerfile).toContain('useradd --uid 1001');
     expect(dockerfile).toContain('/var/lib/devailoop-sandbox');
     expect(dockerfile).toContain('COPY --chmod=755 devailoop-display /usr/local/bin/devailoop-display');
+    expect(dockerfile).toContain('COPY --chmod=755 devailoop-ports /usr/local/bin/devailoop-ports');
+    expect(dockerfile).toContain('COPY --chmod=644 devailoop-ports.sh /usr/local/lib/devailoop-ports.sh');
     expect(dockerfile).toMatch(/USER agent\nCMD \["claude", "--version"\]\n$/);
   });
 
@@ -168,6 +172,25 @@ describe('the runner ensuring devailoop-agent-base', () => {
     await vi.waitFor(() => expect(execs).toContainEqual(['image', 'rm', candidate]));
 
     expect(await ensureBaseImageInContainer(address, VALID, () => {})).toMatchObject({ built: true });
+  });
+
+  it('builds in a builder of its own and stops it, also when the builder cannot be made ready', async () => {
+    const stale = () => ({ code: 0, stdout: 'an-older-recipe\n' });
+    const ok = fakeDocker({ answer: (args) => (isLabelRead(args) ? stale() : undefined) });
+    expect((await ensureBaseImageInContainer(await listen(ok.docker), VALID, () => {})).built).toBe(true);
+    const base = baseBuilderName('devailoop_worker-data');
+    expect(ok.spawned[0]!.args[ok.spawned[0]!.args.indexOf('--builder') + 1]).toBe(base);
+    expect(ok.execs).toContainEqual(['buildx', 'stop', base]);
+
+    // The limits cannot be set, after the builder was started: it is stopped, not left running unlimited.
+    const broken = fakeDocker({
+      answer: (args) =>
+        isLabelRead(args) ? stale() : args[0] === 'update' ? { code: 1, stderr: 'no such container' } : undefined,
+    });
+    const reply = await ensureBaseImageInContainer(await listen(broken.docker), VALID, () => {});
+    expect(reply.built).toBe(false);
+    expect(broken.spawned).toHaveLength(0);
+    expect(broken.execs).toContainEqual(['buildx', 'stop', base]);
   });
 
   it('builds a candidate from its own recipe, checks the sandbox in it, then tags it and removes the old base', async () => {

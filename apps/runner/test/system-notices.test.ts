@@ -256,6 +256,9 @@ describe('the committed texts and the Dockerfiles', () => {
         '!notices',
         '!screenshot/shoot.mjs',
         '!screenshot/licences',
+        '!screenshot/retry.mjs',
+        '!screenshot/package.json',
+        '!screenshot/package-lock.json',
       ]);
       expect(screenshot).not.toMatch(/^COPY .* \.\s/m);
     },

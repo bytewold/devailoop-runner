@@ -1,0 +1,9 @@
+{
+  "name": "devailoop-screenshot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The browser library of the screenshot image, installed with npm ci",
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

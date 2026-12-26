@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import type { AddressInfo, Server } from 'node:net';
+import { type AddressInfo, type Server, createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ContainerProcess,
@@ -8,6 +8,8 @@ import {
   checkSandboxInContainer,
   runCommandInContainer,
 } from '../src/client';
+import { WORKING_COPY_CHAIN_SCRIPT } from '../src/container-runtime';
+import { Frame, encodeFrame } from '../src/protocol';
 import { type Docker, createRunner, removeLeftoverContainers } from '../src/docker-backend';
 
 /** Stands in for Claude Code in its container: echoes each line of stdin in capitals, then exits 7. */
@@ -96,11 +98,32 @@ describe('a session through the runner', () => {
 
     // Only Claude Code's arguments go on, after the image; the worker's database address does not.
     const args = spawned[0]!.args;
-    expect(args.slice(-3)).toEqual(['claude', '--output-format', 'stream-json']);
+    expect(args.slice(-2)).toEqual(['--output-format', 'stream-json']);
     // HOME is the runner's to set, to the Project's own home.
     expect(spawned[0]!.env).toEqual({ ANTHROPIC_API_KEY: 'sk-ant-x' });
     expect(args).toContain('HOME=/data/projects/SHOP/home');
     expect(args.join(' ')).not.toContain('postgres://secret');
+  });
+
+  it('passes on a notice of the runner, and drops one it cannot read', async () => {
+    server = createServer((socket) => {
+      socket.on('data', () => {
+        socket.write(encodeFrame(Frame.notice, 'not json'));
+        socket.write(
+          encodeFrame(
+            Frame.notice,
+            JSON.stringify({ kind: 'docker-hub-mirror-unavailable', reason: 'it did not start' }),
+          ),
+        );
+        socket.end(encodeFrame(Frame.exit, JSON.stringify({ code: 0, signal: null })));
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = `127.0.0.1:${(server!.address() as AddressInfo).port}`;
+    const notices: unknown[] = [];
+    const process = new ContainerProcess(address, spawnOptions(), undefined, SHOP, (notice) => notices.push(notice));
+    expect(await exited(process)).toEqual([0, null]);
+    expect(notices).toEqual([{ kind: 'docker-hub-mirror-unavailable', reason: 'it did not start' }]);
   });
 
   it('serves a request that names the claude-code engine, and refuses an unknown one', async () => {
@@ -110,7 +133,7 @@ describe('a session through the runner', () => {
     const exit = exited(served);
     served.stdin.end();
     expect(await exit).toEqual([7, null]);
-    expect(spawned[0]!.args.slice(-3)).toEqual(['claude', '--output-format', 'stream-json']);
+    expect(spawned[0]!.args.slice(-2)).toEqual(['--output-format', 'stream-json']);
 
     const refused = new ContainerProcess(address, spawnOptions(), undefined, { ...SHOP, engine: 'other' });
     const failure = new Promise<Error>((resolve) => refused.once('error', resolve));
@@ -135,6 +158,13 @@ describe('a session through the runner', () => {
     expect(
       await refusedWith({ containerRuntime: { kind: 'dagger' }, pageReading: { sites: ['example.com'] } }),
     ).toContain('containerRuntime: the only kind is "docker-api"');
+    expect(
+      await refusedWith({
+        cwd: '/data/chat-without-working-copy',
+        containerRuntime: { kind: 'docker-api' },
+        pageReading: { sites: ['example.com'] },
+      }),
+    ).toContain('containerRuntime is not for a chat without a working copy');
     expect(spawned).toHaveLength(0);
   });
 
@@ -198,7 +228,7 @@ describe('a session through the runner', () => {
     const exit = exited(process);
     process.stdin.end();
     await exit;
-    expect(spawned[0]!.args.slice(-2)).toEqual(['claude', '-p']);
+    expect(spawned[0]!.args.slice(-1)).toEqual(['-p']);
   });
 
   it('says so on stderr, and removes the container, when it ran out of memory', async () => {
@@ -215,6 +245,41 @@ describe('a session through the runner', () => {
     const name = spawned[0]!.args[spawned[0]!.args.indexOf('--name') + 1]!;
     expect(execs).toContainEqual(['container', 'inspect', '--format', '{{.State.OOMKilled}}', name]);
     expect(execs).toContainEqual(['rm', '--force', name]);
+  });
+
+  const GIB = 1024 ** 3;
+  const killedAfterASecond = 'setTimeout(() => process.exit(137), 1600)';
+
+  it('says the machine ran out of memory, not the limit, when the session was killed far below its limit', async () => {
+    const { docker } = fakeDocker(killedAfterASecond, {
+      container: { code: 0, stdout: 'true\n' },
+      exec: { code: 0, stdout: `${GIB}\n${3 * GIB}\n` },
+    });
+    const address = await listen(docker);
+    let stderr = '';
+    const process = new ContainerProcess(address, spawnOptions(), (text) => (stderr += text), SHOP);
+    const exit = exited(process);
+    process.stdin.end();
+    expect(await exit).toEqual([137, null]);
+    expect(process.outOfMemory).toEqual({ limit: '3g', backend: 'docker', cause: 'machine' });
+    expect(stderr).toContain("worker's machine ran out of memory");
+    expect(stderr).toContain('Lower Max active build Runs');
+    expect(stderr).not.toContain('raises the limit');
+  });
+
+  it('still says the limit when the session had nearly reached it', async () => {
+    const { docker } = fakeDocker(killedAfterASecond, {
+      container: { code: 0, stdout: 'true\n' },
+      exec: { code: 0, stdout: `${Math.floor(2.9 * GIB)}\n${3 * GIB}\n` },
+    });
+    const address = await listen(docker);
+    let stderr = '';
+    const process = new ContainerProcess(address, spawnOptions(), (text) => (stderr += text), SHOP);
+    const exit = exited(process);
+    process.stdin.end();
+    await exit;
+    expect(process.outOfMemory).toEqual({ limit: '3g', backend: 'docker' });
+    expect(stderr).toContain('raises the limit');
   });
 
   it('says nothing about memory, and still removes the container, when it ended otherwise', async () => {
@@ -279,6 +344,45 @@ describe('a session through the runner', () => {
     expect(spawned).toHaveLength(0);
   });
 
+  it('checks the chain of the working directory first for a review, and starts nothing when it is refused', async () => {
+    const line = 'The working copy was not used: `/data/projects/SHOP/working-copies` is a symbolic link (to `../..`).';
+    const run = async (answer: { code: number; stderr?: string }) => {
+      const { docker, spawned, execs } = fakeDocker(ECHO, { run: answer });
+      server = createRunner({
+        docker,
+        image: 'devailoop-agent-base',
+        egressProxyImage: 'runner:1',
+        dataVolume: 'devailoop_worker-data',
+        log: () => {},
+      });
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+      const address = `127.0.0.1:${(server!.address() as AddressInfo).port}`;
+      await bindInstanceInContainer(address, 'test-instance-0001');
+      const process = new ContainerProcess(address, spawnOptions(), undefined, { ...SHOP, readOnly: true });
+      const errors: Error[] = [];
+      process.on('error', (error) => errors.push(error));
+      process.stdin.end();
+      await exited(process);
+      server.close();
+      return { errors, spawned, execs };
+    };
+    const refused = await run({ code: 3, stderr: `${line}\n` });
+    expect(refused.errors[0]?.message).toContain(line);
+    expect(refused.spawned).toHaveLength(0);
+    const checks = refused.execs.filter((a) => a.includes(WORKING_COPY_CHAIN_SCRIPT));
+    expect(checks).toHaveLength(1);
+    expect(checks[0]).toContain('runner:1');
+    // A check that cannot be run refuses too.
+    const broken = await run({ code: 125, stderr: 'docker: error\n' });
+    expect(broken.errors[0]?.message).toContain('could not be checked');
+    expect(broken.spawned).toHaveLength(0);
+    // Passed, the review starts, with its working directory mounted read-only.
+    const passed = await run({ code: 0 });
+    expect(passed.errors).toEqual([]);
+    expect(passed.spawned).toHaveLength(1);
+    expect(passed.spawned[0]!.args.join(' ')).toContain('working-copies/SHOP-1,volume-subpath');
+  });
+
   it("refuses another Project's working copy, starting nothing", async () => {
     const { docker, spawned } = fakeDocker(ECHO);
     const process = new ContainerProcess(
@@ -304,7 +408,10 @@ describe('a session through the runner', () => {
     expect(args.filter((arg, i) => args[i - 1] === '--mount')).toEqual([
       'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
       'type=volume,source=devailoop_worker-data,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
-      'type=volume,source=devailoop_worker-data,target=/data/projects/SHOP,volume-subpath=projects/SHOP,volume-nocopy',
+      'type=volume,source=devailoop_worker-data,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
+      'type=volume,source=devailoop_worker-data,target=/data/projects/SHOP/transfer,volume-subpath=projects/SHOP/transfer,volume-nocopy,readonly',
+      'type=tmpfs,target=/data/projects/SHOP/working-copies,tmpfs-size=1m,tmpfs-mode=0555,readonly',
+      'type=volume,source=devailoop_worker-data,target=/data/projects/SHOP/working-copies/SHOP-1,volume-subpath=projects/SHOP/working-copies/SHOP-1,volume-nocopy',
     ]);
   });
 

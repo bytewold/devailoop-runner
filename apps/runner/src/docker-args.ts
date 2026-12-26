@@ -1,8 +1,24 @@
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROJECTS_DIR, agentHomeOf, claudeConfigOf, projectDirOf } from '@devailoop/runner-shared';
+import {
+  HOME_DIR,
+  PROJECTS_DIR,
+  TRANSFER_DIR,
+  WORKING_COPIES_DIR,
+  agentHomeOf,
+  homeDenyWrite,
+  claudeConfigOf,
+  projectDirOf,
+} from '@devailoop/runner-shared';
 import { type EngineProfile, profileOf } from './engines';
-import { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
+import {
+  CHAT_DIR,
+  DATA_DIR,
+  allowedEnv,
+  commandListsProblem,
+  cwdProblem,
+  localLlmCheckProblem,
+} from './request-checks';
 
 export { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem };
 import { CONTAINER_RUNTIME_SOCKET_DIR, OLLAMA_PS_MARKER, containerRuntimeSandboxNetwork } from './protocol';
@@ -80,6 +96,14 @@ export const DEFAULT_CONTAINER_SETTINGS: AgentContainerSettings = {
 /** The seccomp profile shipped with the runner: Docker's default plus the calls bubblewrap needs. */
 export const SECCOMP_PROFILE = fileURLToPath(new URL('../seccomp/agent.json', import.meta.url));
 
+/** The `docker run` options of the runner's system-call filter and AppArmor profile, for what makes namespaces of its own. */
+export const profileOptions = (limits: Pick<AgentContainerSettings, 'seccomp' | 'apparmor'>): string[] => [
+  '--security-opt',
+  `seccomp=${limits.seccomp === 'unconfined' ? 'unconfined' : SECCOMP_PROFILE}`,
+  '--security-opt',
+  `apparmor=${limits.apparmor}`,
+];
+
 /** Reads the container settings from the runner's environment, or says which variable is wrong. */
 export function agentContainerSettings(
   env: Record<string, string | undefined>,
@@ -130,6 +154,9 @@ export function agentContainerSettings(
   return { settings };
 }
 
+/** The user of the Agent's image (`useradd --uid 1001 agent`); given by number, as the image's own user names are not trusted. */
+export const AGENT_UID = 1001;
+
 /** What every Agent container is started with, whatever the image says. */
 function fixedOptions(
   owner: string,
@@ -137,17 +164,15 @@ function fixedOptions(
   limits: AgentContainerSettings = DEFAULT_CONTAINER_SETTINGS,
 ): string[] {
   return [
-    // The Agent runs as an ordinary user, never root, even if the image's last USER is root.
+    // The Agent runs as an ordinary user, never root, even if the image's last USER is root. By number:
+    // Docker resolves a name in the image's own /etc/passwd, which an Environment can rewrite to uid 0.
     '--user',
-    'agent',
+    `${AGENT_UID}:${AGENT_UID}`,
     // The Agent's sandbox has to create namespaces, which Docker's default system-call filter forbids:
     // the runner's profile is that filter with the calls bubblewrap needs added. The Agent runs as an
     // ordinary user, so it needs none of Docker's default capabilities, and gets no new privileges.
-    '--security-opt',
-    `seccomp=${limits.seccomp === 'unconfined' ? 'unconfined' : SECCOMP_PROFILE}`,
     // The sandbox also makes its own mounts, which Docker's AppArmor profile refuses (see `apparmor`).
-    '--security-opt',
-    `apparmor=${limits.apparmor}`,
+    ...profileOptions(limits),
     // And mounts a fresh /proc for its own process namespace, which the kernel refuses inside a user
     // namespace while Docker's masks cover parts of the container's /proc (/proc/kcore, /proc/acpi...).
     // Unmasked, those are still closed to the Agent: it is an ordinary user with no capabilities.
@@ -185,17 +210,50 @@ function fixedOptions(
   ];
 }
 
+/** The Project's Agent home as a part of the data volume, which every session of the Project mounts read-write. */
+export const homePartOf = (project: string): string => `${PROJECTS_DIR}/${project}/${HOME_DIR}`;
+
+/**
+ * What a session sees of its Project's directory (DAIL-2764), as paths below the data directory, parent before child: the
+ * Agent home read-write, `transfer` (what the worker leaves for the session to read) and `working-copies` read-only, and the
+ * session's own working copy over `working-copies` (read-write, or read-only for a review). A mount point cannot be renamed, and
+ * `working-copies` allows no other change, so no session container can rename, remove or replace an entry of it (a link put in
+ * its place would be followed by a later subPath mount of the working copy). Nothing else of the Project's directory is
+ * mounted: not `staging`, where the worker makes a new working copy. Pnpm's store is in the home, a mount of its own apart from
+ * the working copy, which under `srt` (it binds the two separately) it always was, so installs copy and nothing is lost.
+ * `cwd` must be a Ticket's working copy or a folder in it; any other place in the Project's directory is refused, never given
+ * the Project's directory whole. Null for a `cwd` outside the Project's directory.
+ */
+export function projectParts(
+  project: string,
+  cwd: string,
+  readOnly: boolean,
+): { path: string; readOnly: boolean; empty?: true }[] | null {
+  const dir = projectDirOf(DATA_DIR, project);
+  if (cwd !== dir && !cwd.startsWith(`${dir}/`)) return null;
+  const rel = cwd.slice(dir.length + 1).split('/');
+  if (rel[0] !== WORKING_COPIES_DIR || !rel[1] || rel.some((part) => part === '' || part === '.' || part === '..'))
+    throw new Error(
+      `The working directory ${cwd} is not in a Ticket's working copy of ${project}, so it is not mounted.`,
+    );
+  const below = (path: string) => `${PROJECTS_DIR}/${project}/${path}`;
+  return [
+    { path: homePartOf(project), readOnly: false },
+    { path: below(TRANSFER_DIR), readOnly: true },
+    // An empty directory, never the volume's `working-copies`: the session sees no other Ticket's working copy (DAIL-2776).
+    { path: below(WORKING_COPIES_DIR), readOnly: true, empty: true },
+    { path: below(`${WORKING_COPIES_DIR}/${rel[1]}`), readOnly },
+  ];
+}
+
 /**
  * What a session sees of the data volume: an empty, read-only tmpfs over all of it, and on it
  * only the Project's own Claude Code directory (its transcripts, which the sandbox closes to the
- * Agent's commands) and the Project's own directory, each a directory of the volume that must
- * exist. The Project's directory holds its Agent home and its working copies, so one mount holds
- * the pnpm store and the session's working directory, which lets pnpm hard-link (links do not cross
- * mounts). Its sandbox lets the session write only in the home and its own working copy. No other Project's transcripts,
- * home or working copy, no mirror, nothing else. Each is at the same path as in the worker: session resume depends on
- * stable paths. HOME and CLAUDE_CONFIG_DIR are set to the Project's own here, so the worker
- * cannot choose others. With `readOnly` (a code review) the working directory is mounted read-only
- * over the Project's mount, as a second layer under the sandbox's own `denyWrite`; the home stays writable.
+ * Agent's commands) and the Project's own parts (`projectParts`). Its sandbox lets the session write only in the
+ * home and its own working copy. No other Project's transcripts, home or working copy, no mirror, nothing else. Each is at
+ * the same path as in the worker: session resume depends on stable paths. HOME and CLAUDE_CONFIG_DIR are set to the
+ * Project's own here, so the worker cannot choose others. With `readOnly` (a code review) the working copy is read-only, as a
+ * second layer under the sandbox's own `denyWrite`; the home stays writable.
  */
 function sessionDataOptions(
   dataVolume: string,
@@ -208,15 +266,23 @@ function sessionDataOptions(
     '--mount',
     `type=volume,source=${dataVolume},target=${DATA_DIR}/${path},volume-subpath=${path},volume-nocopy${ro ? ',readonly' : ''}`,
   ];
-  const inProjectDir = cwd.startsWith(`${projectDirOf(DATA_DIR, project)}/`);
+  const parts = cwd === CHAT_DIR ? null : projectParts(project, cwd, readOnly);
   return [
     '--mount',
     `type=tmpfs,target=${DATA_DIR},tmpfs-size=1m,tmpfs-mode=0555`,
     ...part(`${profile.configDir}/${project}`),
-    ...part(`${PROJECTS_DIR}/${project}`),
-    // A working copy is inside the Project's directory; only the empty directory of a chat without one is a mount of its own.
-    // Read-only, a working copy is a mount of its own too, over the Project's.
-    ...(inProjectDir && !readOnly ? [] : part(cwd.slice(DATA_DIR.length + 1), readOnly)),
+    // A chat or a relevance check has no working copy of the Project's, but HOME is its home: that, and no more of the Project's directory.
+    ...(parts ? [] : part(homePartOf(project))),
+    // A chat without a working copy gets an empty read-only directory of its own, never the volume's, which every Project shares.
+    ...(cwd === CHAT_DIR
+      ? ['--mount', `type=tmpfs,target=${CHAT_DIR},tmpfs-size=1m,tmpfs-mode=0555,readonly`]
+      : parts
+        ? parts.flatMap((p) =>
+            p.empty
+              ? ['--mount', `type=tmpfs,target=${DATA_DIR}/${p.path},tmpfs-size=1m,tmpfs-mode=0555,readonly`]
+              : part(p.path, p.readOnly),
+          )
+        : part(cwd.slice(DATA_DIR.length + 1), readOnly)),
     '--env',
     `HOME=${agentHomeOf(DATA_DIR, project)}`,
     '--env',
@@ -287,8 +353,10 @@ export function sessionRunArgs(input: {
     '--workdir',
     input.cwd,
     ...envOptions(input.env),
-    input.image,
+    // Explicit, so that the image's ENTRYPOINT cannot wrap the session.
+    '--entrypoint',
     (input.profile ?? profileOf()).program,
+    input.image,
     ...input.args,
   ];
 }
@@ -296,8 +364,11 @@ export function sessionRunArgs(input: {
 /**
  * What a `command` request is run with: the settings file for `srt` (Claude Code's sandbox as a
  * program) arrives as $1 and the script as $2, so neither is ever part of the shell text.
+ * `srt` gives the script `TMPDIR=/tmp/claude` and lets it write there, but only if the directory exists, and does not make it:
+ * without it, anything that needs a temporary file fails. It is in the container's own /tmp.
  */
-export const COMMAND_WRAPPER = 'f="$(mktemp)" && printf "%s" "$1" > "$f" && exec srt --settings "$f" bash -c "$2"';
+export const COMMAND_WRAPPER =
+  'mkdir -p /tmp/claude; f="$(mktemp)" && printf "%s" "$1" > "$f" && exec srt --settings "$f" bash -c "$2"';
 
 /** The `srt` settings for a command: the same inputs as a session's sandbox gets. */
 export function commandSandboxSettings(input: {
@@ -305,7 +376,7 @@ export function commandSandboxSettings(input: {
   cwd: string;
   allowedDomains: string[];
   denyRead: string[];
-  /** Only for `engine-exec`: paths that may not be changed inside what is writable. */
+  /** Paths that may not be changed inside what is writable, besides the home's protected paths every request gets. */
   denyWrite?: string[];
   /** Only for `engine-exec`: nothing may be changed. */
   readOnly?: boolean;
@@ -320,8 +391,18 @@ export function commandSandboxSettings(input: {
     input.allowedDomains,
     {
       denyRead: [claudeConfigOf(DATA_DIR, input.project), ...input.denyRead],
-      allowWrite: input.readOnly ? [] : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied ? [] : [input.cwd])],
-      denyWrite: input.denyWrite ?? [],
+      allowWrite: input.readOnly
+        ? []
+        : [agentHomeOf(DATA_DIR, input.project), ...(cwdDenied || input.cwd === CHAT_DIR ? [] : [input.cwd])],
+      // Every request gets the home's protected paths, so that it does not depend on the worker, git included.
+      // The working copy's are the worker's to send (`denyWrite`) for the Test command: a repository may track
+      // them, and git must be able to change them. Nothing where nothing is writable.
+      denyWrite: [
+        ...new Set([
+          ...(input.denyWrite ?? []),
+          ...(input.readOnly ? [] : homeDenyWrite(agentHomeOf(DATA_DIR, input.project))),
+        ]),
+      ],
       // Only for `engine-exec` (`readOnly` is set): the worker hides the whole data directory, and
       // `srt` puts an empty directory over it, so what the session may read is given back, read-only ones too.
       // The worker's own `allowRead` is never used.
@@ -362,6 +443,8 @@ export function commandRunArgs(input: {
   script: string;
   allowedDomains: string[];
   denyRead: string[];
+  /** Paths the command may not change besides the home's protected ones (the Test command's working copy entries). */
+  denyWrite?: string[];
   /** A command behind the egress proxy (protocol 8): the network it runs on, and the variables that name the proxy and the sidecar (by name only). */
   pageReading?: PageReadingNetwork;
   env?: Record<string, string>;
@@ -473,6 +556,8 @@ export function engineExecKillArgs(name: string, pidFile: string): string[] {
  * hosts refuse although the plain `bwrap` above passes. What `srt` said, cut to 4000 bytes, goes to stderr.
  */
 export const SANDBOX_CHECK_SCRIPT = [
+  `[ "$(id -u)" = ${AGENT_UID} ] || { echo "the Agent's container does not run as uid ${AGENT_UID}" >&2; exit 7; }`,
+  '[ ! -w /proc/sys/kernel/core_pattern ] || { echo "/proc/sys/kernel/core_pattern is writable to the Agent" >&2; exit 8; }',
   'socat -V >/dev/null 2>&1 || { echo "socat, which the sandbox needs, is not usable" >&2; exit 3; }',
   'bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net --unshare-pid true || exit 4',
   `test -d ${SANDBOX_TMPDIR} && test -w ${SANDBOX_TMPDIR} || { echo "the Agent's image must create ${SANDBOX_TMPDIR}, owned by agent; build it on devailoop-agent-base" >&2; exit 5; }`,
@@ -693,16 +778,17 @@ export function egressProxyRunArgs(input: {
   image: string;
   owner: string;
   instance?: string;
-  /** The session has a container runtime: its proxy gets the memory of one that relays image pulls. */
+  /** The proxy is the container runtime's: it gets the memory of one that relays image pulls. */
   containerRuntime?: boolean;
+  /** Whether `host.docker.internal` resolves in it (for a Local LLM); off for a proxy that has no model endpoint. Default on. */
+  hostGateway?: boolean;
 }): string[] {
   const memoryMib = input.containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB;
   return [
     'run',
     ...egressContainerOptions({ ...input, memoryMib }),
-    '--add-host',
-    'host.docker.internal:host-gateway',
-    ...Object.keys(egressProxyEnv({ session: '', sites: [] })).flatMap((name) => ['--env', name]),
+    ...(input.hostGateway === false ? [] : ['--add-host', 'host.docker.internal:host-gateway']),
+    ...Object.keys(egressProxyEnv({ session: '', sites: [], model: undefined })).flatMap((name) => ['--env', name]),
     '--entrypoint',
     'node',
     input.image,
@@ -714,11 +800,14 @@ export function egressProxyRunArgs(input: {
 const modelSetting = (model: { host: string; port: number } | undefined) =>
   model ? `${model.host}:${model.port}` : '';
 
-/** The proxy's settings: session, site list and model endpoint (empty when there is none). */
+/**
+ * The proxy's settings: session, site list and model endpoint (empty when there is none). The model is a required argument,
+ * so that the proxy of a container runtime's network, which must have none, is never given one by default.
+ */
 export const egressProxyEnv = (input: {
   session: string;
   sites: string[];
-  model?: { host: string; port: number };
+  model: { host: string; port: number } | undefined;
 }): Record<string, string> => ({
   DEVAILOOP_EGRESS_SESSION: input.session,
   DEVAILOOP_EGRESS_SITES: JSON.stringify(input.sites),
@@ -734,6 +823,10 @@ export function egressProbeRunArgs(input: {
   owner: string;
   instance?: string;
   model?: { host: string; port: number };
+  /** Direct addresses (`host:port`) that must not be reachable from the container. */
+  forbidden?: string[];
+  /** Targets the proxy must refuse a tunnel to: `DEVAILOOP_EGRESS_REFUSED` is set by the runner only, it is not an operator setting. */
+  refused?: { host: string; port: number }[];
 }): string[] {
   const options = egressContainerOptions({ ...input, network: input.net.network });
   // The network is the session's own options, not a copy of them.
@@ -747,6 +840,10 @@ export function egressProbeRunArgs(input: {
     `DEVAILOOP_EGRESS_PROXY=${input.net.proxy}`,
     '--env',
     `DEVAILOOP_EGRESS_MODEL=${modelSetting(input.model)}`,
+    ...(input.forbidden?.length ? ['--env', `DEVAILOOP_EGRESS_FORBIDDEN=${input.forbidden.join(',')}`] : []),
+    ...(input.refused?.length
+      ? ['--env', `DEVAILOOP_EGRESS_REFUSED=${input.refused.map(modelSetting).join(',')}`]
+      : []),
     '--entrypoint',
     'node',
     input.image,

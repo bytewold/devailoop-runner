@@ -6,6 +6,7 @@ import {
   signingIdentityRegexp,
   signingRepositoryOf,
 } from './self-update';
+import { type AgentContainerSettings, DEFAULT_CONTAINER_SETTINGS, profileOptions } from './docker-args';
 import type { ScreenshotReply } from './protocol';
 
 /** The most variants one request may carry: what the brainstorm chat shows (DESIGN_VARIANT_FENCE, 4). */
@@ -67,8 +68,13 @@ export const screenshotRunLimitMs = (variants: number) => STARTUP_ALLOWANCE_MS +
 /**
  * The `docker run` arguments of one screenshot container: no network, no capabilities, a read-only root with a
  * small scratch area, not root, and limits on memory and processes. The HTML comes on stdin, never as an argument.
+ * The seccomp and AppArmor profiles are the Agent's: Chromium's own sandbox makes user namespaces, which Docker's refuse.
  */
-export function screenshotRunArgs(image: string, name: string): string[] {
+export function screenshotRunArgs(
+  image: string,
+  name: string,
+  limits: Pick<AgentContainerSettings, 'seccomp' | 'apparmor'> = DEFAULT_CONTAINER_SETTINGS,
+): string[] {
   return [
     'run',
     '--rm',
@@ -81,6 +87,7 @@ export function screenshotRunArgs(image: string, name: string): string[] {
     'ALL',
     '--security-opt',
     'no-new-privileges',
+    ...profileOptions(limits),
     '--read-only',
     '--tmpfs',
     '/tmp:rw,nosuid,nodev,size=256m',

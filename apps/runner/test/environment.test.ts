@@ -3,9 +3,11 @@ import { createHash } from 'node:crypto';
 import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContainerProcess, bindInstanceInContainer, buildImageInContainer } from '../src/client';
+import { baseBuilderName, projectBuilderName } from '../src/builder';
 import { DEFAULT_BUILDKIT_IMAGE } from '../src/docker-args';
 import { type Docker, type RunnerOptions, createRunner } from '../src/docker-backend';
 
+const PROJECT_7 = projectBuilderName('devailoop_worker-data', 7);
 const DOCKERFILE = 'FROM devailoop-agent-base\nUSER root\nRUN apt-get install -y unzip\nUSER agent\n';
 
 /** Stands in for `docker build`: says what it read on stdin, then exits with the given code. */
@@ -130,7 +132,7 @@ describe("building a Project's Environment", () => {
       'buildx',
       'build',
       '--builder',
-      'devailoop-devailoop_worker-data',
+      PROJECT_7,
       '--load',
       '--progress=plain',
       '--build-context',
@@ -160,7 +162,7 @@ describe("building a Project's Environment", () => {
 
     // The builder is looked at before the build, and its container is limited as a session's is.
     const prepared = execs.findIndex((args) => args[0] === 'buildx' && args[2] === '--bootstrap');
-    expect(execs[prepared]).toEqual(['buildx', 'inspect', '--bootstrap', 'devailoop-devailoop_worker-data']);
+    expect(execs[prepared]).toEqual(['buildx', 'inspect', '--bootstrap', PROJECT_7]);
     expect(execs[execs.findIndex((args) => args[0] === 'update')]).toEqual([
       'update',
       '--memory',
@@ -171,8 +173,41 @@ describe("building a Project's Environment", () => {
       '4096',
       '--cpu-shares',
       '512',
-      'buildx_buildkit_devailoop-devailoop_worker-data0',
+      `buildx_buildkit_${PROJECT_7}0`,
     ]);
+  });
+
+  it('builds each Project in a builder of its own, one at a time, and stops it when its build is over', async () => {
+    const { docker, spawned, execs } = fakeDocker();
+    const address = await listen(docker);
+    const [a, b] = await Promise.all([
+      buildImageInContainer(address, { projectId: 7, dockerfile: DOCKERFILE }, () => {}),
+      buildImageInContainer(address, { projectId: 8, dockerfile: DOCKERFILE }, () => {}),
+    ]);
+    expect([a.built, b.built]).toEqual([true, true]);
+    const builders = spawned.map((s) => s.args[s.args.indexOf('--builder') + 1]);
+    expect(builders).toEqual([PROJECT_7, projectBuilderName('devailoop_worker-data', 8)]);
+    expect(builders).not.toContain(baseBuilderName('devailoop_worker-data'));
+    // Each is stopped (its state is kept) before the next Project's builder is made ready.
+    const stops = execs.flatMap((args, i) =>
+      args[0] === 'buildx' && args[1] === 'stop' ? [{ name: args[2], i }] : [],
+    );
+    expect(stops.map((stop) => stop.name)).toEqual(builders);
+    const prepared8 = execs.findIndex((args) => args[2] === '--bootstrap' && args[3] === builders[1]);
+    expect(stops[0]!.i).toBeLessThan(prepared8);
+  });
+
+  it("says that it prepares the Project's builder, and stops it when the build fails too", async () => {
+    const { docker, execs } = fakeDocker({ buildCode: 1 });
+    let log = '';
+    const reply = await buildImageInContainer(
+      await listen(docker),
+      { projectId: 7, dockerfile: DOCKERFILE },
+      (text) => (log += text),
+    );
+    expect(reply.built).toBe(false);
+    expect(log).toContain("Preparing this Project's builder...");
+    expect(execs).toContainEqual(['buildx', 'stop', PROJECT_7]);
   });
 
   it('makes the builder when there is none, and builds nothing unlimited when it cannot', async () => {
@@ -193,12 +228,16 @@ describe("building a Project's Environment", () => {
       'buildx',
       'create',
       '--name',
-      'devailoop-devailoop_worker-data',
+      PROJECT_7,
       '--driver',
       'docker-container',
       '--driver-opt',
       `image=${DEFAULT_BUILDKIT_IMAGE}`,
+      '--buildkitd-flags',
+      '--oci-worker-gc-keepstorage 2000,0,10000',
     ]);
+    // buildx's default flags, which allow network.host, are replaced; no build says --allow.
+    expect(execs.flat().some((arg) => arg.includes('entitlement') || arg === '--allow')).toBe(false);
     expect(spawned).toHaveLength(1);
 
     const broken = fakeDocker({
@@ -230,7 +269,7 @@ describe("building a Project's Environment", () => {
     );
     expect(reply.built).toBe(true);
     const removed = execs.findIndex((args) => args[0] === 'buildx' && args[1] === 'rm' && args[2] === '--keep-state');
-    expect(execs[removed]).toEqual(['buildx', 'rm', '--keep-state', 'devailoop-devailoop_worker-data']);
+    expect(execs[removed]).toEqual(['buildx', 'rm', '--keep-state', PROJECT_7]);
     expect(execs.findIndex((args) => args[1] === 'create')).toBeGreaterThan(removed);
     expect(execs.filter((args) => args[2] === '--bootstrap')).toHaveLength(2);
 
@@ -423,7 +462,7 @@ describe("a session's image", () => {
     await new Promise((resolve) => process.once('exit', resolve));
     if (error) return { refused: error.message };
     const args = spawned[0]!.args;
-    return { image: args[args.indexOf('claude') - 1], out };
+    return { image: args[args.indexOf('claude') + 1], out };
   }
 
   it("runs in the runner's own image when the Project has none", async () => {

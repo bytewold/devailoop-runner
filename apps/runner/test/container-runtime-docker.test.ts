@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { CommandSpec, RunEvents, RunningContainer, SessionSpec } from '../src/backend';
-import { cacheVolumeName, createContainerRuntime, removeLeftoverRuntimeVolumes } from '../src/container-runtime';
+import {
+  CLEAR_CACHE_SCRIPT,
+  cacheVolumeName,
+  createContainerRuntime,
+  removeLeftoverRuntimeVolumes,
+} from '../src/container-runtime';
+import type { Docker } from '../src/docker-cli';
 import { OWNER_LABEL, SESSION_LABEL, envOptions, runtimeSocketOptions } from '../src/docker-args';
 import { realDocker, removeLeftoverContainers } from '../src/docker-backend';
 import { profileOf } from '../src/engines';
@@ -123,6 +129,8 @@ const seen = (stdout: string) =>
 function makeRunner(
   env: Record<string, string | undefined> = {},
   print: (line: string) => void = (line) => process.stdout.write(`${line}\n`),
+  /** What the container runtime's own `docker` calls go through (the page-reading runner's stay real). */
+  runtimeDocker: Docker = realDocker,
 ) {
   // Kept too, so that a failed wait can show what the runner said while its session ran.
   const logged: string[] = [];
@@ -139,7 +147,7 @@ function makeRunner(
   });
   const name = (kind: string) => `devailoop-crt-test-${process.pid}-${kind}-${++counter}`;
   const runtime = createContainerRuntime({
-    docker: realDocker,
+    docker: runtimeDocker,
     log,
     owner,
     dataVolume,
@@ -204,6 +212,8 @@ function makeRunner(
         sites?: string[];
         /** Starts a command (the Test step, a merge check) instead of a session. */
         command?: boolean;
+        /** The working directory, when it is not the Project's one working copy. */
+        cwd?: string;
       } = {},
     ): Started {
       const id = `t${++counter}`;
@@ -213,7 +223,7 @@ function makeRunner(
       const project = options.project ?? 'SHOP';
       const shared = {
         project,
-        cwd: project === 'SHOP' ? SHOP : OTHER,
+        cwd: options.cwd ?? (project === 'SHOP' ? SHOP : OTHER),
         pageReading: { sites: options.sites ?? SITES },
         ...(options.runtime === false ? {} : { containerRuntime: { kind: 'docker-api' as const } }),
       };
@@ -268,7 +278,11 @@ async function leftovers() {
 }
 const nothingLeft = { containers: [], networks: [], scratch: [], sockets: [] };
 
-/** The name of the one sidecar running now for `session`, once it is up: a session that ended first fails the wait at once. */
+/**
+ * The name of the one sidecar running now for `session`, once it is up: a session that ended first fails the wait at once.
+ * Matched by its name as well as its labels: the helpers a session runs before its sidecar (the cache-size check, the
+ * protected paths) carry the same labels, and `docker ps` lists the newest first, so a helper still running would be taken.
+ */
 const sidecarOf = (session: Started) =>
   until(
     'the sidecar',
@@ -280,6 +294,8 @@ const sidecarOf = (session: Started) =>
           `label=devailoop.owner=${owner}`,
           '--filter',
           'label=devailoop.runtime-session',
+          '--filter',
+          'name=-runtime-',
           '--format',
           '{{.Names}}',
         ),
@@ -360,6 +376,25 @@ docker pull alpine:3.20 >/dev/null && echo pull=ok`);
     expect(await session.done, session.stderr()).toEqual({ exit: 0 });
     expect(seen(session.stdout())).toEqual({ version: 'ok', pull: 'ok' });
   }, 180_000);
+
+  // DAIL-2282: the self-check read dockerd's range back and found 40000-40099 (and, rootless, the reserved ports), so the forward is on.
+  // This is the "prove first" step: if dockerd's allocator ignored the sysctl, the variables would be missing and this fails.
+  it('dockerd publishes in 40000-40099, so the port forward is on for the session', async () => {
+    const session = runner.start(`
+echo "ports_var=$DEVAILOOP_RUNTIME_PORTS"
+echo "host_override=$TESTCONTAINERS_HOST_OVERRIDE"
+echo "bash_env=$BASH_ENV"
+docker run -d --name pg -p 5432 -e POSTGRES_PASSWORD=pw postgres:16-alpine >/dev/null
+port=$(docker port pg 5432 | head -n1 | sed 's/.*://')
+echo "in_range=$([ "$port" -ge 40000 ] && [ "$port" -le 40099 ] && echo yes || echo no)"
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toMatchObject({
+      ports_var: '40000-40099',
+      host_override: '127.0.0.1',
+      in_range: 'yes',
+    });
+  }, 300_000);
 
   describe('the three fixtures', () => {
     it('docker compose with Postgres is reached by `compose exec` from the session, over the bridge socket', async () => {
@@ -471,6 +506,33 @@ docker pull alpine:3.19 >/dev/null 2>&1 && echo listed_registry=pulled || echo l
       });
     }, 600_000);
 
+    // DAIL-2526. The session's own proxy tunnels to the model endpoint (the session must reach its model); a child is NATed behind
+    // the sidecar, so the sidecar and its children are on a network of their own, with a proxy that has the allowlist and no model.
+    it("refuses a child a tunnel to the model endpoint, or to a Local LLM's address, while the session still reaches the model", async () => {
+      const session = runner.start(`
+status() { printf 'CONNECT %s HTTP/1.1\\r\\nHost: %s\\r\\n\\r\\n' "$2" "$2" | nc -w 5 "\${1%:*}" "\${1##*:}" | head -n 1 | cut -d' ' -f2; }
+session_proxy=\${HTTPS_PROXY#http://}
+echo "session_model=$(status "$session_proxy" api.anthropic.com:443)"
+# A child's proxy is the one the docker client gives it (DOCKER_CONFIG's proxies), not the session's.
+child() { docker run --rm -e T="$1" alpine:3.20 sh -c 'p=\${HTTPS_PROXY#http://}; printf "CONNECT %s HTTP/1.1\\r\\nHost: %s\\r\\n\\r\\n" "$T" "$T" | nc -w 5 "\${p%:*}" "\${p##*:}" | head -n 1 | cut -d" " -f2'; }
+echo "child_model=$(child api.anthropic.com:443)"
+echo "child_local_llm=$(child host.docker.internal:11434)"
+echo "child_private=$(child 10.0.0.1:443)"
+echo "child_listed=$(child registry-1.docker.io:443)"
+# Nor can a child dial the session's proxy, which is on another network.
+docker run --rm alpine:3.20 sh -c "nc -w 3 \${session_proxy%:*} \${session_proxy##*:} </dev/null" >/dev/null 2>&1 && echo child_session_proxy=reached || echo child_session_proxy=blocked
+`);
+      expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+      expect(seen(session.stdout())).toEqual({
+        session_model: '200',
+        child_model: '403',
+        child_local_llm: '403',
+        child_private: '403',
+        child_listed: '200',
+        child_session_proxy: 'blocked',
+      });
+    }, 600_000);
+
     it.skipIf(mode !== 'rootless')(
       'cannot write, remount, unmount, rename or recreate a protected path of the working copy',
       async () => {
@@ -549,6 +611,41 @@ echo "mount_options=$(docker run --rm -v "${SHOP}:${SHOP}" alpine:3.20 sh -c "gr
       expect(result.write).toBe('refused');
       expect(result.mount_options).toMatch(/(^|,)nosuid(,|$)/);
       expect(result.mount_options).toMatch(/(^|,)nodev(,|$)/);
+    }, 300_000);
+  });
+
+  describe('a working copy that a Run replaced with a link', () => {
+    const LINKED = '/data/projects/SHOP/working-copies/SHOP-2';
+
+    it('is refused before any sidecar starts, for a code review and a build Run, and an ordinary review still runs', async () => {
+      if (mode !== 'rootless') return;
+      // What a session container can do to its own Project's directory: replace a working copy with a link to another Project's.
+      const planted = await realDocker.exec([
+        'run',
+        '--rm',
+        '--network',
+        'none',
+        '--mount',
+        `type=volume,source=${dataVolume},target=/d`,
+        '--entrypoint',
+        'sh',
+        'alpine:3.20',
+        '-c',
+        'mkdir -p /d/projects/SHOP/working-copies/SHOP-3/.git && ln -sfn ../../OTHER/working-copies/OTHER-1 /d/projects/SHOP/working-copies/SHOP-2',
+      ]);
+      expect(planted.code, planted.stderr).toBe(0);
+      for (const readOnly of [true, false]) {
+        const session = runner.start('true', { readOnly, cwd: LINKED });
+        const outcome = await session.done;
+        expect(outcome.error, session.stderr()).toContain(
+          `\`/data/projects/SHOP/working-copies/SHOP-2\` is a symbolic link`,
+        );
+        expect(outcome.refusal).toBeUndefined();
+        expect(await leftovers()).toEqual(nothingLeft);
+      }
+      const ordinary = runner.start('echo reviewed', { readOnly: true });
+      expect(await ordinary.done, ordinary.stderr()).toEqual({ exit: 0 });
+      expect(ordinary.stdout()).toContain('reviewed');
     }, 300_000);
   });
 
@@ -700,6 +797,55 @@ echo "marker=$(${marker})"`);
     );
 
     it(
+      'does not start a `--restart always` child of an earlier build Run, though that Run could not clear it, and keeps the image cache',
+      async () => {
+        // Where the sidecar's daemon keeps its data-root, which a child may bind (the cache volume is mounted there).
+        const dataRoot = mode === 'rootless' ? '/home/rootless/.local/share/docker' : '/var/lib/docker';
+        const counted = `docker run --rm -v ${dataRoot}:/d alpine:3.20 sh -c 'cat /d/image/*/marker 2>/dev/null | wc -l'`;
+        // A runner that cannot clear after its session: the clear through the daemon and the helper both fail, as after a crash.
+        let crashed = false;
+        const crashing: Docker = {
+          spawn: (args, env) => realDocker.spawn(args, env),
+          exec: async (args, options) =>
+            crashed && (args[0] === 'exec' || (args[0] === 'run' && args.includes(CLEAR_CACHE_SCRIPT)))
+              ? { code: 1, stdout: '', stderr: 'the runner crashed' }
+              : realDocker.exec(args, options),
+        };
+        const first = makeRunner({}, undefined, crashing).start(`set -e
+docker run -d --restart always -v ${dataRoot}:/d alpine:3.20 sh -c 'echo ran >> "$(ls -d /d/image/*/ | head -n 1)marker"; sleep 3600' >/dev/null
+for i in $(seq 1 90); do n=$(${counted} | tr -d ' '); [ "$n" -ge 1 ] && break; sleep 1; done
+echo written=$n
+sleep 900`);
+        let written = '0';
+        try {
+          // The child ran once, writing through a bind of the data-root: the bind is allowed (otherwise this fails, loudly).
+          written = await until('the child to write its marker', async () => seen(first.stdout()).written, {
+            ms: START_MS,
+            session: first.session,
+            diagnostics: containerDiagnostics,
+          });
+          expect(Number(written)).toBeGreaterThanOrEqual(1);
+          crashed = true;
+        } finally {
+          first.handle.remove();
+          await first.done;
+        }
+        await everythingGone('the first session to go');
+        // A second build Run of the Project: its daemon must not have started the child, and the images are still cached.
+        const second = runner.start(`before=$(${counted} | tr -d ' ')
+sleep 20
+after=$(${counted} | tr -d ' ')
+echo before=$before
+echo after=$after
+echo children=$(docker ps --all --quiet | wc -l | tr -d ' ')
+docker image inspect alpine:3.20 >/dev/null 2>&1 && echo image=kept || echo image=gone`);
+        expect(await second.done, second.stderr()).toEqual({ exit: 0 });
+        expect(seen(second.stdout())).toEqual({ before: written, after: written, children: '0', image: 'kept' });
+      },
+      budget([START_MS, START_MS, START_MS], 600_000),
+    );
+
+    it(
       'leaves nothing after an abort',
       async () => {
         const session = runner.start('docker run -d alpine:3.20 sleep 600 >/dev/null || exit 1; sleep 600');
@@ -723,7 +869,12 @@ echo "marker=$(${marker})"`);
           await removeLeftoverContainers(realDocker, owner);
           await removeLeftoverEgressNetworks(realDocker, owner);
           await removeLeftoverRuntimeVolumes(realDocker, owner);
-          expect(await docker('ps', '--all', '--quiet', '--filter', `label=devailoop.owner=${owner}`)).toBe('');
+          // The "killed" runner is still alive in this process: its session ended with its containers, so it now clears the image
+          // cache with a short `--rm` helper of its own. Everything else must be gone.
+          const left = lines(
+            await docker('ps', '--all', '--filter', `label=devailoop.owner=${owner}`, '--format', '{{.Names}}'),
+          );
+          expect(left.filter((name) => !name.startsWith(`devailoop-crt-test-${process.pid}-clear-`))).toEqual([]);
           expect(await docker('network', 'ls', '--quiet', '--filter', `label=devailoop.owner=${owner}`)).toBe('');
         } finally {
           session.handle.remove();
@@ -866,8 +1017,16 @@ docker pull ghcr.io/linuxserver/baseimage-alpine:3.20 >/dev/null 2>&1 && echo ot
   it(
     'refuses _catalog, tags/list and a push through the front, in registry errors that name the mirror',
     async () => {
+      // From the sidecar's network, where dockerd calls the front. The session is on a network of its own (DAIL-2526) and cannot.
       const session = runner.start(
-        `cat > /tmp/p.js <<'EOF'
+        'getent hosts registry-mirror >/dev/null && echo mirror=seen || echo mirror=unseen; sleep 600',
+        {
+          sites: NO_HUB,
+        },
+      );
+      try {
+        const sidecar = await sidecarOf(session);
+        const probe = `
 const probe = async (key, method, path) => {
   const r = await fetch('http://registry-mirror:5000' + path, { method, body: method === 'POST' ? '{}' : undefined });
   const text = await r.text();
@@ -879,16 +1038,26 @@ const probe = async (key, method, path) => {
   await probe('tags', 'GET', '/v2/library/alpine/tags/list');
   await probe('push', 'POST', '/v2/library/alpine/blobs/uploads/');
   await probe('put', 'PUT', '/v2/library/alpine/manifests/x');
-})().catch((e) => { console.error(e); process.exit(1); });
-EOF
-node /tmp/p.js`,
-        { image: NODE_IMAGE, sites: NO_HUB },
-      );
-      expect(await session.done, session.stderr()).toEqual({ exit: 0 });
-      const result = seen(session.stdout());
-      expect(result.ping).toMatch(/^200/);
-      for (const key of ['catalog', 'tags', 'push', 'put']) {
-        expect(result[key], key).toMatch(/^4\d\d named$/);
+})().catch((e) => { console.error(e); process.exit(1); });`;
+        const ran = await realDocker.exec(
+          ['run', '--rm', '--network', `container:${sidecar}`, '--entrypoint', 'node', runnerImage!, '-e', probe],
+          { timeoutMs: 60_000 },
+        );
+        expect(ran.code, ran.stderr).toBe(0);
+        const result = seen(ran.stdout);
+        expect(result.ping).toMatch(/^200/);
+        for (const key of ['catalog', 'tags', 'push', 'put']) {
+          expect(result[key], key).toMatch(/^4\d\d named$/);
+        }
+        expect(
+          await until('the session to look', async () => seen(session.stdout()).mirror, {
+            session: session.session,
+            diagnostics: containerDiagnostics,
+          }),
+        ).toBe('unseen');
+      } finally {
+        session.handle.remove();
+        await session.done;
       }
     },
     ONE_START_TEST_MS,

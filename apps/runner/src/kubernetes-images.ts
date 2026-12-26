@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -20,7 +20,7 @@ import {
 } from './agent-base';
 import type { BuildContext } from './backend';
 import { BASE_CONTEXT_NAME, ENVIRONMENT_LABEL, INSTANCE_LABEL, OWNER_LABEL } from './docker-args';
-import { isOwnedBy } from './images';
+import { createImageRecord, type ImageRecord } from './image-record';
 import type { BuildImageReply, EnsureBaseImageReply, PruneImagesReply, SandboxCheckReply } from './protocol';
 import type { Manifest, RegistryClient } from './registry';
 import { SCREENSHOT_REPOSITORY, screenshotCopyTag, splitScreenshotImage } from './screenshot';
@@ -49,6 +49,8 @@ export function buildctlArgs(input: {
   /** The image's name in the registry, tag included. */
   name: string;
   insecure: boolean;
+  /** Where buildctl writes the digest of the image it pushed (`containerimage.digest`). */
+  metadataFile: string;
 }): string[] {
   return [
     '--addr',
@@ -66,10 +68,68 @@ export function buildctlArgs(input: {
     'filename=Dockerfile',
     ...(input.base ? ['--opt', `context:${BASE_CONTEXT_NAME}=docker-image://${input.base}`] : []),
     ...Object.entries(input.labels).flatMap(([key, value]) => ['--opt', `label:${key}=${value}`]),
+    '--metadata-file',
+    input.metadataFile,
     '--output',
     `type=image,name=${input.name},push=true,oci-mediatypes=true${input.insecure ? ',registry.insecure=true' : ''}`,
   ];
 }
+
+export interface BuildctlResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * How many records `buildctl du --format '{{json .}}'` printed, or null when it cannot be told. The template may run
+ * once over the whole list (one JSON array, `null` for none) or once for each record (one object a line), so both are
+ * read; nothing at all is no records.
+ */
+export function buildctlDuRecords(stdout: string): number | null {
+  const count = (value: unknown): number | null =>
+    value === null ? 0 : Array.isArray(value) ? value.length : typeof value === 'object' ? 1 : null;
+  const text = stdout.trim();
+  if (text === '') return 0;
+  try {
+    return count(JSON.parse(text));
+  } catch {
+    // Not one value: one object for each line.
+  }
+  let total = 0;
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    let found: number | null;
+    try {
+      found = count(JSON.parse(line));
+    } catch {
+      return null;
+    }
+    if (found === null) return null;
+    total += found;
+  }
+  return total;
+}
+
+/**
+ * Empties BuildKit's cache (`prune --all`), then looks (`du`): anything left, such as a solve that is still running, or an
+ * answer that cannot be read, is a reason. Returns the reason for the runner's log, or null when the cache is empty.
+ */
+export async function clearBuildCache(buildctl: (args: string[]) => Promise<BuildctlResult>): Promise<string | null> {
+  const why = (step: string, result: BuildctlResult) =>
+    `buildctl ${step} failed${result.code === null ? '' : ` (exit code ${result.code})`}: ${result.stderr.trim().split('\n').at(-1) ?? ''}`;
+  const pruned = await buildctl(['prune', '--all']);
+  if (pruned.code !== 0) return why('prune', pruned);
+  const left = await buildctl(['du', '--format', '{{json .}}']);
+  if (left.code !== 0) return why('du', left);
+  const records = buildctlDuRecords(left.stdout);
+  if (records === null) return `buildctl du printed something that is not records: ${left.stdout.trim().slice(0, 200)}`;
+  return records === 0 ? null : `${records} record(s) are left after the prune`;
+}
+
+/** Why a build was not started when BuildKit's cache of an earlier build could not be cleared. */
+export const CACHE_NOT_CLEARED =
+  'This build was not started: the build cache could not be cleared (another build may still be using it). Try again in a few minutes. If this keeps happening, contact your DevAILoop operator.';
 
 export interface KubernetesImagesOptions {
   registry: RegistryClient;
@@ -102,6 +162,8 @@ export interface KubernetesImagesOptions {
   screenshotReference?: () => string | null;
   /** Checks the signature of the screenshot image before it is copied: the digest it is on, or why it is not good. Not checked when absent. */
   verifyScreenshotImage?: (image: string) => Promise<{ digest: string } | { problem: string }>;
+  /** The digests the runner built or verified; sessions run only these. In memory only when absent. */
+  record?: ImageRecord;
   log?: (line: string) => void;
 }
 
@@ -137,6 +199,9 @@ export interface KubernetesImages {
 export function createKubernetesImages(options: KubernetesImagesOptions): KubernetesImages {
   const { registry } = options;
   const log = options.log ?? (() => {});
+  const record = options.record ?? createImageRecord();
+  /** The image is the runner's: made by its owner, as the image's labels say (an image with no owner label is not). */
+  const isOwn = (labels: Record<string, string>) => labels[OWNER_LABEL] === options.owner;
   const timeLimit = options.buildTimeLimitMs ?? ENVIRONMENT_BUILD_TIME_LIMIT_MS;
   const run =
     options.runBuildctl ??
@@ -148,12 +213,58 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
   const memoryReason = `The build ran out of memory at the builder's limit of ${options.memoryLimit}. The memory limit of the BuildKit Deployment raises it.`;
 
   // One build at a time: the builder has the limits of a single pod, and a base build must not change under an Environment build.
+  // This is also what keeps the cache apart (see `claimBuildKit`), so it holds only while the runner is alone (one
+  // replica in the chart) and every build goes through `build`.
   let queue: Promise<unknown> = Promise.resolve();
   const exclusive = <T>(work: () => Promise<T>): Promise<T> => {
     const result = queue.then(work);
     queue = result.catch(() => {});
     return result;
   };
+
+  /** Runs `buildctl` against BuildKit and returns what it printed. */
+  const runBuildctlQuietly = (args: string[]): Promise<BuildctlResult> =>
+    new Promise((resolve) => {
+      let stdout = '';
+      let stderr = '';
+      const child = run(['--addr', options.buildkitAddress, ...args], { ...process.env });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 5 * 60 * 1000);
+      child.stdout?.on('data', (chunk: Buffer) => (stdout += chunk.toString('utf8')));
+      child.stderr?.on('data', (chunk: Buffer) => (stderr = (stderr + chunk.toString('utf8')).slice(-4000)));
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        resolve({ code: null, stdout, stderr: stderr || error.message });
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+
+  /** The owner of BuildKit's last build (a Project, the agent base, the screenshot copy), or null when that is not known. */
+  let lastOwner: string | null = null;
+
+  /**
+   * Makes BuildKit's cache the owner's before one of its builds. All builds run in the chart's one BuildKit, whose cache
+   * (layers, and the contents of `RUN --mount=type=cache` mounts, which a layer's key does not cover) a Project's build
+   * can shape for the next build that matches it. So before a build for another owner than the last one's, or when the
+   * last is not known (the runner restarted), the whole cache is cleared and checked: anything left (a solve still
+   * running) is a reason to refuse. The owner is named by the caller, with no default, so a new kind of build cannot
+   * share another's cache by omission. Returns why not, or null.
+   */
+  async function claimBuildKit(owner: string, say: (text: string) => void): Promise<string | null> {
+    if (lastOwner === owner) return null;
+    lastOwner = null;
+    say('Clearing the build cache...\n');
+    const problem = await clearBuildCache(runBuildctlQuietly);
+    if (problem) {
+      log(`the build cache was not cleared: ${problem}`);
+      say(`${CACHE_NOT_CLEARED}\n`);
+      return CACHE_NOT_CLEARED;
+    }
+    lastOwner = owner;
+    return null;
+  }
 
   /**
    * A private, writable copy of the runner's registry login for one build. The login is mounted read-only (a Secret) and
@@ -238,6 +349,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
 
   /** Builds into a candidate tag. Resolves with its manifest, or why not (null when the worker went away). */
   async function build(
+    owner: string,
     dockerfile: string,
     contextDir: string | null,
     repositoryName: string,
@@ -245,10 +357,13 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     base: string | undefined,
     context: BuildContext,
   ): Promise<{ manifest: Manifest; candidate: string } | BuildImageReply | null> {
+    const refused = await claimBuildKit(owner, context.say);
+    if (refused) return { built: false, reason: refused };
     const scratch = await mkdtemp(join(tmpdir(), 'devailoop-build-'));
     const candidate = `candidate-${randomBytes(6).toString('hex')}`;
     try {
       await writeFile(join(scratch, 'Dockerfile'), dockerfile, { mode: 0o600 });
+      const metadataFile = join(scratch, 'metadata.json');
       const empty = join(scratch, 'context');
       await mkdir(empty);
       const built = await runBuild(
@@ -264,13 +379,28 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
           },
           name: referenceOf(repositoryName, candidate),
           insecure: options.insecure ?? false,
+          metadataFile,
         }),
         context,
       );
       if (built.gone) return null;
       if (built.code !== 0) return failure(built, context.say);
+      // The digest buildctl pushed, not the one the candidate tag has by now: whoever can push may have moved the tag.
+      let pushed: unknown;
+      try {
+        pushed = (JSON.parse(await readFile(metadataFile, 'utf8')) as Record<string, unknown>)['containerimage.digest'];
+      } catch {
+        pushed = undefined;
+      }
+      if (typeof pushed !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(pushed))
+        return { built: false, reason: 'The build ended, but buildctl did not say which image it pushed.' };
       const manifest = await registry.manifest(repositoryOf(repositoryName), candidate);
       if (!manifest) return { built: false, reason: 'The build ended, but its image is not in the registry.' };
+      if (manifest.digest !== pushed)
+        return {
+          built: false,
+          reason: `The build ended, but the tag it pushed to now holds another image (${manifest.digest}, not ${pushed}). It was not used.`,
+        };
       return { manifest, candidate };
     } finally {
       await rm(scratch, { recursive: true, force: true });
@@ -314,6 +444,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       const from = source ? `${name.replace(/:[^:/]+$/, '')}@${source}` : name;
       log(`copying ${from} into the registry as ${SCREENSHOT_REPOSITORY}:${tag}`);
       const made = await build(
+        'screenshot-copy',
         `FROM ${from}\n`,
         null,
         SCREENSHOT_REPOSITORY,
@@ -326,6 +457,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         return { problem: 'reason' in made ? made.reason : 'the screenshot image could not be copied' };
       await registry.tag(screenshotRepository, tag, made.manifest);
       const copy = referenceOf(SCREENSHOT_REPOSITORY, made.manifest.digest);
+      record.set(screenshotRepository, tag, made.manifest.digest);
       log(`${from} is ${copy} in the registry`);
       return { reference: copy };
     }).catch((error: Error) => ({ problem: `the screenshot image could not be copied: ${error.message}` }));
@@ -344,7 +476,10 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         repository === AGENT_BASE_IMAGE ? repository : ENVIRONMENT_REPOSITORY.test(repository) ? repository : null;
       if (!name) return null;
       const manifest = await registry.manifest(repositoryOf(name), tag);
-      return manifest ? referenceOf(name, manifest.digest) : null;
+      // A digest the runner did not build is not run, whatever the tag and its labels say: the image is rebuilt.
+      return manifest && record.get(repositoryOf(name), tag) === manifest.digest
+        ? referenceOf(name, manifest.digest)
+        : null;
     },
 
     async environmentImageProblem(image, projectId, project) {
@@ -352,7 +487,10 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       const manifest =
         repository && tag ? await registry.manifest(repositoryOf(repository), tag).catch(() => null) : null;
       if (!manifest) return `the image ${image} is not in the registry`;
+      if (record.get(repositoryOf(repository!), tag!) !== manifest.digest)
+        return `the image ${image} was not built by this runner (the registry's image for that tag is not the one the runner recorded). Rebuild the Project's Environment in its settings.`;
       const labels = await ownLabels(repositoryOf(repository!), manifest);
+      if (!isOwn(labels)) return `the image ${image} was not built by this runner`;
       if (labels[ENVIRONMENT_LABEL] !== String(projectId))
         return `the image ${image} was not built by the runner for ${project}`;
       const builtIn = labels[INSTANCE_LABEL];
@@ -377,9 +515,16 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
           say(`${reason}\n`);
           return { built: false, reason };
         }
+        // The base the runner built, not whatever the tag holds now: an image someone else pushed to it is never built on.
+        if (record.get(baseRepository, CURRENT_BASE_TAG) !== base.digest) {
+          const reason = `${AGENT_BASE_IMAGE}:${CURRENT_BASE_TAG} in the registry is not the image this runner built, so nothing is built on it. The worker rebuilds the agent base at its next upkeep.`;
+          say(`${reason}\n`);
+          return { built: false, reason };
+        }
         if (signal.aborted) return null;
         log(`building ${image} for Project ${projectId}`);
         const made = await build(
+          `project-${projectId}`,
           dockerfile,
           null,
           name,
@@ -392,6 +537,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         const problem = await sandboxProblem(name, made.manifest, say);
         if (problem) return { built: false, reason: problem };
         await registry.tag(repositoryOf(name), hash, made.manifest);
+        record.set(repositoryOf(name), hash, made.manifest.digest);
         say(`Tagged ${image}.\n`);
         return { built: true, image, baseImageId: base.digest };
       }),
@@ -405,11 +551,15 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         if (signal.aborted) return null;
         // Read now, every time: the image may have been removed or replaced since the last request.
         const current = await currentBase().catch(() => null);
-        if (current && (await ownLabels(baseRepository, current))[RECIPE_LABEL] === recipe)
-          return { built: true, image: AGENT_BASE_IMAGE, skipped: true };
+        if (current && record.get(baseRepository, CURRENT_BASE_TAG) === current.digest) {
+          const labels = await ownLabels(baseRepository, current);
+          if (isOwn(labels) && labels[RECIPE_LABEL] === recipe)
+            return { built: true, image: AGENT_BASE_IMAGE, skipped: true };
+        }
 
         say(`Building ${AGENT_BASE_IMAGE} with Claude Code ${input.sdkVersion}...\n`);
         const made = await build(
+          'agent-base',
           dockerfile,
           dir,
           AGENT_BASE_IMAGE,
@@ -423,11 +573,15 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         if (problem) return { built: false, reason: problem };
         await registry.tag(baseRepository, `recipe-${recipe.slice(0, 12)}`, made.manifest);
         await registry.tag(baseRepository, CURRENT_BASE_TAG, made.manifest);
+        record.set(baseRepository, CURRENT_BASE_TAG, made.manifest.digest);
         say(`Tagged ${AGENT_BASE_IMAGE}.\n`);
         return { built: true, image: AGENT_BASE_IMAGE, skipped: false };
       }),
 
-    baseImageId: async () => (await currentBase().catch(() => null))?.digest ?? null,
+    baseImageId: async () => {
+      const current = await currentBase().catch(() => null);
+      return current && record.get(baseRepository, CURRENT_BASE_TAG) === current.digest ? current.digest : null;
+    },
 
     async screenshotImage(reference, onPulling, signal) {
       const { name, pinned } = splitScreenshotImage(reference);
@@ -438,16 +592,20 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       } catch (error) {
         return { problem: `The registry could not be read: ${(error as Error).message}` };
       }
-      if (existing) {
+      if (existing && record.get(screenshotRepository, tag) === existing.digest) {
         const labels = await ownLabels(screenshotRepository, existing);
         // The runner's own copy, and the pinned one when the image is pinned: a tag another made is not to be run.
-        if (
-          isOwnedBy(labels[OWNER_LABEL] ?? '', options.owner) &&
+        let good =
+          isOwn(labels) &&
           // The image the copy was made from must be the one the runner is set to use now.
           labels[SCREENSHOT_IMAGE_LABEL] === name &&
-          (!pinned || labels[SCREENSHOT_SOURCE_LABEL] === pinned)
-        )
-          return { reference: referenceOf(SCREENSHOT_REPOSITORY, existing.digest), pulledMs: null };
+          (!pinned || labels[SCREENSHOT_SOURCE_LABEL] === pinned);
+        // An image that is not pinned: the digest its signature is on now must be the one the copy was made from.
+        if (good && !pinned && options.verifyScreenshotImage) {
+          const verified = await options.verifyScreenshotImage(name).catch(() => null);
+          good = !!verified && 'digest' in verified && labels[SCREENSHOT_SOURCE_LABEL] === verified.digest;
+        }
+        if (good) return { reference: referenceOf(SCREENSHOT_REPOSITORY, existing.digest), pulledMs: null };
       }
       const started = Date.now();
       onPulling();
@@ -514,7 +672,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
           const entry = byDigest.get(manifest.digest) ?? {
             tags: [],
             keep: false,
-            own: isOwnedBy((await ownLabels(repository, manifest))[OWNER_LABEL] ?? '', options.owner),
+            own: isOwn(await ownLabels(repository, manifest)),
           };
           entry.tags.push(tag);
           const keep =
@@ -538,6 +696,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
             );
             continue;
           }
+          for (const tag of entry.tags) record.forget(repository, tag);
           removed.push(...entry.tags.map((tag) => `${name}:${tag}`));
         }
       }
@@ -561,6 +720,9 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         for (const [digest, named] of digests) {
           // A digest a real tag names is that tag's image; deleting it would delete that too.
           if (!named.every(isCandidateTag)) continue;
+          // Another owner's candidate may be a build under way in a registry path that is shared.
+          const manifest = await registry.manifest(repository, named[0]!);
+          if (!manifest || !isOwn(await ownLabels(repository, manifest))) continue;
           if ((await registry.remove(repository, digest)) === 'removed') removed++;
         }
       }

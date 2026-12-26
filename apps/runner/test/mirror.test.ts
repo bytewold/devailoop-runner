@@ -522,14 +522,14 @@ describe('a session with a runtime and the mirror', () => {
   it('points dockerd at the front, as its last argument, and keeps the front out of the proxy', () => {
     const args = sidecar(true);
     expect(args.at(-1)).toBe('--registry-mirror=http://registry-mirror:5000');
-    expect(args.at(-2)).toBe('docker:27-dind-rootless');
+    expect(args.at(-5)).toBe('docker:27-dind-rootless');
     expect(args).toContain('NO_PROXY=localhost,registry-mirror');
     expect(args).toContain('no_proxy=localhost,registry-mirror');
   });
 
   it('leaves the sidecar as it was without the mirror', () => {
     const args = sidecar(false);
-    expect(args.at(-1)).toBe('docker:27-dind-rootless');
+    expect(args.at(-4)).toBe('docker:27-dind-rootless');
     expect(args.join(' ')).not.toContain('registry-mirror');
   });
 
@@ -581,6 +581,7 @@ describe('a session with a runtime and the mirror', () => {
     const made = await runtime.prepare({ spec, dataRoot: 'project-cache', net, isStopped: () => false });
     if (!('prepared' in made)) throw new Error(made.problem);
     expect(calls.find((c) => c.includes('--detach'))!.at(-1)).toBe('--registry-mirror=http://registry-mirror:5000');
+    expect(made.prepared.mirrorUnavailable).toBeUndefined();
     await made.prepared.release();
     await made.prepared.release();
     expect(released).toBe(1);
@@ -589,8 +590,8 @@ describe('a session with a runtime and the mirror', () => {
   it('goes on without the mirror, and says why, when it is unavailable', async () => {
     const { runtime, calls, logs } = make(async () => ({ unavailable: 'the registry did not start' }));
     const made = await runtime.prepare({ spec, dataRoot: 'project-cache', net, isStopped: () => false });
-    expect('prepared' in made).toBe(true);
-    expect(calls.find((c) => c.includes('--detach'))!.at(-1)).toBe('dind');
+    expect('prepared' in made && made.prepared.mirrorUnavailable).toBe('the registry did not start');
+    expect(calls.find((c) => c.includes('--detach'))!.at(-4)).toBe('dind');
     expect(logs.join('\n')).toContain('the registry did not start');
   });
 

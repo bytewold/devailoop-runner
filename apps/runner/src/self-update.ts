@@ -39,23 +39,20 @@ export const realCosign: Cosign = (args) =>
     );
   });
 
-/** The repository that signed the images published before the move to `bytewold`. */
-const LEGACY_REPOSITORY = 'rbfarrugia/devailoop';
-
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** The name of the release repository (`<owner>/devailoop`) that signs the images; a fork under another name sets `DEVAILOOP_SIGNING_REPOSITORY`. */
 export const SIGNING_REPOSITORY = 'devailoop';
 
 /**
- * The signing identity the image must have: the `images.yml` workflow of `<owner>/<repository>`, or of
- * `rbfarrugia/devailoop` (images signed before the move to the `bytewold` organisation, such as the copied 0.6.0
- * runner; remove it one release after every worker has moved), run for a `runner-v<semver>` tag. Owner and repository
+ * The signing identity the image must have: the `images.yml` workflow of `<owner>/<repository>`, run for
+ * a `runner-v<semver>` tag. The identity of the personal account before the move to `bytewold` is no longer accepted
+ * (runner 0.8.1 is the last that accepts it; 0.6.0 is the last image signed with it). Owner and repository
  * are escaped, compared without regard to case (ghcr names are lower case, the certificate keeps GitHub's casing) and
  * both ends are anchored. The repository has no default here: callers take it from `signingRepositoryOf`.
  */
 export function signingIdentityRegexp(owner: string, repository: string): string {
-  return `^https://github\\.com/(?:(?i:${escapeRegExp(owner)}/${escapeRegExp(repository)})|(?i:${LEGACY_REPOSITORY}))/\\.github/workflows/images\\.yml@refs/tags/runner-v\\d+\\.\\d+\\.\\d+$`;
+  return `^https://github\\.com/(?i:${escapeRegExp(owner)}/${escapeRegExp(repository)})/\\.github/workflows/images\\.yml@refs/tags/runner-v\\d+\\.\\d+\\.\\d+$`;
 }
 
 /**

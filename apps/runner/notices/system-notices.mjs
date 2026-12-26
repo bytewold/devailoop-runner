@@ -74,7 +74,7 @@ const GO_BINARIES = {
 
 /** Packages installed with npm outside the lockfile (so not in THIRD_PARTY_NOTICES): where they are, which files are theirs. */
 const PACKAGES = {
-  pnpm: { title: 'pnpm', directory: '/usr/local/lib/node_modules/pnpm' },
+  pnpm: { title: 'pnpm', directory: '/usr/local/lib/devailoop-tools/node_modules/pnpm' },
   'playwright-core': { title: 'playwright-core', directory: '/app/node_modules/playwright-core' },
 };
 

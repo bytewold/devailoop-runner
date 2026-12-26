@@ -5,6 +5,10 @@
 # The server's address, such as https://devailoop.example.com. Required.
 serverUrl: ""
 
+# The hosts a Project's Local LLM, and its check, may use, comma-separated, as typed in the Project's settings. Empty:
+# any address on the worker's network except link-local and cloud metadata ones. Set it to close the rest.
+localLlmHosts: ""
+
 # The worker image, built by you from docker/worker.Dockerfile and pushed to your own registry:
 # DevAILoop publishes none. Both are required; there is no default tag, so that a moved tag
 # cannot change what runs.
@@ -158,6 +162,23 @@ affinity: {}
 podAnnotations: {}
 podLabels: {}
 
+# What the worker pod may reach (templates/networkpolicy.yaml; docs/kubernetes-worker.md, "Network policies"), with the runner
+# on or off. Enforced only by a network plugin that supports NetworkPolicy. Egress is DNS, the runner (when on) and public
+# IPv4 addresses, not 169.254.0.0/16 (always excepted, whatever privateCidrs holds) or privateCidrs, which hold the cluster, the nodes and the cloud metadata service (169.254.169.254).
+# IPv6 is not admitted. A server, Local LLM or git host inside those ranges needs its address in egressCidrs. Off: the worker's
+# egress is unrestricted, so a taken-over worker reaches the metadata service and the cluster.
+networkPolicy:
+  enabled: true
+  privateCidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+  # Addresses inside privateCidrs the worker may reach, e.g. 10.1.2.3/32 for a DevAILoop server in the cluster.
+  # An entry that covers 169.254.0.0/16 opens the metadata service again: do not add one.
+  egressCidrs: []
+
 # The runner, with its Kubernetes backend: each session, Test command and check runs in a pod of its own in this
 # namespace instead of in the worker's pod, and Environments and devailoop-agent-base are built with rootless BuildKit
 # and pushed to your registry (docs/kubernetes-worker.md, "Sessions as pods"). Needs Kubernetes 1.33, a network plugin
@@ -176,14 +197,21 @@ runner:
   # tag, so a default older than 0.8.0 is refused): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
   image:
     repository: ghcr.io/bytewold/devailoop-runner
-    tag: "0.8.1"
-    digest: sha256:6b121d60cfc477521a09cab34f3268e8483aef022c01648f3f99ba2ecbbc831b
+    tag: "0.9.1"
+    digest: sha256:7d6663c0f1d8555a1bea1b007c4376032af3ec2ee2c53ed13a9dbd7cd930ebb0
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.
+  # Empty path: devailoop/<release name>, so that releases that share a registry do not share image names. Give each
+  # release its own push login too (docs/kubernetes-worker.md, "Registry paths and logins"): a login that may push to a
+  # path can replace any image there.
   registry:
     host: ""
-    path: devailoop
+    path: ""
+    # The runner refuses to start without a push login (username and password, or existingSecret holding them), because an
+    # anonymous push means anyone who reaches the registry can replace its images. Set true only for a registry that is
+    # closed to everyone else (for example one inside the cluster that only the runner and BuildKit reach).
+    allowAnonymous: false
     # Plain HTTP to the registry, for a registry of your own inside the cluster.
     insecure: false
     # The login that pushes (and the runner's registry client reads with). Or a Secret you made (existingSecret) with the
@@ -214,7 +242,12 @@ runner:
   # Pinned to the BuildKit version of the buildctl in the runner image (apps/runner/Dockerfile, BUILDKIT_VERSION; a test
   # keeps them equal). If you name another image, keep buildctl and buildkitd on the same version.
   buildkit:
-    image: moby/buildkit:v0.35.1-rootless
+    image: moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+    # BuildKit's state (its layer cache, shared by every build of the release) is an emptyDir of this size in GiB, requested as
+    # ephemeral storage too. BuildKit prunes its cache at 75% of it; one build that alone needs more still gets the pod evicted
+    # (a failed build and an empty cache). Raise it on nodes with big disks. Changing it recreates the pod.
+    state:
+      sizeLimitGi: 30
     resources:
       requests:
         cpu: "1"
@@ -229,6 +262,9 @@ runner:
     # What the runner and BuildKit may reach beyond the cluster's DNS: the registry, Docker Hub, npm (HTTPS), and for
     # the runner the Kubernetes API (443, or 6443 on some clusters). Add the port of a registry on another port.
     runnerPorts: [80, 443, 6443]
+    # The runner reaches any address on those ports except the link-local range (169.254.0.0/16, the cloud metadata service),
+    # because the Kubernetes API and an in-cluster registry are on private addresses. Add ranges it must not reach.
+    runnerExceptCidrs: []
     # Reached by no session pod: private networks, which hold the cluster's pods, Services, nodes and API.
     privateCidrs:
       - 10.0.0.0/8
@@ -242,6 +278,14 @@ runner:
     # What session pods may reach inside those ranges (e.g. the Local LLM's address), and BuildKit (an in-cluster registry's).
     sessionEgressCidrs: []
     buildkitEgressCidrs: []
+  # The runner's own record of the images it built or verified (the digests), on a small claim of its own that only the
+  # runner mounts. Sessions run only recorded digests, so a tag that someone else pushed to is never run. Lost: the images are
+  # built again once (the agent base takes several minutes).
+  state:
+    size: 1Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
   # Caps what the namespace's pods may take together. Off by default: it also counts what else runs in the namespace.
   resourceQuota:
     enabled: false

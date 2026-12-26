@@ -56,8 +56,13 @@ describe('the pinned images and the committed licence texts', () => {
     expect(digestOf('docker:28-cli@sha256:abc')).toBeUndefined();
   });
 
-  it('records the playwright-core version of the screenshot Dockerfile', () => {
-    const version = /playwright-core@(\d+\.\d+\.\d+)/.exec(screenshotDockerfile)?.[1];
+  it('installs playwright-core in the screenshot Dockerfile from its lockfile', () => {
+    expect(screenshotDockerfile).toMatch(/^\s*npm ci /m);
+  });
+
+  it('records the playwright-core version of the screenshot lockfile', () => {
+    const version = json('screenshot/package-lock.json').packages['node_modules/playwright-core'].version;
+    expect(json('screenshot/package.json').dependencies['playwright-core']).toBe(version);
     expect(json('screenshot/licences/manifest.json').playwrightCore).toBe(version);
   });
 

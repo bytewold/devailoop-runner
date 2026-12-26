@@ -12,8 +12,14 @@ export interface KubernetesConfig {
     auth?: { username: string; password: string };
   };
   buildkitAddress: string;
+  /** The file on the runner's own volume that records the digests of the images it built or verified. */
+  imageRecord?: string;
   /** The name of the admission policy that limits the runner, which it checks is in force; "off" (the chart's `runner.admissionPolicy.enabled: false`) skips the check. Unset outside the chart. */
   admissionPolicy?: string;
+  /** `on` (the chart's `runner.networkPolicy.enabled`): the runner checks that session pods are cut off from it; `off`: not checked, warned about. Unset outside the chart: not checked, warned about. */
+  networkPolicy?: 'on' | 'off';
+  /** `host:port` of the runner's Service, which a session pod must not reach. */
+  runnerService?: string;
 }
 
 const NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
@@ -62,6 +68,12 @@ export function kubernetesConfig(
   const password = value('DEVAILOOP_REGISTRY_PASSWORD');
   if ((username === undefined) !== (password === undefined))
     return { problem: 'DEVAILOOP_REGISTRY_USERNAME and DEVAILOOP_REGISTRY_PASSWORD are set together or not at all.' };
+  const allowAnonymous = value('DEVAILOOP_REGISTRY_ALLOW_ANONYMOUS')?.toLowerCase() === 'true';
+  if (username === undefined && !allowAnonymous)
+    return {
+      problem:
+        'DEVAILOOP_REGISTRY_USERNAME and DEVAILOOP_REGISTRY_PASSWORD are not set, so the runner would push anonymously, and anyone who can reach the registry could replace its images. Give the runner a login, or set DEVAILOOP_REGISTRY_ALLOW_ANONYMOUS=true if the registry is closed to everyone else.',
+    };
   const buildkitAddress = value('DEVAILOOP_BUILDKIT_ADDRESS');
   if (!buildkitAddress || !/^tcp:\/\/[^\s/]+$/.test(buildkitAddress))
     return {
@@ -80,6 +92,12 @@ export function kubernetesConfig(
   const policy = value('DEVAILOOP_ADMISSION_POLICY');
   if (policy !== undefined && policy !== 'off' && !OBJECT_NAME.test(policy))
     return { problem: `DEVAILOOP_ADMISSION_POLICY is "${policy}". It must be the name of the policy, or off.` };
+  const networkPolicy = value('DEVAILOOP_NETWORK_POLICY')?.toLowerCase();
+  if (networkPolicy !== undefined && networkPolicy !== 'on' && networkPolicy !== 'off')
+    return { problem: `DEVAILOOP_NETWORK_POLICY is "${networkPolicy}". It must be on or off.` };
+  const runnerService = value('DEVAILOOP_RUNNER_SERVICE');
+  if (runnerService !== undefined && !/^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]+$/.test(runnerService))
+    return { problem: `DEVAILOOP_RUNNER_SERVICE is "${runnerService}". It must be host:port of the runner's Service.` };
   return {
     config: {
       pods: {
@@ -100,7 +118,10 @@ export function kubernetesConfig(
         ...(username !== undefined && password !== undefined ? { auth: { username, password } } : {}),
       },
       buildkitAddress,
+      ...(value('DEVAILOOP_IMAGE_RECORD') ? { imageRecord: value('DEVAILOOP_IMAGE_RECORD') } : {}),
       ...(policy ? { admissionPolicy: policy } : {}),
+      ...(networkPolicy ? { networkPolicy } : {}),
+      ...(runnerService ? { runnerService } : {}),
     },
   };
 }

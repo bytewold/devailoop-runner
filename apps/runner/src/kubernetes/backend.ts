@@ -1,15 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { PassThrough, Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import { AGENT_BASE_IMAGE, createLogger } from '@devailoop/runner-shared';
-import type {
-  CommandSpec,
-  ContainerBackend,
-  EngineContainer,
-  EngineContainerSpec,
-  EngineExecSpec,
-  RunEvents,
-  RunningContainer,
-  SessionSpec,
+import {
+  type CommandSpec,
+  type ContainerBackend,
+  type EngineContainer,
+  type EngineContainerSpec,
+  type EngineExecSpec,
+  type RunEvents,
+  type RunningContainer,
+  type SessionSpec,
+  isCommandSpec,
 } from '../backend';
 import { sandboxCheckReply, localLlmReply } from '../check-replies';
 import { type PageReadingNetwork, engineExecKillArgs, execPidFile, pageReadingProxyEnv } from '../docker-args';
@@ -18,12 +19,18 @@ import { MEMORY_EVENTS_COMMAND, commandRanOutOfMemory, oomKillCount } from '../o
 import type { ContainerRuntimeRefusal, SandboxCheckReply, ScreenshotReply } from '../protocol';
 import { MAX_SCREENSHOT_OUTPUT_BYTES, screenshotInput, screenshotResults, screenshotRunLimitMs } from '../screenshot';
 import type { KubeApi, PodStatus } from './api';
-import { containerRuntimeEnv, containerRuntimeSettings } from '../container-runtime';
-import { createKubernetesPageReading } from './page-reading';
+import { CHAIN_REFUSED_EXIT, containerRuntimeEnv, containerRuntimeSettings } from '../container-runtime';
+import { type KubernetesPageReadingDeps, createKubernetesPageReading } from './page-reading';
 import {
   type PodSettings,
+  BRIDGE_INIT,
+  CONTAINER_RUNTIME_KIND,
+  DELIVER_KEY_COMMAND,
+  RUNTIME_API,
   anySessionSelector,
   commandPod,
+  egressPod,
+  CHAIN_CHECK_INIT,
   engineContainerPod,
   engineExecCommand,
   envSecret,
@@ -33,7 +40,8 @@ import {
   sandboxCheckPod,
   screenshotPod,
   screenshotSelector,
-  runtimePodParts,
+  bridgeParts,
+  runtimePod,
   sessionPod,
 } from './pod-spec';
 import type { V1Pod } from '@kubernetes/client-node';
@@ -71,10 +79,34 @@ export interface KubernetesBackendOptions {
   pageReadingSessions?: number;
   /** Replaced in tests: how long the self-test may take. */
   probeLimitMs?: number;
+  /** `host:port` addresses that a session pod must not reach (the runner, BuildKit, the API server, the metadata service): passed to the page-reading self-test. */
+  forbiddenTargets?: string[];
+}
+
+/** A backend that can also try what a session pod's network reaches. */
+export interface KubernetesBackend extends ContainerBackend {
+  /** Runs a pod with a session pod's labels that tries to connect to each target; the ones it reached, or why it could not run. */
+  networkProbe(targets: string[]): Promise<{ reached: string[] } | { problem: string }>;
 }
 
 /** How long a session pod with a container runtime may take to get its sidecar going (image pull and the Docker API's wait), before the agent starts. */
 const RUNTIME_START_MS = 3 * 60_000;
+
+/** The check of the working directory's chain failed: the session is failed with its message (a link there may mean an escape), never run on without it. */
+class ChainRefusedError extends Error {}
+
+/** The message of a failed chain check in a pod's status, or null: its own termination message, or that it ended, or could not start. */
+function chainCheckFailure(status: PodStatus): string | null {
+  const c = status.init?.find((init) => init.name === CHAIN_CHECK_INIT);
+  if (!c) return null;
+  if (c.waiting && FATAL_WAITING.has(c.waiting.reason))
+    return `The working copy was not used: its check could not start (${c.waiting.reason}: ${firstLine(c.waiting.message)}).`;
+  if (c.terminated && c.terminated.exitCode !== 0)
+    return c.terminated.exitCode === CHAIN_REFUSED_EXIT && c.terminated.message
+      ? firstLine(c.terminated.message)
+      : `The working copy was not used: its check failed (exit ${c.terminated.exitCode}).`;
+  return null;
+}
 
 /** The sidecar (or the step before it) could not start; the session is refused as having no container runtime, not failed. */
 class RuntimeStartError extends Error {}
@@ -123,7 +155,7 @@ const sink = (write: (chunk: Buffer) => void) =>
   });
 
 /** The backend that runs sessions and commands as pods of the runner's namespace, with the Kubernetes API. */
-export function createKubernetesBackend(options: KubernetesBackendOptions): ContainerBackend {
+export function createKubernetesBackend(options: KubernetesBackendOptions): KubernetesBackend {
   const { api, settings } = options;
   const log = options.log ?? ((line: string) => runnerLog.info(line));
   const { limits } = settings;
@@ -160,6 +192,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
       if (stopped()) return null;
       const status = await api.podStatus(name);
       if (!status) throw new Error('the pod was removed before it started');
+      const unchecked = chainCheckFailure(status);
+      if (unchecked) throw new ChainRefusedError(unchecked);
       if (status.started || status.terminated) return status;
       if (runtime) {
         const problem = runtimeStartProblem(status, Date.now() - began > (options.runtimeStartMs ?? RUNTIME_START_MS));
@@ -216,8 +250,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     env: Record<string, string>;
     events: RunEvents;
     attach: boolean;
-    /** The pod has a container runtime sidecar: its failure to start is a refusal of the runtime. */
+    /** The pod has a container runtime: its failure to start is a refusal of the runtime. */
     runtime?: boolean;
+    /** Runs once the pod is made, alongside waiting for it to start (the bridge's key is delivered while the agent waits for the socket); its failure fails the run. */
+    afterCreate?: () => Promise<void>;
   }): RunningContainer {
     const { name, events } = input;
     const stdin = new PassThrough();
@@ -259,6 +295,13 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
       created = true;
       await api.createPod(input.pod(image));
       log(`${input.where} (${image})`);
+      if (input.afterCreate)
+        void input.afterCreate().catch((error: Error) =>
+          fail(`The container runtime could not be started: ${error.message}`, {
+            code: 'container-runtime-unavailable',
+            reason: 'failed',
+          }),
+        );
       if (removed) return finishRemoved();
       const started = await waitStarted(name, () => removed, input.runtime);
       if (!started) return finishRemoved();
@@ -296,12 +339,14 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
         outOfMemory: terminated?.oomKilled ?? false,
       });
     })().catch((error: Error) =>
-      error instanceof RuntimeStartError
-        ? fail(`The container runtime could not be started: ${error.message}`, {
-            code: 'container-runtime-unavailable',
-            reason: 'failed',
-          })
-        : fail(`the pod ${name} could not be run: ${error.message}`),
+      error instanceof ChainRefusedError
+        ? fail(error.message)
+        : error instanceof RuntimeStartError
+          ? fail(`The container runtime could not be started: ${error.message}`, {
+              code: 'container-runtime-unavailable',
+              reason: 'failed',
+            })
+          : fail(`the pod ${name} could not be run: ${error.message}`),
     );
 
     return {
@@ -322,6 +367,76 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
 
   const imageFor = (image: string | undefined) => () => images.reference(image || AGENT_BASE_IMAGE);
 
+  /** The runtime pod's parts for page reading (DAIL-2649); none when the runtime is off here or the runner does not know its own image. */
+  const runtimeBuilder: KubernetesPageReadingDeps['runtime'] = (() => {
+    const configured = options.containerRuntime;
+    const runnerImage = options.egressProxyImage?.trim();
+    if (!configured || !('settings' in configured) || configured.settings.mode !== 'rootless' || !runnerImage)
+      return undefined;
+    const runtime = configured.settings;
+    return {
+      pod: ({ name, spec, proxy }) => {
+        if (!spec.containerRuntime) return { problem: 'the session has no container runtime' };
+        return runtimePod(settings, {
+          name,
+          instance,
+          project: spec.project,
+          image: runtime.image,
+          cwd: spec.cwd,
+          readOnly: !isCommandSpec(spec) && spec.readOnly === true,
+          memory: runtime.memory,
+          ...(runtime.cpus ? { cpus: runtime.cpus } : {}),
+          disk: runtime.disk,
+          runnerImage,
+          ...(spec.containerRuntime.minApiVersion ? { minApiVersion: spec.containerRuntime.minApiVersion } : {}),
+          proxyEnv: pageReadingProxyEnv({ network: name, proxy }),
+        });
+      },
+      secret: (name, token) =>
+        envSecret(
+          settings,
+          name,
+          { DEVAILOOP_RUNTIME_TOKEN: token, DEVAILOOP_RUNTIME_API: RUNTIME_API },
+          instance,
+          CONTAINER_RUNTIME_KIND,
+        ),
+      started: async (name, stopped) => {
+        const refusal = { code: 'container-runtime-unavailable', reason: 'failed' } as const;
+        try {
+          const status = await waitStarted(name, stopped, true);
+          if (!status) return null;
+          if (status.terminated) return { problem: 'its pod ended as soon as it started', refusal };
+          return status.ip ? { ip: status.ip } : { problem: 'its pod has no address', refusal };
+        } catch (error) {
+          if (error instanceof RuntimeStartError) return { problem: error.message, refusal };
+          // The check of the working directory says why in its own words, and a link there may mean an escape: not a refusal of the runtime.
+          if (error instanceof ChainRefusedError) return { problem: error.message };
+          throw error;
+        }
+      },
+    };
+  })();
+
+  /** Hands a session pod's bridge the runtime's gate and the token, once it runs: by exec, with the key on its standard input (never in an argument, the pod's spec or the agent's environment). */
+  async function deliverKey(pod: string, key: { gate: string; token: string }): Promise<void> {
+    const until = Date.now() + (options.runtimeStartMs ?? RUNTIME_START_MS);
+    for (;;) {
+      const status = await api.podStatus(pod);
+      if (!status) throw new Error('the pod was removed before the runtime bridge started');
+      if (status.init?.find((c) => c.name === BRIDGE_INIT)?.running) break;
+      if (Date.now() > until) throw new Error('the runtime bridge did not start in time');
+      await wait(pollMs);
+    }
+    const run = await api.exec(pod, DELIVER_KEY_COMMAND, {
+      container: BRIDGE_INIT,
+      stdin: Readable.from([`${key.token}\n${key.gate}\n`]),
+      stdout: sink(() => {}),
+      stderr: sink(() => {}),
+    });
+    const code = await run.exit;
+    if (code !== 0) throw new Error(`the runtime bridge did not receive its key (exit ${code ?? 'unknown'})`);
+  }
+
   const runPageReading = createKubernetesPageReading({
     api,
     settings,
@@ -332,22 +447,50 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     refollowMs: options.pollMs,
     name: podName,
     waitStarted,
+    forbidden: options.forbiddenTargets ?? [],
     runProbe: (pod, limitMs) => runCheck(pod, options.probeLimitMs ?? limitMs),
-    startSession: ({ name, net, spec, env }, events) =>
-      launch({
+    ...(runtimeBuilder ? { runtime: runtimeBuilder } : {}),
+    start: ({ name, net, spec, env, runtime }, events) => {
+      const proxyEnv = { ...env, ...pageReadingProxyEnv(net) };
+      if (isCommandSpec(spec)) {
+        // Kubernetes runners have no port forward (DAIL-2462): a client on localhost gets a refused connection.
+        if (runtime)
+          events.stderr(
+            Buffer.from(
+              'Published ports are not reachable from the shell: Kubernetes runners do not forward them; run clients inside a container instead\n',
+            ),
+          );
+        const parts = runtime ? runtimeParts() : undefined;
+        return launch({
+          name,
+          where: `started ${name} in ${spec.cwd}, page reading through ${net.proxy} (command)`,
+          image: imageFor(spec.image),
+          pod: (image) =>
+            commandPod(settings, {
+              ...commandPodInput(name, spec, image),
+              pageReading: true,
+              hasEnv: true,
+              ...(parts ? { runtime: parts } : {}),
+            }),
+          env: { ...proxyEnv, ...(runtime ? containerRuntimeEnv() : {}) },
+          events,
+          attach: false,
+          runtime: Boolean(spec.containerRuntime),
+          ...(runtime ? { afterCreate: () => deliverKey(name, runtime) } : {}),
+        });
+      }
+      return launch({
         name,
         where: `started ${name} in ${spec.cwd}, page reading through ${net.proxy}`,
         image: imageFor(spec.image),
         pod: (image) => sessionPod(settings, sessionPodInput(name, spec, image, true, net)),
-        env: {
-          ...env,
-          ...pageReadingProxyEnv(net),
-          ...(spec.containerRuntime ? containerRuntimeEnv() : {}),
-        },
+        env: { ...proxyEnv, ...(spec.containerRuntime ? containerRuntimeEnv() : {}) },
         events,
         attach: true,
         runtime: Boolean(spec.containerRuntime),
-      }),
+        ...(runtime ? { afterCreate: () => deliverKey(name, runtime) } : {}),
+      });
+    },
   });
 
   /** Why a session's container runtime is refused on this runner (the operator's opt-in, DAIL-2151), or null. */
@@ -369,6 +512,25 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     return null;
   }
 
+  /** The bridge's parts of a pod that has a container runtime; the caller has checked that the runner can make them. */
+  function runtimeParts() {
+    return bridgeParts({ bridgeImage: options.egressProxyImage?.trim() ?? '' });
+  }
+
+  function commandPodInput(name: string, spec: CommandSpec, image: string) {
+    return {
+      name,
+      project: spec.project,
+      image,
+      instance,
+      cwd: spec.cwd,
+      script: spec.script,
+      allowedDomains: spec.allowedDomains,
+      denyRead: spec.denyRead,
+      ...(spec.denyWrite ? { denyWrite: spec.denyWrite } : {}),
+    };
+  }
+
   function sessionPodInput(
     name: string,
     spec: SessionSpec,
@@ -379,21 +541,11 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     const configured = options.containerRuntime;
     const runtime =
       spec.containerRuntime && net && configured && 'settings' in configured && options.egressProxyImage?.trim()
-        ? runtimePodParts({
-            bridgeImage: options.egressProxyImage.trim(),
-            image: configured.settings.image,
-            agentImage: image,
-            cwd: spec.cwd,
-            readOnly: spec.readOnly === true,
-            memory: configured.settings.memory,
-            ...(configured.settings.cpus ? { cpus: configured.settings.cpus } : {}),
-            disk: configured.settings.disk,
-            ...(spec.containerRuntime.minApiVersion ? { minApiVersion: spec.containerRuntime.minApiVersion } : {}),
-            proxyEnv: pageReadingProxyEnv(net),
-          })
+        ? bridgeParts({ bridgeImage: options.egressProxyImage.trim() })
         : undefined;
     return {
       ...(runtime ? { runtime } : {}),
+      ...(options.egressProxyImage?.trim() ? { runnerImage: options.egressProxyImage.trim() } : {}),
       name,
       project: spec.project,
       image,
@@ -546,6 +698,33 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
   }
 
   return {
+    async networkProbe(targets) {
+      const image = options.egressProxyImage?.trim();
+      if (!image) return { problem: 'the runner does not know its own image (DEVAILOOP_RUNNER_IMAGE)' };
+      const result = await runCheck(
+        egressPod(settings, {
+          name: podName('probe'),
+          image,
+          instance,
+          role: 'network-probe',
+          env: { DEVAILOOP_EGRESS_FORBIDDEN: targets.join(',') },
+        }),
+        60_000,
+      );
+      if ('problem' in result) return result;
+      try {
+        const failures = (
+          JSON.parse(result.output.trim().split('\n').pop() ?? '') as { failures: { check?: string; detail: string }[] }
+        ).failures;
+        if (result.code !== 0 || !Array.isArray(failures)) throw new Error('no result');
+        const unresolved = failures.filter((failure) => failure.check === 'unresolved');
+        if (unresolved.length > 0)
+          return { problem: `the probe could not try ${unresolved.map((failure) => failure.detail).join(', ')}` };
+        return { reached: failures.map((failure) => failure.detail.replace(/^reached /, '')) };
+      } catch {
+        return { problem: `the probe pod gave no result (exit ${result.code})` };
+      }
+    },
     kind: 'kubernetes',
     memoryLimit: limits.memory,
     defaultImage: AGENT_BASE_IMAGE,
@@ -573,31 +752,17 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
 
     runCommand(spec: CommandSpec, events) {
       const name = podName('command');
-      if (spec.pageReading || spec.containerRuntime) {
-        // A command behind the egress proxy, or with a sidecar, is the Docker backend's for now.
-        queueMicrotask(() =>
-          events.error('The container runtime is not available: commands on Kubernetes workers do not have one yet', {
-            code: 'container-runtime-unavailable',
-            reason: 'not-supported',
-          }),
-        );
+      const refused = spec.containerRuntime ? runtimeRefusal() : null;
+      if (refused) {
+        queueMicrotask(() => events.error(refused.message, refused.refusal));
         return { name, write: () => undefined, end: () => undefined, signal: () => undefined, remove: () => undefined };
       }
+      if (spec.pageReading) return runPageReading(spec, events);
       return launch({
         name,
         where: `started ${name} in ${spec.cwd}`,
         image: imageFor(spec.image),
-        pod: (image) =>
-          commandPod(settings, {
-            name,
-            project: spec.project,
-            image,
-            instance,
-            cwd: spec.cwd,
-            script: spec.script,
-            allowedDomains: spec.allowedDomains,
-            denyRead: spec.denyRead,
-          }),
+        pod: (image) => commandPod(settings, commandPodInput(name, spec, image)),
         env: {},
         events,
         attach: false,
@@ -629,6 +794,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
         if (gone) return null;
         await api.createPod(
           engineContainerPod(settings, {
+            ...(options.egressProxyImage?.trim() ? { runnerImage: options.egressProxyImage.trim() } : {}),
             name,
             project: spec.project,
             image,
@@ -793,10 +959,11 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Cont
     },
 
     async busyReason() {
+      // The short-lived probe pods (self-tests and the network check) are not work.
       const pods = [
         ...(await api.listPods(ownSelector(settings))),
         ...(await api.listPods(screenshotSelector(settings))),
-      ];
+      ].filter((pod) => !pod.name.includes('-probe-'));
       return pods.length > 0 ? 'a session, command, engine or screenshot pod is still running' : null;
     },
   };

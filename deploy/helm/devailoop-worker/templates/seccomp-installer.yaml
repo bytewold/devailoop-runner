@@ -34,24 +34,38 @@ spec:
       {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 1
-      containers:
-        - name: installer
-          # The worker image itself, so that no other image has to be pulled.
+      # The profile is copied once, by an init container that has the node's folder and then ends. The container that stays
+      # has no volume, no capability and no root: an exec into it (which the runner's Role allows on every pod when
+      # runner.admissionPolicy.enabled is false) reaches nothing of the node. Only <hostPath>/devailoop is mounted, never the
+      # kubelet's whole seccomp folder, so another workload's profile is out of reach too. The image is the worker's own and
+      # needs sh, install, mv and sleep (docker/worker.Dockerfile is node:24-bookworm-slim, which has them). A changed profile
+      # changes the checksum annotation, so helm upgrade rolls the pods and rewrites the file; nothing rewrites it otherwise.
+      initContainers:
+        - name: install
           image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - /bin/sh
             - -c
-            - 'while true; do install -D -m 0644 /profile/agent.json /host-seccomp/devailoop/agent.json; sleep 300; done'
+            - |
+              set -eu
+              if [ ! -w /host-seccomp ]; then
+                echo "cannot write {{ trimSuffix "/" .Values.seccompInstaller.hostPath }}/devailoop on this node: it must be owned by root (uid 0) and writable by its owner. Change its owner or remove it, then delete this pod." >&2
+                exit 1
+              fi
+              install -m 0644 /profile/agent.json /host-seccomp/.agent.json.tmp
+              mv -f /host-seccomp/.agent.json.tmp /host-seccomp/agent.json
           securityContext:
+            # Root as the owner of the folder the kubelet made (0755), without DAC_OVERRIDE.
             runAsUser: 0
             runAsNonRoot: false
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
               drop:
                 - ALL
-              add:
-                - DAC_OVERRIDE
           {{- with .Values.seccompInstaller.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -62,13 +76,35 @@ spec:
               readOnly: true
             - name: host-seccomp
               mountPath: /host-seccomp
+      containers:
+        - name: wait
+          image: "{{ required "image.repository is required: the worker image you built and pushed" .Values.image.repository }}:{{ required "image.tag is required: the worker image you built and pushed" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sleep
+            - infinity
+          securityContext:
+            runAsUser: 65534
+            runAsGroup: 65534
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
+          {{- with .Values.seccompInstaller.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       volumes:
         - name: profile
           configMap:
             name: {{ include "devailoop-worker.fullname" . }}-seccomp
         - name: host-seccomp
           hostPath:
-            path: {{ .Values.seccompInstaller.hostPath | quote }}
+            path: {{ printf "%s/devailoop" (trimSuffix "/" .Values.seccompInstaller.hostPath) | quote }}
             type: DirectoryOrCreate
       {{- with .Values.nodeSelector }}
       nodeSelector:

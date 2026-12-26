@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { HOME_SHELL_FILES, PROTECTED_PATHS, homeDenyWrite, workingCopyDenyWrite } from '@devailoop/runner-shared';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { type AddressInfo, type Server, createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -172,5 +174,31 @@ describe('running a command through the runner', () => {
     const pending = runCommandInContainer(address, input, () => {}, controller.signal);
     setTimeout(() => controller.abort(), 200);
     expect(await pending).toMatchObject({ kind: 'failed' });
+  });
+});
+
+describe('the protected paths of every command request', () => {
+  const home = '/data/projects/SHOP/home';
+  const cwd = '/data/projects/SHOP/working-copies/SHOP-1';
+  const denyWriteOf = (extra: object) =>
+    JSON.parse(commandSandboxSettings({ project: 'SHOP', cwd, allowedDomains: [], denyRead: [], ...extra })).filesystem
+      .denyWrite;
+
+  it('carry every home entry of PROTECTED_PATHS and every shell startup file, and nothing of the working copy', () => {
+    const denyWrite = denyWriteOf({});
+    for (const entry of PROTECTED_PATHS.filter((e) => e.base === 'home')) {
+      expect(denyWrite).toContain(join(home, entry.path));
+    }
+    for (const name of HOME_SHELL_FILES) expect(denyWrite).toContain(join(home, name));
+    expect(denyWrite).toEqual(homeDenyWrite(home));
+  });
+
+  it('add what the worker sends, as the Test command sends the working copy entries', () => {
+    const sent = workingCopyDenyWrite(cwd);
+    expect(denyWriteOf({ denyWrite: sent })).toEqual([...sent, ...homeDenyWrite(home)]);
+  });
+
+  it('add nothing when nothing is writable', () => {
+    expect(denyWriteOf({ readOnly: true })).toEqual([]);
   });
 });

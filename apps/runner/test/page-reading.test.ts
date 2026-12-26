@@ -76,7 +76,7 @@ describe('page-reading docker arguments', () => {
   });
 
   it('gives the proxy and the self-test no model endpoint for a command', () => {
-    expect(egressProxyEnv({ session: 's', sites: ['a.com'] }).DEVAILOOP_EGRESS_MODEL).toBe('');
+    expect(egressProxyEnv({ session: 's', sites: ['a.com'], model: undefined }).DEVAILOOP_EGRESS_MODEL).toBe('');
     const probe = egressProbeRunArgs({ name: 'c1', net, image: 'sha256:abc', owner: 'vol' });
     expect(probe).toContain('DEVAILOOP_EGRESS_MODEL=');
   });
@@ -149,14 +149,31 @@ function harness(
     imageMs?: number;
     runtime?: PageReadingDeps['runtime'];
     proxyOomKilled?: boolean;
+    /** Answers a docker call itself, or leaves it to the fake. */
+    hook?: (args: string[]) => Promise<{ code: number; stdout: string; stderr: string } | undefined>;
   } = {},
 ) {
   const execs: string[][] = [];
   const proxy = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+  // The first proxy is the session's, which a test makes listen with `listening()`; the container runtime's second one, when it is
+  // spawned, listens on its own network's address at once.
+  const spawned: string[][] = [];
+  const spawnEnvs: Record<string, string>[] = [];
+  const runtimeProxies: EventEmitter[] = [];
   const docker: Docker = {
-    spawn: () => proxy as never,
+    spawn: (args, env) => {
+      spawned.push(args);
+      spawnEnvs.push((env ?? {}) as Record<string, string>);
+      if (spawned.length === 1) return proxy as never;
+      const second = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+      runtimeProxies.push(second);
+      setImmediate(() => second.stdout.write('{"event":"listening","session":"x","address":"172.21.0.2:3128"}\n'));
+      return second as never;
+    },
     async exec(args) {
       execs.push(args);
+      const answered = await options.hook?.(args);
+      if (answered) return answered;
       const key = `${args[0]} ${args[1] ?? ''}`.trim();
       if (options.slow === 'create' && key === 'network create') await new Promise((r) => setTimeout(r, 50));
       if (options.slow === 'probe' && args[0] === 'run') await new Promise((r) => setTimeout(r, 50));
@@ -217,7 +234,7 @@ function harness(
     pageReading: { sites: ['example.com'] },
   });
   const listening = () => proxy.stdout.write('{"event":"listening","session":"x","address":"172.20.0.2:3128"}\n');
-  return { run, spec, events, execs, proxy, started, written, listening };
+  return { run, spec, events, execs, proxy, started, written, listening, spawned, spawnEnvs, runtimeProxies };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -355,7 +372,7 @@ describe('a page-reading session', () => {
     h.run(h.spec(), h.events);
     await settle();
     expect(h.events.error).toHaveBeenCalledWith(
-      expect.stringMatching(/^Busy: 1 page-reading sessions are already running/),
+      expect.stringMatching(/^Busy: 1 page-reading sessions and commands are already running/),
       { code: 'page-reading-unavailable', reason: 'busy' },
     );
   });
@@ -518,6 +535,131 @@ describe('a page-reading session with a container runtime', () => {
     await settle();
     expect(h.started).toHaveLength(0);
     expect(h.events.error).toHaveBeenCalledWith('off', refusal);
+  });
+
+  describe("the container runtime's own network and proxy", () => {
+    const runtimeOptions = (
+      hook?: Parameters<typeof harness>[0] extends infer O ? (O extends { hook?: infer K } ? K : never) : never,
+    ) => {
+      const prepare = vi.fn(async () => ({ prepared: { env: {}, socketVolume: 'sock-vol', release: async () => {} } }));
+      return { prepare, h: harness({ runtime: { prepare }, hook }) };
+    };
+
+    it('puts the sidecar on a second internal network with a proxy that has the sites and no model, and the session on the first', async () => {
+      const { prepare, h } = runtimeOptions();
+      h.run(ask(h), h.events);
+      await settle();
+      h.listening();
+      await settle();
+      expect(h.execs.filter((a) => a[0] === 'network' && a[1] === 'create')).toHaveLength(2);
+      expect(h.spawned).toHaveLength(2);
+      const [session, runtime] = h.spawned;
+      // Not the session's proxy: it has no way to the host's Local LLM, and the memory of one that relays pulls.
+      expect(session!.join(' ')).toContain('host.docker.internal:host-gateway');
+      expect(session!.join(' ')).toContain('--memory 128m');
+      expect(runtime!.join(' ')).not.toContain('host.docker.internal');
+      expect(runtime!.join(' ')).toContain('--memory 512m');
+      expect(runtime![runtime!.indexOf('--network') + 1]).not.toBe(session![session!.indexOf('--network') + 1]);
+      expect(h.spawnEnvs[0]).toMatchObject({ DEVAILOOP_EGRESS_MODEL: 'api.anthropic.com:443' });
+      expect(h.spawnEnvs[1]).toMatchObject({ DEVAILOOP_EGRESS_MODEL: '', DEVAILOOP_EGRESS_SITES: '["example.com"]' });
+      // The sidecar is prepared on the runtime's network, and the session container keeps the first one's proxy.
+      const given = (prepare.mock.calls[0] as unknown as [{ net: { network: string; proxy: string } }])[0].net;
+      expect(given).toEqual({ network: expect.any(String) as string, proxy: '172.21.0.2:3128' });
+      expect(given.network).not.toBe(session![session!.indexOf('--network') + 1]);
+      expect(h.started[0]!.env).toMatchObject({ HTTPS_PROXY: 'http://172.20.0.2:3128' });
+    });
+
+    it("self-tests the runtime's network: the model endpoint refused, the session's proxy out of reach", async () => {
+      const { h } = runtimeOptions();
+      h.run(ask(h), h.events);
+      await settle();
+      h.listening();
+      await settle();
+      const probes = h.execs.filter((a) => a.includes('/app/dist/egress-probe.js'));
+      expect(probes).toHaveLength(2);
+      expect(probes[0]!.join(' ')).not.toContain('DEVAILOOP_EGRESS_REFUSED');
+      expect(probes[1]).toEqual(expect.arrayContaining(['DEVAILOOP_EGRESS_PROXY=172.21.0.2:3128']));
+      expect(probes[1]).toContain('DEVAILOOP_EGRESS_REFUSED=api.anthropic.com:443');
+      expect(probes[1]).toContain('DEVAILOOP_EGRESS_FORBIDDEN=172.20.0.2:3128');
+      expect(probes[1]).toContain('DEVAILOOP_EGRESS_MODEL=');
+    });
+
+    it("leaves the model out of the refused targets when the Project's own list names it", async () => {
+      const { h } = runtimeOptions();
+      h.run({ ...ask(h), pageReading: { sites: ['api.anthropic.com'] } }, h.events);
+      await settle();
+      h.listening();
+      await settle();
+      const probes = h.execs.filter((a) => a.includes('/app/dist/egress-probe.js'));
+      expect(probes[1]!.join(' ')).not.toContain('DEVAILOOP_EGRESS_REFUSED');
+    });
+
+    it('refuses the session, naming the runtime network, when its self-test fails, and removes both networks and proxies', async () => {
+      let probes = 0;
+      const { prepare, h } = runtimeOptions(async (args) =>
+        // The first probe passes; the second says the model endpoint got through.
+        args.includes('/app/dist/egress-probe.js') && ++probes === 2
+          ? {
+              code: 0,
+              stdout:
+                '{"failures":[{"check":"refused target","reason":"check-failed","detail":"the proxy answered 200 for api.anthropic.com:443, not a refusal"}]}\n',
+              stderr: '',
+            }
+          : undefined,
+      );
+      const exec = h.execs;
+      h.run(ask(h), h.events);
+      await settle();
+      h.listening();
+      await settle();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(h.started).toHaveLength(0);
+      expect(h.events.error).toHaveBeenCalledWith(
+        expect.stringContaining("Network check failed: the container runtime's network: the proxy answered 200"),
+        { code: 'page-reading-unavailable', reason: 'check-failed' },
+      );
+      const gone = removed(exec).flat();
+      expect(gone.filter((a) => a.startsWith('devailoop-egress-'))).toHaveLength(2);
+      expect(gone.filter((a) => a.startsWith('devailoop-proxy-'))).toHaveLength(2);
+    });
+
+    it("says it was the container runtime's proxy that ran out of memory, with its 512 MiB, not the session's", async () => {
+      const h2 = harness({
+        proxyOomKilled: true,
+        runtime: {
+          prepare: async () => ({ prepared: { env: {}, socketVolume: 'sock-vol', release: async () => {} } }),
+        },
+      });
+      h2.run(ask(h2), h2.events);
+      await settle();
+      h2.listening();
+      await settle();
+      expect(h2.started).toHaveLength(1);
+      h2.runtimeProxies[0]!.emit('close');
+      await settle();
+      const said = h2.events.stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      expect(said).toContain(
+        "The container runtime's egress proxy was killed: it ran out of memory (its limit is 512 MiB)",
+      );
+      expect(said).not.toContain("The session's egress proxy");
+    });
+
+    it("names the container runtime's network when it cannot be made", async () => {
+      let creates = 0;
+      const { h } = runtimeOptions(async (args) =>
+        args[0] === 'network' && args[1] === 'create' && ++creates === 2
+          ? { code: 1, stdout: '', stderr: 'no pool left\nmore' }
+          : undefined,
+      );
+      h.run(ask(h), h.events);
+      await settle();
+      h.listening();
+      await settle();
+      expect(h.events.error).toHaveBeenCalledWith(
+        "Not configured: the container runtime's network could not be set up: no pool left; see docs/agent-containers.md.",
+        { code: 'page-reading-unavailable', reason: 'not-configured' },
+      );
+    });
   });
 
   it('refuses as not supported when the runner has no container runtime', async () => {

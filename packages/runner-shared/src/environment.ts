@@ -24,8 +24,10 @@ function instructions(dockerfile: string): string[] {
     const line = raw.trim();
     // A comment inside a continued instruction is skipped, as Docker does.
     if (line.startsWith('#') || (line === '' && current === '')) continue;
-    current += `${current ? ' ' : ''}${line.replace(/\\$/, '').trim()}`;
-    if (!line.endsWith('\\')) {
+    // A backslash continues the line only when it is not itself escaped by another before it.
+    const continued = /(?<!\\)(?:\\\\)*\\$/.test(line);
+    current += `${current ? ' ' : ''}${continued ? line.slice(0, -1).trim() : line}`;
+    if (!continued) {
       if (current) found.push(current);
       current = '';
     }
@@ -95,16 +97,26 @@ export function isEnvironmentImageOf(projectId: number, image: string): boolean 
 
 /**
  * Where each Project's directory is, in the worker's data directory: `projects/<code>`. It holds the
- * Project's Agent home (`home`) and its Tickets' working copies (`working-copies`), side by side. A
- * session's container mounts the whole directory, so pnpm can hard-link from the store in the home
- * into the working copy (links do not cross mounts), yet the sandbox lets the session write only in
- * the home and its own working copy: another Ticket's working copy is never writable to it.
+ * Project's Agent home (`home`) and its Tickets' working copies (`working-copies`), side by side, with `transfer` and the worker's
+ * `staging`. A session's container mounts only the home (read-write), `transfer` and `working-copies` (read-only) and its own
+ * working copy over `working-copies`, never the directory whole, so it cannot rename, remove or replace an entry of
+ * `working-copies` (DAIL-2764): another Ticket's working copy is never writable to it.
  */
 export const PROJECTS_DIR = 'projects';
 
+/**
+ * Makes sure a name that becomes one folder of a path (a Project code, a Ticket Number) cannot leave
+ * its parent: it throws on an empty name, "." and "..", and on a slash, backslash or NUL.
+ */
+export function assertPathSegment(value: string, what: string): string {
+  if (typeof value !== 'string' || value === '' || value === '.' || value === '..' || /[\\/\0]/.test(value))
+    throw new Error(`${what} is not a safe folder name: ${JSON.stringify(value)}`);
+  return value;
+}
+
 /** A Project's directory, given the data directory (/data in the worker and in every Agent container). */
 export function projectDirOf(dataDir: string, projectCode: string): string {
-  return `${dataDir.replace(/\/+$/, '')}/${PROJECTS_DIR}/${projectCode}`;
+  return `${dataDir.replace(/\/+$/, '')}/${PROJECTS_DIR}/${assertPathSegment(projectCode, 'The Project code')}`;
 }
 
 /**
@@ -118,7 +130,7 @@ export const AGENT_HOMES_DIR = 'agent-homes';
  * home stay with its own Project.
  */
 export function agentHomeOf(dataDir: string, projectCode: string): string {
-  return `${projectDirOf(dataDir, projectCode)}/home`;
+  return `${projectDirOf(dataDir, projectCode)}/${HOME_DIR}`;
 }
 
 /**
@@ -130,7 +142,7 @@ export const CLAUDE_CONFIGS_DIR = 'claude-configs';
 
 /** A Project's Claude Code directory, given the data directory (/data in the worker and in every Agent container). */
 export function claudeConfigOf(dataDir: string, projectCode: string): string {
-  return `${dataDir.replace(/\/+$/, '')}/${CLAUDE_CONFIGS_DIR}/${projectCode}`;
+  return `${dataDir.replace(/\/+$/, '')}/${CLAUDE_CONFIGS_DIR}/${assertPathSegment(projectCode, 'The Project code')}`;
 }
 
 /**
@@ -141,6 +153,12 @@ export const SHARED_CLAUDE_CONFIG_DIR = 'claude';
 
 /** Where each Ticket's working copy is, in its Project's directory: `projects/<code>/working-copies/<Ticket Number>`. */
 export const WORKING_COPIES_DIR = 'working-copies';
+
+/** A Project's Agent home, in its Project's directory (`agentHomeOf`). */
+export const HOME_DIR = 'home';
+
+/** Where the worker leaves what the Project's sessions may read but not write, in its Project's directory. */
+export const TRANSFER_DIR = 'transfer';
 
 /** The code of the Project a Ticket Number belongs to: everything before the last dash. */
 export function projectCodeOfTicket(ticketNumber: string): string {
@@ -154,7 +172,7 @@ export function workingCopiesOf(dataDir: string, projectCode: string): string {
 
 /** A Ticket's working copy, given the data directory (/data in the worker and in every Agent container). */
 export function workingCopyOf(dataDir: string, ticketNumber: string): string {
-  return `${workingCopiesOf(dataDir, projectCodeOfTicket(ticketNumber))}/${ticketNumber}`;
+  return `${workingCopiesOf(dataDir, projectCodeOfTicket(ticketNumber))}/${assertPathSegment(ticketNumber, 'The Ticket Number')}`;
 }
 
 /** Where each Repository's mirror is, in the data directory: `mirrors/<owner>/<name>.git`. Only the worker itself uses them. */
@@ -165,7 +183,7 @@ export const RELEVANCE_CHECKS_DIR = 'relevance-checks';
 
 /** A question's checkout of the default branch, given the data directory. Its path depends only on the Project and the question, so it is known before the checkout is made. */
 export function defaultBranchCheckoutOf(dataDir: string, projectCode: string, questionId: number): string {
-  return `${dataDir.replace(/\/+$/, '')}/${RELEVANCE_CHECKS_DIR}/${projectCode}/${questionId}`;
+  return `${dataDir.replace(/\/+$/, '')}/${RELEVANCE_CHECKS_DIR}/${assertPathSegment(projectCode, 'The Project code')}/${assertPathSegment(String(questionId), 'The question id')}`;
 }
 
 /** Where a chat on a Ticket that has no working copy is answered from, in the data directory. Always empty. */

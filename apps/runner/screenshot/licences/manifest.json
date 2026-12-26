@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "playwrightCore": "1.54.2",
-  "browserRevision": "chromium_headless_shell-1181",
-  "chromiumVersion": "139.0.7258.5"
+  "playwrightCore": "1.66.1",
+  "browserRevision": "chromium_headless_shell-1260",
+  "chromiumVersion": "161.0.8219.4"
 }

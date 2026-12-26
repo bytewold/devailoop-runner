@@ -11,7 +11,7 @@ import {
 import { type EnsureBaseImageInput, ensureBaseImageProblem } from './agent-base';
 import { PULLING_LOG, screenshotProblem } from './screenshot';
 import type { ContainerBackend, EngineContainer, RunEvents } from './backend';
-import { allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
+import { CHAT_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
 import { type EngineProfile, profileOf } from './engines';
 import { keepListProblem } from './images';
 import { containerRuntimeProblem, containerRuntimeSettings } from './container-runtime';
@@ -23,6 +23,7 @@ import {
   type ExitFrame,
   Frame,
   FrameReader,
+  MAX_REQUEST_FRAME_BYTES,
   type HelloReply,
   type PageReadingRefusal,
   type ContainerRuntimeRefusal,
@@ -39,10 +40,19 @@ export interface RunnerServerOptions {
   backend: ContainerBackend;
   log?: (line: string) => void;
   /** Makes the updater, given what it must ask of the runner: whether it is busy, and where to log. */
+  /** How long a connection may stay silent before its request frame; tests shorten it. */
+  requestFrameTimeoutMs?: number;
   updater: (hooks: { busy: () => Promise<string | null>; log: (line: string) => void }) => SelfUpdater;
 }
 
 const runnerLog = createLogger('runner');
+
+/** How long a connection may stay silent before it sends its request frame. */
+const REQUEST_FRAME_TIMEOUT_MS = 30_000;
+/** The most a connection may send while its request waits for the instance check. */
+const MAX_HELD_BYTES = 64 * 1024 * 1024;
+/** The most connections open at once; more are refused. */
+const MAX_CONNECTIONS = 512;
 
 /** Whether a value is a Project's id, as the runner takes it from a request. */
 const isProjectId = (value: unknown): value is number =>
@@ -60,10 +70,13 @@ function pageReadingRequestProblem(request: { pageReading?: { sites: string[] } 
 
 /** The problem with a request's `containerRuntime`: its own, or that it lacks `pageReading`, whose sites are its egress allowlist. */
 function containerRuntimeRequestProblem(request: {
+  cwd?: unknown;
   pageReading?: { sites: string[] };
   containerRuntime?: ContainerRuntimeRequest;
 }): string | null {
   if (request.containerRuntime === undefined) return null;
+  // A chat without a working copy has nothing to build in, and its directory is an empty read-only one of its own, never mounted into a sidecar.
+  if (request.cwd === CHAT_DIR) return 'containerRuntime is not for a chat without a working copy';
   const wanted = containerRuntimeProblem(request.containerRuntime);
   if (wanted) return `containerRuntime: ${wanted}`;
   // The sidecar's one way out is the session's egress proxy, whose allowlist is the Project's.
@@ -89,12 +102,21 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     outOfMemory: boolean,
     pageReadingLost = false,
     containerEnded = false,
+    machineMemory = false,
   ): ExitFrame => ({
     code,
     signal,
     ...(containerEnded ? { containerEnded: true as const } : {}),
     ...(pageReadingLost ? { pageReadingLost: true as const } : {}),
-    ...(outOfMemory ? { outOfMemory: { limit: backend.memoryLimit ?? '', backend: backend.kind } } : {}),
+    ...(outOfMemory
+      ? {
+          outOfMemory: {
+            limit: backend.memoryLimit ?? '',
+            backend: backend.kind,
+            ...(machineMemory ? { cause: 'machine' as const } : {}),
+          },
+        }
+      : {}),
   });
   const log = options.log ?? ((line: string) => runnerLog.info(line));
   // The instance the worker belongs to, once it has said.
@@ -162,9 +184,10 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
   }
 
   /** Passes a container's output on to the worker's connection. */
-  const outputTo = (socket: Socket): Pick<RunEvents, 'stdout' | 'stderr'> => ({
+  const outputTo = (socket: Socket): Pick<RunEvents, 'stdout' | 'stderr' | 'notice'> => ({
     stdout: (chunk) => void socket.write(encodeFrame(Frame.stdout, chunk)),
     stderr: (chunk) => void socket.write(encodeFrame(Frame.stderr, chunk)),
+    notice: (notice) => void socket.write(encodeFrame(Frame.notice, JSON.stringify(notice))),
   });
 
   async function serveSession(
@@ -220,9 +243,14 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           ended = true;
           refuseWith(socket, message, refusal);
         },
-        exit: ({ code, signal, outOfMemory, pageReadingLost }) => {
+        exit: ({ code, signal, outOfMemory, pageReadingLost, machineMemory }) => {
           ended = true;
-          socket.end(encodeFrame(Frame.exit, JSON.stringify(exitFrame(code, signal, outOfMemory, pageReadingLost))));
+          socket.end(
+            encodeFrame(
+              Frame.exit,
+              JSON.stringify(exitFrame(code, signal, outOfMemory, pageReadingLost, false, machineMemory)),
+            ),
+          );
         },
       },
     );
@@ -274,6 +302,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         script: request.script,
         allowedDomains: request.allowedDomains,
         denyRead: request.denyRead,
+        ...(request.denyWrite ? { denyWrite: request.denyWrite } : {}),
         ...(request.pageReading ? { pageReading: { sites: request.pageReading.sites } } : {}),
         ...(request.containerRuntime ? { containerRuntime: containerRuntimeOf(request.containerRuntime) } : {}),
       },
@@ -284,10 +313,12 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           clearTimeout(timer);
           refuseWith(socket, message, refusal);
         },
-        exit: ({ code, signal, outOfMemory }) => {
+        exit: ({ code, signal, outOfMemory, machineMemory }) => {
           ended = true;
           clearTimeout(timer);
-          socket.end(encodeFrame(Frame.exit, JSON.stringify(exitFrame(code, signal, outOfMemory))));
+          socket.end(
+            encodeFrame(Frame.exit, JSON.stringify(exitFrame(code, signal, outOfMemory, false, false, machineMemory))),
+          );
         },
       },
     );
@@ -350,10 +381,16 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     const started = await backend.startEngineContainer(
       { project: request.project, image: request.image || undefined, cwd: request.cwd, readOnly: request.readOnly },
       abort.signal,
-      ({ outOfMemory }) => {
+      ({ outOfMemory, machineMemory }) => {
         engineContainers.delete(handle);
         const ended: EngineEndedFrame = outOfMemory
-          ? { outOfMemory: { limit: backend.memoryLimit ?? '', backend: backend.kind } }
+          ? {
+              outOfMemory: {
+                limit: backend.memoryLimit ?? '',
+                backend: backend.kind,
+                ...(machineMemory ? { cause: 'machine' as const } : {}),
+              },
+            }
           : {};
         if (outOfMemory) socket.end(encodeFrame(Frame.ended, JSON.stringify(ended)));
         else socket.end();
@@ -410,7 +447,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           clearTimeout(timer);
           refuse(message);
         },
-        exit: ({ code, signal, outOfMemory, containerEnded }) => {
+        exit: ({ code, signal, outOfMemory, containerEnded, machineMemory }) => {
           ended = true;
           clearTimeout(timer);
           // The group's kill shows as an exit code of the shell (9), not as a signal: a command out of time is told as killed.
@@ -421,7 +458,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
               JSON.stringify(
                 timedOut && !outOfMemory
                   ? { code: null, signal: 'SIGKILL' }
-                  : exitFrame(code, signal, outOfMemory, false, containerEnded),
+                  : exitFrame(code, signal, outOfMemory, false, containerEnded, machineMemory),
               ),
             ),
           );
@@ -523,140 +560,162 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     socket.end(encodeFrame(Frame.reply, JSON.stringify(reply)));
   }
 
-  return createServer((socket) => {
+  const server = createServer((socket) => {
     socket.on('error', () => {});
+    // A connection that sends no request frame in time is dropped; the timeout is lifted once the request is taken.
+    socket.setTimeout(options.requestFrameTimeoutMs ?? REQUEST_FRAME_TIMEOUT_MS, () => socket.destroy());
     const state: { onFrame?: (type: number, payload: Buffer) => void } = {};
-    const reader = new FrameReader((type, payload) => {
-      if (state.onFrame) return state.onFrame(type, payload);
-      if (type !== Frame.request) {
-        socket.destroy();
-        return;
-      }
-      // Until the request is dealt with, nothing else from this connection is taken.
-      state.onFrame = () => {};
-      let request: RunnerRequest;
-      try {
-        request = JSON.parse(payload.toString('utf8')) as RunnerRequest;
-      } catch {
-        socket.end(encodeFrame(Frame.error, JSON.stringify({ message: 'the request is not JSON' })));
-        return;
-      }
-      const failed = (error: Error) => {
-        if (!socket.destroyed) socket.end(encodeFrame(Frame.error, JSON.stringify({ message: error.message })));
-      };
-      if (
-        updater.updating() &&
-        (request.kind === 'session' ||
+    const reader = new FrameReader(
+      (type, payload) => {
+        if (state.onFrame) return state.onFrame(type, payload);
+        if (type !== Frame.request) {
+          socket.destroy();
+          return;
+        }
+        socket.setTimeout(0);
+        // Until the request is dealt with, nothing else from this connection is taken.
+        state.onFrame = () => {};
+        let request: RunnerRequest;
+        try {
+          request = JSON.parse(payload.toString('utf8')) as RunnerRequest;
+        } catch {
+          socket.end(encodeFrame(Frame.error, JSON.stringify({ message: 'the request is not JSON' })));
+          return;
+        }
+        const failed = (error: Error) => {
+          if (!socket.destroyed) socket.end(encodeFrame(Frame.error, JSON.stringify({ message: error.message })));
+        };
+        if (
+          updater.updating() &&
+          (request.kind === 'session' ||
+            request.kind === 'command' ||
+            request.kind === 'engine-container' ||
+            request.kind === 'build-image' ||
+            request.kind === 'screenshot' ||
+            request.kind === 'ensure-base-image')
+        )
+          return void socket.end(
+            encodeFrame(
+              Frame.error,
+              JSON.stringify({ message: 'the runner is updating itself and takes no new work' }),
+            ),
+          );
+        if (
+          request.kind === 'session' ||
+          request.kind === 'command' ||
+          request.kind === 'build-image' ||
+          request.kind === 'screenshot' ||
+          request.kind === 'ensure-base-image' ||
+          request.kind === 'engine-container'
+        ) {
+          activeWork++;
+          socket.on('close', () => void activeWork--);
+        }
+        const makes =
+          request.kind === 'session' ||
           request.kind === 'command' ||
           request.kind === 'engine-container' ||
           request.kind === 'build-image' ||
-          request.kind === 'screenshot' ||
-          request.kind === 'ensure-base-image')
-      )
-        return void socket.end(
-          encodeFrame(Frame.error, JSON.stringify({ message: 'the runner is updating itself and takes no new work' })),
-        );
-      if (
-        request.kind === 'session' ||
-        request.kind === 'command' ||
-        request.kind === 'build-image' ||
-        request.kind === 'screenshot' ||
-        request.kind === 'ensure-base-image' ||
-        request.kind === 'engine-container'
-      ) {
-        activeWork++;
-        socket.on('close', () => void activeWork--);
-      }
-      const makes =
-        request.kind === 'session' ||
-        request.kind === 'command' ||
-        request.kind === 'engine-container' ||
-        request.kind === 'build-image' ||
-        request.kind === 'check-local-llm';
-      if (makes) {
-        // What the worker sends while the instance is looked at is held, then handed to whatever serves the request.
-        const held: [number, Buffer][] = [];
-        state.onFrame = (type, payload) => void held.push([type, payload]);
-        instanceProblem(request).then((why) => {
-          if (why) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: why })));
-          dispatch(request);
-          for (const [type, payload] of held) state.onFrame?.(type, payload);
-        }, failed);
-      } else dispatch(request);
+          request.kind === 'check-local-llm';
+        if (makes) {
+          // What the worker sends while the instance is looked at is held, then handed to whatever serves the request.
+          const held: [number, Buffer][] = [];
+          let heldBytes = 0;
+          state.onFrame = (type, payload) => {
+            heldBytes += payload.length;
+            if (heldBytes > MAX_HELD_BYTES) return void socket.destroy();
+            held.push([type, payload]);
+          };
+          instanceProblem(request)
+            .then((why) => {
+              if (why) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: why })));
+              dispatch(request);
+              for (const [type, payload] of held) state.onFrame?.(type, payload);
+            })
+            .catch(failed);
+        } else dispatch(request);
 
-      function dispatch(request: RunnerRequest) {
-        if (request.kind === 'session') {
-          serveSession(socket, request, state).catch(failed);
-        } else if (request.kind === 'command') {
-          serveCommand(socket, request, state).catch(failed);
-        } else if (request.kind === 'engine-container') {
-          serveEngineContainer(socket, request, state).catch(failed);
-        } else if (request.kind === 'engine-exec') {
-          serveEngineExec(socket, request, state).catch(failed);
-        } else if (request.kind === 'hello') {
-          updater.takeLastUpdate().then((lastUpdate) => {
-            const reply: HelloReply = {
-              protocolVersion: RUNNER_PROTOCOL_VERSION,
-              runnerVersion: process.env.DEVAILOOP_VERSION?.trim() || 'dev',
-              updates: updater.updates(),
-              backend: backend.kind,
-              containerRuntimeMode: (() => {
-                const found = containerRuntimeSettings(process.env);
-                return 'settings' in found ? found.settings.mode : 'none';
-              })(),
-              ...(lastUpdate ? { lastUpdate } : {}),
-              ...(updater.helperRunning() ? { swapping: true } : {}),
-            };
-            socket.end(encodeFrame(Frame.reply, JSON.stringify(reply)));
-          }, failed);
-        } else if (request.kind === 'self-update') {
-          updater
-            .request(request.version, request.digest)
-            .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
-        } else if (request.kind === 'check-sandbox') {
-          backend.checkSandbox().then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
-        } else if (request.kind === 'check-local-llm') {
-          const problem = localLlmCheckProblem(request);
-          if (problem) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: problem })));
-          backend
-            .checkLocalLlm(request)
-            .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
-        } else if (request.kind === 'build-image') {
-          serveBuild(socket, request).catch(failed);
-        } else if (request.kind === 'prune-images') {
-          const problem = keepListProblem(request.keep);
-          if (problem) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: problem })));
-          backend
-            .pruneEnvironmentImages(request.keep)
-            .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
-        } else if (request.kind === 'bind-instance') {
-          bindInstance(request.instance).then(
-            (reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))),
-            failed,
-          );
-        } else if (request.kind === 'screenshot') {
-          serveScreenshot(socket, request).catch(failed);
-        } else if (request.kind === 'ensure-base-image') {
-          serveEnsureBase(socket, request).catch(failed);
-        } else if (request.kind === 'base-image') {
-          backend
-            .baseImageId()
-            .then(
-              (id) => socket.end(encodeFrame(Frame.reply, JSON.stringify({ id } satisfies BaseImageReply))),
+        function dispatch(request: RunnerRequest) {
+          if (request.kind === 'session') {
+            serveSession(socket, request, state).catch(failed);
+          } else if (request.kind === 'command') {
+            serveCommand(socket, request, state).catch(failed);
+          } else if (request.kind === 'engine-container') {
+            serveEngineContainer(socket, request, state).catch(failed);
+          } else if (request.kind === 'engine-exec') {
+            serveEngineExec(socket, request, state).catch(failed);
+          } else if (request.kind === 'hello') {
+            updater.takeLastUpdate().then((lastUpdate) => {
+              const reply: HelloReply = {
+                protocolVersion: RUNNER_PROTOCOL_VERSION,
+                runnerVersion: process.env.DEVAILOOP_VERSION?.trim() || 'dev',
+                updates: updater.updates(),
+                backend: backend.kind,
+                containerRuntimeMode: (() => {
+                  const found = containerRuntimeSettings(process.env);
+                  return 'settings' in found ? found.settings.mode : 'none';
+                })(),
+                dockerHubMirror:
+                  backend.kind === 'docker' &&
+                  (() => {
+                    const found = containerRuntimeSettings(process.env);
+                    return 'settings' in found && found.settings.mirror !== undefined;
+                  })(),
+                ...(lastUpdate ? { lastUpdate } : {}),
+                ...(updater.helperRunning() ? { swapping: true } : {}),
+              };
+              socket.end(encodeFrame(Frame.reply, JSON.stringify(reply)));
+            }, failed);
+          } else if (request.kind === 'self-update') {
+            updater
+              .request(request.version, request.digest)
+              .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
+          } else if (request.kind === 'check-sandbox') {
+            backend.checkSandbox().then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
+          } else if (request.kind === 'check-local-llm') {
+            const problem = localLlmCheckProblem(request);
+            if (problem) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: problem })));
+            backend
+              .checkLocalLlm(request)
+              .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
+          } else if (request.kind === 'build-image') {
+            serveBuild(socket, request).catch(failed);
+          } else if (request.kind === 'prune-images') {
+            const problem = keepListProblem(request.keep);
+            if (problem) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: problem })));
+            backend
+              .pruneEnvironmentImages(request.keep)
+              .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
+          } else if (request.kind === 'bind-instance') {
+            bindInstance(request.instance).then(
+              (reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))),
               failed,
             );
-        } else {
-          socket.end(
-            encodeFrame(
-              Frame.error,
-              JSON.stringify({
-                message: `${UNKNOWN_REQUEST}: "${String((request as { kind?: unknown }).kind)}" (the worker and the runner do not match; update the older of the two)`,
-              }),
-            ),
-          );
+          } else if (request.kind === 'screenshot') {
+            serveScreenshot(socket, request).catch(failed);
+          } else if (request.kind === 'ensure-base-image') {
+            serveEnsureBase(socket, request).catch(failed);
+          } else if (request.kind === 'base-image') {
+            backend
+              .baseImageId()
+              .then(
+                (id) => socket.end(encodeFrame(Frame.reply, JSON.stringify({ id } satisfies BaseImageReply))),
+                failed,
+              );
+          } else {
+            socket.end(
+              encodeFrame(
+                Frame.error,
+                JSON.stringify({
+                  message: `${UNKNOWN_REQUEST}: "${String((request as { kind?: unknown }).kind)}" (the worker and the runner do not match; update the older of the two)`,
+                }),
+              ),
+            );
+          }
         }
-      }
-    });
+      },
+      () => (state.onFrame ? Number.POSITIVE_INFINITY : MAX_REQUEST_FRAME_BYTES),
+    );
     socket.on('data', (chunk: Buffer) => {
       try {
         reader.push(chunk);
@@ -665,4 +724,6 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
       }
     });
   });
+  server.maxConnections = MAX_CONNECTIONS;
+  return server;
 }

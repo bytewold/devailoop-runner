@@ -1,12 +1,19 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChildProcess } from 'node:child_process';
 import { agentBaseDockerfile, agentBaseRecipe } from '../src/agent-base';
-import { buildctlArgs, createKubernetesImages, type KubernetesImagesOptions } from '../src/kubernetes-images';
+import {
+  buildctlArgs,
+  buildctlDuRecords,
+  createKubernetesImages,
+  type KubernetesImagesOptions,
+} from '../src/kubernetes-images';
+import { createHash } from 'node:crypto';
+import { createImageRecord } from '../src/image-record';
 import { createRegistryClient, digestOf, type Manifest, type RegistryClient } from '../src/registry';
 
 const integrity = { 'linux-x64': `sha512-${'A'.repeat(86)}==`, 'linux-arm64': `sha512-${'B'.repeat(86)}==` };
@@ -65,12 +72,32 @@ function fakeRegistry(options: { deletable?: boolean } = {}) {
 /** A buildctl that pushes the image named in its arguments, as BuildKit would, and says what it was given. */
 function fakeBuildctl(
   registry: ReturnType<typeof fakeRegistry>,
-  outcome: { code: number; text?: string } = { code: 0 },
+  outcome: { code: number; text?: string; swap?: boolean } = { code: 0 },
 ) {
   const calls: string[][] = [];
+  /** What the runner does to BuildKit besides building (`prune`, `du`), in order, and how those answer. */
+  const upkeep: { commands: string[]; pruneCode: number; pruneError: string; left: string } = {
+    commands: [],
+    pruneCode: 0,
+    pruneError: '',
+    left: '',
+  };
   /** The DOCKER_CONFIG directory each build was given, and the config.json in it as buildctl would have read it. */
   const configs: { dir: string | undefined; json: string | null; writable: boolean }[] = [];
   const run = (args: string[], env: NodeJS.ProcessEnv = {}) => {
+    if (args[2] !== 'build') {
+      upkeep.commands.push(args[2]!);
+      const quick = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill(): void };
+      quick.stdout = new EventEmitter();
+      quick.stderr = new EventEmitter();
+      quick.kill = () => {};
+      setImmediate(() => {
+        if (args[2] === 'prune' && upkeep.pruneError) quick.stderr.emit('data', Buffer.from(upkeep.pruneError));
+        if (args[2] === 'du') quick.stdout.emit('data', Buffer.from(upkeep.left));
+        quick.emit('close', args[2] === 'prune' ? upkeep.pruneCode : 0);
+      });
+      return quick as unknown as ChildProcess;
+    }
     calls.push(args);
     const file = join(env.DOCKER_CONFIG ?? '/nonexistent', 'config.json');
     configs.push({
@@ -99,14 +126,22 @@ function fakeBuildctl(
                 : [],
           ),
         );
-        registry.put(reference!.slice(reference!.indexOf('/') + 1), tag!, labels as Record<string, string>);
+        const repository = reference!.slice(reference!.indexOf('/') + 1);
+        const pushed = registry.put(repository, tag!, labels as Record<string, string>);
+        const metadata = args[args.indexOf('--metadata-file') + 1]!;
+        writeFileSync(metadata, JSON.stringify({ 'containerimage.digest': pushed.digest }));
+        // Someone who can push moves the candidate tag to an image of their own before the runner reads it back.
+        if (outcome.swap) registry.put(repository, tag!, { 'devailoop.owner': 'owner-1' });
       }
       child.emit('close', outcome.code);
     });
     return child as unknown as ChildProcess;
   };
-  return { run, calls, configs };
+  return { run, calls, configs, upkeep };
 }
+
+const environmentHash = (dockerfile: string) =>
+  createHash('sha256').update(dockerfile, 'utf8').digest('hex').slice(0, 12);
 
 describe('buildctl arguments', () => {
   const args = buildctlArgs({
@@ -117,6 +152,7 @@ describe('buildctl arguments', () => {
     labels: { 'devailoop.environment': '3' },
     name: 'reg/p/devailoop-env-3:candidate-x',
     insecure: true,
+    metadataFile: '/d/metadata.json',
   });
   it('pins the base, labels the image and pushes it', () => {
     expect(args).toContain('context:devailoop-agent-base=docker-image://reg/p/devailoop-agent-base@sha256:abc');
@@ -138,6 +174,11 @@ describe('the registry login of buildctl', () => {
   beforeEach(async () => {
     agentBaseDir = (await mkdtemp(join(tmpdir(), 'k8s-base-'))) + '/';
     await writeFile(join(agentBaseDir, 'devailoop-display'), '#!/bin/sh\n');
+    await writeFile(join(agentBaseDir, 'devailoop-ports'), '#!/bin/sh\n');
+    await writeFile(join(agentBaseDir, 'devailoop-ports.sh'), '#!/bin/sh\n');
+    await mkdir(join(agentBaseDir, 'tools'));
+    await writeFile(join(agentBaseDir, 'tools/package.json'), '{}\n');
+    await writeFile(join(agentBaseDir, 'tools/package-lock.json'), '{}\n');
     mounted = await mkdtemp(join(tmpdir(), 'k8s-docker-config-'));
   });
   afterEach(async () => {
@@ -214,12 +255,17 @@ describe('images in a registry', () => {
   beforeEach(async () => {
     agentBaseDir = (await mkdtemp(join(tmpdir(), 'k8s-base-'))) + '/';
     await writeFile(join(agentBaseDir, 'devailoop-display'), '#!/bin/sh\n');
+    await writeFile(join(agentBaseDir, 'devailoop-ports'), '#!/bin/sh\n');
+    await writeFile(join(agentBaseDir, 'devailoop-ports.sh'), '#!/bin/sh\n');
+    await mkdir(join(agentBaseDir, 'tools'));
+    await writeFile(join(agentBaseDir, 'tools/package.json'), '{}\n');
+    await writeFile(join(agentBaseDir, 'tools/package-lock.json'), '{}\n');
   });
   afterEach(() => rm(agentBaseDir, { recursive: true, force: true }));
 
   const setup = (
     reg = fakeRegistry(),
-    outcome?: { code: number; text?: string },
+    outcome?: { code: number; text?: string; swap?: boolean },
     extra: Partial<KubernetesImagesOptions> = {},
   ) => {
     const buildctl = fakeBuildctl(reg, outcome);
@@ -290,6 +336,75 @@ describe('images in a registry', () => {
     expect(await t.images.environmentImageProblem('devailoop-env-3:ffffffffffff', 3, 'P')).toMatch(
       /not in the registry/,
     );
+  });
+
+  it('does not run, and builds again, an older image of its own that a tag was moved back to', async () => {
+    const t = setup();
+    await t.images.ensureAgentBase(sdk, t.context);
+    const older = (await t.reg.client.manifest('dl/inst/devailoop-agent-base', 'current'))!;
+    await t.images.ensureAgentBase({ ...sdk, sdkVersion: '1.2.4' }, t.context);
+    const newer = (await t.images.baseImageId())!;
+    expect(newer).not.toBe(older.digest);
+    await t.reg.client.tag('dl/inst/devailoop-agent-base', 'current', older);
+    expect(await t.images.baseImageId()).toBeNull();
+    expect(await t.images.reference('devailoop-agent-base')).toBeNull();
+    expect(await t.images.ensureAgentBase({ ...sdk, sdkVersion: '1.2.4' }, t.context)).toMatchObject({
+      skipped: false,
+    });
+    expect(await t.images.baseImageId()).not.toBe(older.digest);
+  });
+
+  it('does not run an Environment tag moved back to an older image, and is usable again after a rebuild', async () => {
+    const t = setup();
+    await t.images.ensureAgentBase(sdk, t.context);
+    const first = (await t.images.buildEnvironmentImage(
+      { projectId: 3, dockerfile: 'FROM devailoop-agent-base\n# a\n' },
+      t.context,
+    )) as { image: string };
+    const older = (await t.reg.client.manifest('dl/inst/devailoop-env-3', first.image.split(':')[1]!))!;
+    const second = (await t.images.buildEnvironmentImage(
+      { projectId: 3, dockerfile: 'FROM devailoop-agent-base\n# b\n' },
+      t.context,
+    )) as { image: string };
+    await t.reg.client.tag('dl/inst/devailoop-env-3', second.image.split(':')[1]!, older);
+    expect(await t.images.environmentImageProblem(second.image, 3, 'P')).toMatch(/Rebuild the Project's Environment/);
+    expect(await t.images.reference(second.image)).toBeNull();
+    await t.images.buildEnvironmentImage({ projectId: 3, dockerfile: 'FROM devailoop-agent-base\n# b\n' }, t.context);
+    expect(await t.images.environmentImageProblem(second.image, 3, 'P')).toBeNull();
+  });
+
+  it('does not build an Environment on an agent base someone else pushed to current', async () => {
+    const record = createImageRecord();
+    const t = setup(undefined, undefined, { record });
+    await t.images.ensureAgentBase(sdk, t.context);
+    const foreign = t.reg.put('dl/inst/devailoop-agent-base', 'current', { 'devailoop.owner': 'owner-1' });
+    const before = t.buildctl.calls.length;
+    const reply = await t.images.buildEnvironmentImage(
+      { projectId: 3, dockerfile: 'FROM devailoop-agent-base\n' },
+      t.context,
+    );
+    expect(reply).toMatchObject({ built: false, reason: expect.stringMatching(/not the image this runner built/) });
+    expect(t.buildctl.calls).toHaveLength(before);
+    expect(t.buildctl.calls.flat().join(' ')).not.toContain(foreign.digest);
+    const tag = environmentHash('FROM devailoop-agent-base\n');
+    expect(record.get('dl/inst/devailoop-env-3', tag)).toBeUndefined();
+    // After the base is rebuilt, the Environment builds on the runner's own.
+    await t.images.ensureAgentBase(sdk, t.context);
+    const base = (await t.images.baseImageId())!;
+    expect(base).not.toBe(foreign.digest);
+    expect(
+      await t.images.buildEnvironmentImage({ projectId: 3, dockerfile: 'FROM devailoop-agent-base\n' }, t.context),
+    ).toMatchObject({ built: true, baseImageId: base });
+  });
+
+  it('refuses a build whose candidate tag was swapped after the push, and records nothing', async () => {
+    const record = createImageRecord();
+    const t = setup(undefined, { code: 0, swap: true }, { record });
+    const reply = await t.images.ensureAgentBase(sdk, t.context);
+    expect(reply).toMatchObject({ built: false, reason: expect.stringMatching(/now holds another image/) });
+    expect(record.get('dl/inst/devailoop-agent-base', 'current')).toBeUndefined();
+    expect(t.checked).toEqual([]);
+    expect(await t.images.baseImageId()).toBeNull();
   });
 
   describe('the screenshot image', () => {
@@ -503,11 +618,122 @@ describe('images in a registry', () => {
 
   it('removes only candidates no real tag shares', async () => {
     const t = setup();
-    const manifest = t.reg.put('dl/inst/devailoop-env-3', 'aaaaaaaaaaaa', {});
-    t.reg.put('dl/inst/devailoop-env-3', 'candidate-1', {}, manifest);
-    t.reg.put('dl/inst/devailoop-env-3', 'candidate-2', {});
+    const own = { 'devailoop.owner': 'owner-1' };
+    const manifest = t.reg.put('dl/inst/devailoop-env-3', 'aaaaaaaaaaaa', own);
+    t.reg.put('dl/inst/devailoop-env-3', 'candidate-1', own, manifest);
+    t.reg.put('dl/inst/devailoop-env-3', 'candidate-2', own);
+    t.reg.put('dl/inst/devailoop-env-3', 'candidate-3', { 'devailoop.owner': 'someone-else' });
+    t.reg.put('dl/inst/devailoop-env-3', 'candidate-4', {});
     expect(await t.images.removeLeftoverCandidates()).toBe(1);
-    expect(await t.reg.client.tags('dl/inst/devailoop-env-3')).toEqual(['aaaaaaaaaaaa', 'candidate-1']);
+    expect(await t.reg.client.tags('dl/inst/devailoop-env-3')).toEqual([
+      'aaaaaaaaaaaa',
+      'candidate-1',
+      'candidate-3',
+      'candidate-4',
+    ]);
+  });
+
+  describe('an image someone else pushed to a tag of the runner', () => {
+    const forged = { 'devailoop.owner': 'owner-1', 'devailoop.environment': '3' };
+
+    it('is not used for agent-base: the build is not skipped and no session gets the foreign digest', async () => {
+      const t = setup();
+      await t.images.ensureAgentBase(sdk, t.context);
+      const mine = (await t.images.baseImageId())!;
+      const recipe = agentBaseRecipe(agentBaseDockerfile(sdk), agentBaseDir);
+      const foreign = t.reg.put('dl/inst/devailoop-agent-base', 'current', {
+        'devailoop.owner': 'owner-1',
+        'devailoop.recipe': recipe,
+      });
+      expect(foreign.digest).not.toBe(mine);
+      expect(await t.images.baseImageId()).toBeNull();
+      expect(await t.images.reference('devailoop-agent-base')).toBeNull();
+      const reply = await t.images.ensureAgentBase(sdk, t.context);
+      expect(reply).toMatchObject({ built: true, skipped: false });
+      expect(t.buildctl.calls).toHaveLength(2);
+      expect(await t.images.baseImageId()).not.toBe(foreign.digest);
+    });
+
+    it('is refused for an Environment, even with the right labels', async () => {
+      const t = setup();
+      await t.images.ensureAgentBase(sdk, t.context);
+      const reply = await t.images.buildEnvironmentImage(
+        { projectId: 3, dockerfile: 'FROM devailoop-agent-base\n' },
+        t.context,
+      );
+      const image = (reply as { image: string }).image;
+      const foreign = t.reg.put('dl/inst/devailoop-env-3', image.split(':')[1]!, forged);
+      expect(await t.images.environmentImageProblem(image, 3, 'P')).toMatch(/not built by this runner/);
+      expect(await t.images.reference(image)).toBeNull();
+      expect(foreign.digest).toMatch(/^sha256:/);
+    });
+
+    it('is refused for an Environment when its owner label is empty or another, even if its digest were recorded', async () => {
+      const record = createImageRecord();
+      const t = setup(undefined, undefined, { record });
+      for (const owner of [{} as Record<string, string>, { 'devailoop.owner': 'other' }]) {
+        const foreign = t.reg.put('dl/inst/devailoop-env-3', 'aaaaaaaaaaaa', {
+          'devailoop.environment': '3',
+          ...owner,
+        });
+        record.set('dl/inst/devailoop-env-3', 'aaaaaaaaaaaa', foreign.digest);
+        expect(await t.images.environmentImageProblem('devailoop-env-3:aaaaaaaaaaaa', 3, 'P')).toMatch(
+          /not built by this runner/,
+        );
+      }
+    });
+
+    it('is not run for the screenshot tool, and the copy is made again', async () => {
+      const upstream = 'ghcr.io/acme/devailoop-screenshot:1.2.3';
+      const signed = `sha256:${'a'.repeat(64)}`;
+      const t = setup(undefined, undefined, { verifyScreenshotImage: async () => ({ digest: signed }) });
+      const never = new AbortController().signal;
+      const first = (await t.images.screenshotImage(upstream, () => {}, never)) as { reference: string };
+      const foreign = t.reg.put('dl/inst/devailoop-screenshot', '1.2.3', {
+        'devailoop.owner': 'owner-1',
+        'devailoop.screenshot.image': 'ghcr.io/acme/devailoop-screenshot:1.2.3',
+        'devailoop.screenshot.source': signed,
+      });
+      const second = (await t.images.screenshotImage(upstream, () => {}, never)) as { reference: string };
+      expect(t.buildctl.calls).toHaveLength(2);
+      expect(second.reference).not.toContain(foreign.digest);
+      expect(second.reference).not.toBe(first.reference);
+    });
+
+    it('is not run for the screenshot tool when the signed digest has changed since the copy', async () => {
+      const upstream = 'ghcr.io/acme/devailoop-screenshot:1.2.3';
+      let signed = `sha256:${'a'.repeat(64)}`;
+      const t = setup(undefined, undefined, { verifyScreenshotImage: async () => ({ digest: signed }) });
+      const never = new AbortController().signal;
+      await t.images.screenshotImage(upstream, () => {}, never);
+      await t.images.screenshotImage(upstream, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(1);
+      signed = `sha256:${'b'.repeat(64)}`;
+      await t.images.screenshotImage(upstream, () => {}, never);
+      expect(t.buildctl.calls).toHaveLength(2);
+      expect(t.buildctl.calls.at(-1)).toContain(`label:devailoop.screenshot.source=${signed}`);
+    });
+  });
+
+  it('rebuilds once the images of a release that had no record, and keeps the record across a restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'k8s-record-'));
+    try {
+      const file = join(dir, 'images.json');
+      const reg = fakeRegistry();
+      const labels = {
+        'devailoop.owner': 'owner-1',
+        'devailoop.recipe': agentBaseRecipe(agentBaseDockerfile(sdk), agentBaseDir),
+      };
+      reg.put('dl/inst/devailoop-agent-base', 'current', labels);
+      const before = setup(reg, undefined, { record: createImageRecord(file) });
+      expect(await before.images.ensureAgentBase(sdk, before.context)).toMatchObject({ skipped: false });
+      expect(before.buildctl.calls).toHaveLength(1);
+      const after = setup(reg, undefined, { record: createImageRecord(file) });
+      expect(await after.images.ensureAgentBase(sdk, after.context)).toMatchObject({ skipped: true });
+      expect(after.buildctl.calls).toHaveLength(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -565,4 +791,122 @@ describe('the registry client', () => {
     expect(await client.manifest('a', 'missing')).toBeNull();
     expect(await client.remove('a', `sha256:${'0'.repeat(64)}`)).toBe('unsupported');
   });
+});
+
+describe("keeping Projects' builds apart in the one BuildKit", () => {
+  const build = (t: ReturnType<typeof setupApart>, projectId: number) =>
+    t.images.buildEnvironmentImage({ projectId, dockerfile: 'FROM devailoop-agent-base\n' }, t.context);
+
+  function setupApart(shared?: {
+    reg: ReturnType<typeof fakeRegistry>;
+    buildctl: ReturnType<typeof fakeBuildctl>;
+    record: ReturnType<typeof createImageRecord>;
+  }) {
+    const reg = shared?.reg ?? fakeRegistry();
+    const buildctl = shared?.buildctl ?? fakeBuildctl(reg);
+    const record = shared?.record ?? createImageRecord();
+    const logs: string[] = [];
+    const images = createKubernetesImages({
+      registry: reg.client,
+      host: 'reg:5000',
+      path: 'dl/inst',
+      buildkitAddress: 'tcp://b:1234',
+      owner: 'owner-1',
+      memoryLimit: '8g',
+      runBuildctl: buildctl.run,
+      checkSandbox: async () => ({ available: true }),
+      imagesInUse: async () => [],
+      record,
+      log: (line) => void logs.push(line),
+    });
+    const said: string[] = [];
+    const context = { say: (text: string) => void said.push(text), signal: new AbortController().signal };
+    return { reg, buildctl, images, said, context, record, logs };
+  }
+
+  /** A base image the runner built, which Environment builds start from. */
+  async function withBase() {
+    const t = setupApart();
+    await t.images.ensureAgentBase(sdk, t.context);
+    t.buildctl.upkeep.commands.length = 0;
+    t.said.length = 0;
+    return t;
+  }
+
+  it('clears the whole cache before the first build, and between builds of different Projects, not of one', async () => {
+    const t = setupApart();
+    await t.images.ensureAgentBase(sdk, t.context);
+    expect(t.buildctl.upkeep.commands).toEqual(['prune', 'du']);
+    expect(t.said.join('')).toContain('Clearing the build cache...');
+    expect(t.buildctl.calls).toHaveLength(1);
+    t.buildctl.upkeep.commands.length = 0;
+
+    expect((await build(t, 3))?.built).toBe(true);
+    expect(t.buildctl.upkeep.commands).toEqual(['prune', 'du']);
+    await t.images.buildEnvironmentImage({ projectId: 3, dockerfile: 'FROM devailoop-agent-base\n# b\n' }, t.context);
+    expect(t.buildctl.upkeep.commands).toEqual(['prune', 'du']);
+    expect((await build(t, 4))?.built).toBe(true);
+    expect(t.buildctl.upkeep.commands).toEqual(['prune', 'du', 'prune', 'du']);
+    await build(t, 3);
+    expect(t.buildctl.upkeep.commands).toHaveLength(6);
+    // The base is skipped when it is current: that clears nothing.
+    await t.images.ensureAgentBase(sdk, t.context);
+    expect(t.buildctl.upkeep.commands).toHaveLength(6);
+  });
+
+  it('clears again after a restart of the runner, which does not know whose build was last', async () => {
+    const first = await withBase();
+    await build(first, 3);
+    first.buildctl.upkeep.commands.length = 0;
+    // The same registry and BuildKit, a new runner process.
+    const restarted = setupApart(first);
+    await build(restarted, 3);
+    expect(first.buildctl.upkeep.commands).toEqual(['prune', 'du']);
+  });
+
+  it('refuses the build, and clears again next time, when the cache cannot be shown to be empty', async () => {
+    const t = await withBase();
+    t.buildctl.upkeep.left = '{"ID":"abc","Mutable":true}\n';
+    const refused = await build(t, 3);
+    expect(refused).toEqual({
+      built: false,
+      reason: expect.stringContaining('This build was not started: the build cache could not be cleared'),
+    });
+    expect(t.said.join('')).toContain(
+      'Try again in a few minutes. If this keeps happening, contact your DevAILoop operator.',
+    );
+    expect(t.buildctl.calls).toHaveLength(1);
+
+    t.buildctl.upkeep.left = '';
+    t.buildctl.upkeep.pruneCode = 1;
+    t.buildctl.upkeep.pruneError = 'error: connection refused\n';
+    expect((await build(t, 3))?.built).toBe(false);
+    expect(t.buildctl.calls).toHaveLength(1);
+    // The operator finds the cause in the runner's log.
+    expect(t.logs.join('\n')).toContain('buildctl prune failed (exit code 1): error: connection refused');
+
+    t.buildctl.upkeep.pruneCode = 0;
+    expect((await build(t, 3))?.built).toBe(true);
+  });
+});
+
+describe("reading what `buildctl du --format '{{json .}}'` prints", () => {
+  it.each([
+    ['nothing', '', 0],
+    ['null for no records', 'null\n', 0],
+    ['an empty array', '[]\n', 0],
+    ['an array of one record', '[{"ID":"a","Size":1}]\n', 1],
+    ['an array of two', '[{"ID":"a"},{"ID":"b"}]', 2],
+    ['an object a line', '{"ID":"a"}\n{"ID":"b"}\n{"ID":"c"}\n', 3],
+    ['one object', '{"ID":"a"}\n', 1],
+  ])('counts %s', (_name, text, records) => {
+    expect(buildctlDuRecords(text)).toBe(records);
+  });
+
+  it.each(['ID  RECLAIMABLE  SIZE\nabc  true  1MB\n', '{"ID":"a"}\nnot json\n', '3\n'])(
+    'cannot tell %j, which is a refusal, not an empty cache',
+    (text) => {
+      expect(buildctlDuRecords(text)).toBeNull();
+    },
+  );
 });

@@ -5,7 +5,7 @@
 # the first time a screenshot is asked for. Built with apps/runner as the context (Dockerfile.dockerignore keeps it to
 #   what this file names), so that it can use notices/:
 #   docker build -f apps/runner/screenshot/Dockerfile apps/runner
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 # Built from the runner's open source, so under its licence (the LICENSE of the runner repository).
 LABEL org.opencontainers.image.licenses=Apache-2.0
 # What the ghcr package page links to: the public distribution repository, never the private source repository.
@@ -16,8 +16,13 @@ LABEL org.opencontainers.image.source=https://github.com/bytewold/devailoop-dist
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers \
     PLAYWRIGHT_SKIP_BROWSER_GC=1
 WORKDIR /app
-RUN npm install --no-save --no-audit --no-fund playwright-core@1.54.2 \
- && npx playwright-core install --with-deps --only-shell chromium \
+# playwright-core comes from screenshot/package.json and its lockfile (npm ci), so that Dependabot proposes its updates.
+# The Chromium download is retried with waits (screenshot/retry.mjs, mounted, not in the image): playwright-core retries
+# a reset connection 5 times in a row without any wait, so a short outage of its CDN failed the release (DAIL-2392).
+COPY screenshot/package.json screenshot/package-lock.json /app/
+RUN --mount=type=bind,source=screenshot/retry.mjs,target=/retry.mjs \
+    npm ci --no-audit --no-fund \
+ && node /retry.mjs npx playwright-core install --with-deps --only-shell chromium \
  && rm -rf /var/lib/apt/lists/* /root/.npm
 COPY --chmod=644 screenshot/shoot.mjs /app/shoot.mjs
 # The notices of what is not an npm package: Node.js, the Debian packages (with those `--with-deps` added), playwright-core and

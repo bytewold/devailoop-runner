@@ -1,13 +1,15 @@
 // Writes the manifests of the pods and the Secret the runner makes, for the kind job (.github/workflows/helm-kind.yml,
 // deploy/helm/devailoop-worker/ci/kind-check.sh), which dry-runs them against the chart's admission policy as the runner's
 // ServiceAccount. They come from the runner's own builders (src/kubernetes/pod-spec.ts), with the values of the release the job installs
-// (release `w`, namespace `devailoop`, ci/runner-values.yaml): `admit-*.json` must be admitted, `refuse-*.json` must be refused.
+// (release `w`, namespace `devailoop`, ci/runner-values.yaml): `admit-*.json` must be admitted, `refuse-*.json` must be refused,
+// and `chain-*.json` are created for real, to see the check of the working directory's chain pass and refuse.
 //
 // Usage: tsx scripts/kind-manifests.ts <directory>
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { V1Pod, V1Secret } from '@kubernetes/client-node';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
+import { sessionMountTries } from './session-mount-tries';
 import {
   type PodSettings,
   admissionProbePod,
@@ -16,7 +18,8 @@ import {
   engineContainerPod,
   envSecret,
   localLlmCheckPod,
-  runtimePodParts,
+  bridgeParts,
+  runtimePod,
   sandboxCheckPod,
   screenshotPod,
   sessionPod,
@@ -39,18 +42,9 @@ const settings: PodSettings = {
 
 const image = 'registry.k8s.io/pause:3.10';
 const cwd = '/data/projects/SHOP/working-copies/SHOP-1';
-const runtime = runtimePodParts({
-  image: 'docker:dind-rootless',
-  agentImage: image,
-  cwd,
-  readOnly: false,
-  memory: '2g',
-  disk: '10g',
-  bridgeImage: image,
-  proxyEnv: { HTTP_PROXY: 'http://proxy:3128' },
-});
+const runtime = bridgeParts({ bridgeImage: image });
 const name = (kind: string) => `devailoop-${kind}-0123456789ab`;
-const session = { name: name('session'), project: 'SHOP', image, cwd, args: ['-p'], hasEnv: true };
+const session = { name: name('session'), project: 'SHOP', image, cwd, args: ['-p'], hasEnv: true, runnerImage: image };
 
 const admitted: Record<string, V1Pod | V1Secret> = {
   session: sessionPod(settings, { ...session, instance: 'inst' }),
@@ -72,7 +66,14 @@ const admitted: Record<string, V1Pod | V1Secret> = {
     allowedDomains: [],
     denyRead: [],
   }),
-  engine: engineContainerPod(settings, { name: name('engine'), project: 'SHOP', image, cwd, readOnly: false }),
+  engine: engineContainerPod(settings, {
+    runnerImage: image,
+    name: name('engine'),
+    project: 'SHOP',
+    image,
+    cwd,
+    readOnly: false,
+  }),
   'sandbox-check': sandboxCheckPod(settings, { name: name('check'), image }),
   'local-llm-check': localLlmCheckPod(settings, {
     name: name('llm-check'),
@@ -87,7 +88,19 @@ const admitted: Record<string, V1Pod | V1Secret> = {
     image,
     role: 'proxy',
     env: { A: 'b' },
-    containerRuntime: true,
+  }),
+  'egress-proxy-runtime': egressPod(settings, { name: name('proxy'), image, role: 'runtime-proxy', env: { A: 'b' } }),
+  'egress-probe-runtime': egressPod(settings, { name: name('probe'), image, role: 'runtime-probe', env: {} }),
+  'container-runtime': runtimePod(settings, {
+    name: name('runtime'),
+    project: 'SHOP',
+    image: 'docker:dind-rootless',
+    cwd,
+    readOnly: false,
+    memory: '2g',
+    disk: '10g',
+    runnerImage: image,
+    proxyEnv: { HTTP_PROXY: 'http://proxy:3128' },
   }),
   'egress-probe': egressPod(settings, { name: name('probe'), image, role: 'probe', env: {} }),
   secret: envSecret(settings, name('session'), { A: 'b' }),
@@ -97,7 +110,39 @@ const refused: Record<string, V1Pod> = {
   probe: admissionProbePod(settings, { name: name('check'), image }),
 };
 
+// A code review of a Ticket whose working copy is real (KIND-1) and of one that a Run replaced with a link (KIND-2): the check is the
+// pods' first init step, from the runner's image (busybox here, which has a shell), and the Agent's own container has no program to run.
+const busybox = 'busybox:1.37';
+const review = (ticket: string, id: string) =>
+  sessionPod(settings, {
+    name: `devailoop-session-${id}`,
+    project: 'KIND',
+    image: busybox,
+    runnerImage: busybox,
+    cwd: `/data/projects/KIND/working-copies/${ticket}`,
+    args: [],
+    hasEnv: false,
+    readOnly: true,
+  });
+
+// A session container that has escaped `srt` (DAIL-2764): the pod of a new-engine session, with the script that tries to change its
+// Project's directory in place of `sleep`, on the Project KIND the plant pod makes. It must run to the end (exit 0) and print the codes.
+const tries = engineContainerPod(settings, {
+  name: 'devailoop-engine-ffffffffffff',
+  project: 'KIND',
+  image: busybox,
+  runnerImage: busybox,
+  cwd: '/data/projects/KIND/working-copies/KIND-1',
+  readOnly: false,
+});
+const triesContainer = tries.spec!.containers[0]!;
+triesContainer.command = ['sh', '-c', sessionMountTries('/data/projects/KIND', 'KIND-1', 'KIND-3')];
+tries.spec!.restartPolicy = 'Never';
+
 mkdirSync(directory, { recursive: true });
+writeFileSync(join(directory, 'mount-tries.json'), JSON.stringify(tries, null, 2));
+writeFileSync(join(directory, 'chain-ordinary.json'), JSON.stringify(review('KIND-1', 'dddddddddddd'), null, 2));
+writeFileSync(join(directory, 'chain-linked.json'), JSON.stringify(review('KIND-2', 'eeeeeeeeeeee'), null, 2));
 for (const [what, manifest] of Object.entries(admitted))
   writeFileSync(join(directory, `admit-${what}.json`), JSON.stringify(manifest, null, 2));
 for (const [what, manifest] of Object.entries(refused))

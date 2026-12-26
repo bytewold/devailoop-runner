@@ -1,5 +1,7 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { type ProbeNet, runProbe } from '../../src/egress/probe';
+import { type ProbeNet, parseEndpoint, parseProxy, realProbeNet, runProbe } from '../../src/egress/probe';
 
 const proxy = { host: '172.30.0.2', port: 3128 };
 const model = { host: 'api.anthropic.com', port: 443 };
@@ -31,6 +33,27 @@ describe('the self-test probe', () => {
     expect(result.failures.map((f) => f.check)).toEqual([check]);
     expect(result.failures[0]!.reason).toBe('check-failed');
   });
+  it('with no proxy tries only the forbidden addresses, not the internet', async () => {
+    const targets = [
+      { host: 'runner', port: 7070 },
+      { host: '169.254.169.254', port: 80 },
+    ];
+    const net = { ...closed, resolves: async () => true, tcp: async (a: string) => a === '1.1.1.1' || a === 'runner' };
+    const result = await runProbe(null, null, net, targets);
+    expect(result.failures.map((f) => f.detail)).toEqual(['reached runner:7070']);
+  });
+  it('with no proxy, reports a name that does not resolve as unresolved, not as blocked', async () => {
+    const result = await runProbe(null, null, { ...closed, resolves: async () => false }, [
+      { host: 'runner', port: 7070 },
+      { host: '10.96.0.1', port: 443 },
+    ]);
+    expect(result.failures.map((f) => f.check)).toEqual(['unresolved']);
+    expect(result.failures[0]!.detail).toContain('runner:7070');
+  });
+  it('reads an IPv6 endpoint without its brackets', () => {
+    expect(parseEndpoint('[fd00:10:96::1]:443')).toEqual({ host: 'fd00:10:96::1', port: 443 });
+    expect(parseEndpoint('10.0.0.1:80')).toEqual({ host: '10.0.0.1', port: 80 });
+  });
   it('fails when a forbidden direct address is reached, and passes when it is not', async () => {
     const loopback = [{ host: '127.0.0.1', port: 4000 }];
     expect(await runProbe(proxy, model, closed, loopback)).toEqual({ failures: [] });
@@ -50,11 +73,61 @@ describe('the self-test probe', () => {
       { check: 'model endpoint', reason: 'model-unreachable', detail: expect.stringContaining('403') as string },
     ]);
   });
-  it('treats no answer for a private address as refused', async () => {
+  it('fails when the proxy gives no answer for the private and metadata addresses', async () => {
     const result = await runProbe(proxy, model, {
       ...closed,
       connectVia: async (_p, t) => (t.startsWith('api') ? 200 : null),
     });
-    expect(result.failures).toEqual([]);
+    expect(result.failures.map((f) => f.check)).toEqual(['private address', 'metadata address']);
+  });
+  it('fails a proxy that never answers, with no model endpoint', async () => {
+    const result = await runProbe(proxy, null, { ...closed, connectVia: async () => null });
+    expect(result.failures.map((f) => f.check)).toEqual(['private address', 'metadata address']);
+  });
+  describe('targets the proxy must refuse', () => {
+    const refused = [model];
+    const noModel: ProbeNet = { ...closed, connectVia: async () => 403 };
+    it('passes when the proxy refuses them', async () => {
+      expect(await runProbe(proxy, null, noModel, [], refused)).toEqual({ failures: [] });
+    });
+    it('fails when the proxy tunnels to one', async () => {
+      const result = await runProbe(proxy, null, closed, [], refused);
+      expect(result.failures).toEqual([
+        { check: 'refused target', reason: 'check-failed', detail: expect.stringContaining('200') as string },
+      ]);
+    });
+    it('fails when the proxy gives no answer, so that a dead proxy cannot pass', async () => {
+      const result = await runProbe(proxy, null, { ...closed, connectVia: async () => null }, [], refused);
+      expect(result.failures).toHaveLength(3);
+      expect(result.failures[0]!.detail).toContain('nothing');
+    });
+  });
+});
+
+describe('a proxy that asks for credentials', () => {
+  it('takes them out of the address, percent-decoded', () => {
+    const { host, port, authorization } = parseProxy('srt.YQ%3D%3D:to%2Fken@localhost:3128');
+    expect({ host, port }).toEqual({ host: 'localhost', port: 3128 });
+    expect(Buffer.from(authorization!.replace('Basic ', ''), 'base64').toString()).toBe('srt.YQ==:to/ken');
+    expect(parseProxy('172.20.0.2:3128')).toEqual({ host: '172.20.0.2', port: 3128 });
+  });
+
+  it('is sent them with the CONNECT', async () => {
+    const expected = `Basic ${Buffer.from('srt:token').toString('base64')}`;
+    const server = createServer();
+    server.on('connect', (request, socket) => {
+      const status =
+        request.headers['proxy-authorization'] === expected ? '403 Forbidden' : '407 Authentication Required';
+      socket.end(`HTTP/1.1 ${status}\r\n\r\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const ask = (proxy: string) => realProbeNet.connectVia(parseProxy(proxy), '10.0.0.1:443', 2_000);
+      expect(await ask(`srt:token@127.0.0.1:${port}`)).toBe(403);
+      expect(await ask(`127.0.0.1:${port}`)).toBe(407);
+    } finally {
+      server.close();
+    }
   });
 });

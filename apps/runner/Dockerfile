@@ -10,7 +10,7 @@ ARG BUILDKIT_VERSION=v0.35.1
 # Pinned by digest too (the multi-arch index of that tag), so a moved tag cannot change the buildctl the image carries.
 FROM moby/buildkit:${BUILDKIT_VERSION}@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c AS buildkit
 
-FROM node:24-bookworm-slim AS bundle
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS bundle
 # Everything bundled into the runner (the bundler, the Kubernetes API client and all their dependencies) comes
 # from the lockfile of the build context's root: DevAILoop's own, or the public repository's, which
 # apps/runner/public/lock.mjs derives from it (a test keeps their versions equal). Frozen, so two builds of
@@ -31,7 +31,7 @@ RUN node apps/runner/bundle.mjs /out
 # file of each package it lists.
 RUN node scripts/third-party-notices.mjs /out/THIRD_PARTY_NOTICES --filter '@devailoop/runner...'
 
-FROM node:24-bookworm-slim AS runner
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS runner
 # CA certificates: the buildx client in this container fetches registry tokens over HTTPS for the builder (FROM node:..., FROM alpine:...).
 # socat: the container runtime's bridge (src/container-runtime.ts) runs from this image, outside the session's sandbox.
 RUN apt-get update \

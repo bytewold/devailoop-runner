@@ -36,6 +36,10 @@ describe("an Environment's Dockerfile", () => {
     expect(environmentProblem(dockerfile)).toMatch(/must start with "FROM devailoop-agent-base"/);
   });
 
+  it('refuses a FROM after a line ending in an escaped backslash, which does not continue', () => {
+    expect(environmentProblem(`${godot}\nRUN echo \\\\\nFROM ubuntu:24.04`)).toMatch(/only one FROM/);
+    expect(environmentProblem(`${godot}\nRUN echo \\\\\\\n  && true`)).toBeNull();
+  });
   it('refuses a second FROM, which would make the image something else', () => {
     expect(environmentProblem(`${godot}\nFROM ubuntu:24.04`)).toMatch(/only one FROM/);
     expect(environmentProblem(`${godot}\nRUN true \\\n  && true\n  from ubuntu`)).toMatch(/only one FROM/);

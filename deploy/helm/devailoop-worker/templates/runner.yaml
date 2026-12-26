@@ -71,6 +71,23 @@ spec:
       port: 7070
       targetPort: runner
 ---
+# The runner's record of the images it built (DEVAILOOP_IMAGE_RECORD). Sessions run only images whose digest is in it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "devailoop-worker.runnerStateClaim" . }}
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml $r.state.accessModes | nindent 4 }}
+  {{- with $r.state.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $r.state.size }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -79,6 +96,8 @@ metadata:
     {{- include "devailoop-worker.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  # One runner is also what keeps Projects' builds apart in the one BuildKit: the runner builds one at a time and clears
+  # BuildKit's cache when the owner changes (DAIL-2685), which two runners could not do between them.
   # Two runners at once would delete each other's session pods as leftovers.
   strategy:
     type: Recreate
@@ -111,6 +130,7 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         runAsNonRoot: true
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -151,6 +171,16 @@ spec:
             # The admission policy that limits this runner (runner-policy.yaml); the runner checks at start that it is in force.
             - name: DEVAILOOP_ADMISSION_POLICY
               value: {{ if $r.admissionPolicy.enabled }}{{ include "devailoop-worker.runnerPolicyName" . | quote }}{{ else }}"off"{{ end }}
+            # Whether the runner checks at start (and every 15 minutes) that a pod with a session pod's labels cannot reach it,
+            # BuildKit, the API server or the metadata service, which needs a network plugin that enforces NetworkPolicy.
+            - name: DEVAILOOP_NETWORK_POLICY
+              value: {{ if $r.networkPolicy.enabled }}"on"{{ else }}"off"{{ end }}
+            - name: DEVAILOOP_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: DEVAILOOP_RUNNER_SERVICE
+              value: "{{ include "devailoop-worker.runnerName" . }}:7070"
             {{- if not (include "devailoop-worker.sharedClaim" .) }}
             # The claim is ReadWriteOnce: session pods must run on the worker's node, which this pod is
             # placed on by its affinity.
@@ -162,7 +192,11 @@ spec:
             - name: DEVAILOOP_REGISTRY
               value: {{ $host | quote }}
             - name: DEVAILOOP_REGISTRY_PATH
-              value: {{ $r.registry.path | quote }}
+              value: {{ include "devailoop-worker.runnerRegistryPath" . | quote }}
+            - name: DEVAILOOP_REGISTRY_ALLOW_ANONYMOUS
+              value: {{ $r.registry.allowAnonymous | default false | quote }}
+            - name: DEVAILOOP_IMAGE_RECORD
+              value: /var/lib/devailoop-runner/images.json
             - name: DEVAILOOP_REGISTRY_INSECURE
               value: {{ $r.registry.insecure | quote }}
             {{- with $r.registry.pullSecret }}
@@ -208,7 +242,12 @@ spec:
             - name: docker-config
               mountPath: /docker-config
               readOnly: true
+            - name: state
+              mountPath: /var/lib/devailoop-runner
       volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ include "devailoop-worker.runnerStateClaim" . }}
         - name: docker-config
           secret:
             secretName: {{ include "devailoop-worker.runnerSecretName" . }}

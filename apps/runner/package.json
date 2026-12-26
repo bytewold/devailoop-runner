@@ -5,6 +5,8 @@
   "type": "module",
   "exports": {
     "./client": "./src/client.ts",
+    "./container-runtime": "./src/container-runtime.ts",
+    "./docker-args": "./src/docker-args.ts",
     "./docker-backend": "./src/docker-backend.ts"
   },
   "scripts": {
@@ -15,7 +17,7 @@
   },
   "dependencies": {
     "@devailoop/runner-shared": "workspace:*",
-    "@kubernetes/client-node": "^2.0.2"
+    "@kubernetes/client-node": "^2.0.3"
   },
   "devDependencies": {
     "@marcbachmann/cel-js": "^8.0.0",

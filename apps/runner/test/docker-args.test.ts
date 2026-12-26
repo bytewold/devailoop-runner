@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  COMMAND_WRAPPER,
   DEFAULT_BUILDKIT_IMAGE,
   DEFAULT_CONTAINER_SETTINGS,
+  SANDBOX_CHECK_SCRIPT,
   SANDBOX_TMPDIR,
   SECCOMP_PROFILE,
   agentContainerSettings,
@@ -34,10 +36,9 @@ describe('the docker run for a session', () => {
   it('runs Claude Code in the image as the agent user, with stdin open', () => {
     expect(args.slice(0, 2)).toEqual(['run', '-i']);
     expect(args).not.toContain('--rm');
-    expect(beforeImage.join(' ')).toContain('--user agent');
-    expect(args.slice(args.indexOf('devailoop-agent-base') + 1, args.indexOf('devailoop-agent-base') + 2)).toEqual([
-      'claude',
-    ]);
+    expect(beforeImage.join(' ')).toContain('--user 1001:1001');
+    expect(args[args.indexOf('--entrypoint') + 1]).toBe('claude');
+    expect(args[args.indexOf('devailoop-agent-base') - 2]).toBe('--entrypoint');
   });
 
   it("puts the session's own arguments after the image, where they reach Claude Code and not docker", () => {
@@ -57,7 +58,9 @@ describe('the docker run for a session', () => {
     ).toBe(true);
     // Without it Docker copies the image's directory into an empty one and makes it root's, so the worker could not clone into a chat's empty checkout directory.
     expect(
-      mounts.filter((mount) => mount.startsWith('type=volume')).every((mount) => mount.endsWith(',volume-nocopy')),
+      mounts
+        .filter((mount) => mount.startsWith('type=volume'))
+        .every((mount) => mount.replace(/,readonly$/, '').endsWith(',volume-nocopy')),
     ).toBe(true);
     expect(beforeImage.join(' ')).toContain(`--security-opt seccomp=${SECCOMP_PROFILE}`);
     expect(beforeImage.join(' ')).not.toContain('seccomp=unconfined');
@@ -82,7 +85,7 @@ describe('the docker run for a session', () => {
 
   it('checks the sandbox in the image under the same conditions, with nothing of the data volume', () => {
     const check = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' });
-    expect(check.join(' ')).toContain('--user agent');
+    expect(check.join(' ')).toContain('--user 1001:1001');
     expect(check.join(' ')).toContain(`seccomp=${SECCOMP_PROFILE}`);
     expect(check.join(' ')).toContain('bwrap');
     expect(check).not.toContain('--mount');
@@ -153,6 +156,11 @@ describe('the container runtime socket in a sandbox (protocol 9)', () => {
     expect(withRuntime.network.allowedDomains).not.toContain('container-runtime');
   });
 
+  it('makes the temporary folder srt gives a command before srt starts, which lets it through only if it exists', () => {
+    expect(COMMAND_WRAPPER.indexOf('mkdir -p /tmp/claude;')).toBe(0);
+    expect(COMMAND_WRAPPER.indexOf('exec srt')).toBeGreaterThan(0);
+  });
+
   it('mounts the socket directory read-only in a command and a session, and lifts the block only with the mount', () => {
     const run = (runtimeSocket?: string) =>
       commandRunArgs({
@@ -196,32 +204,39 @@ describe("a Project's own Agent home", () => {
       args: [],
     });
 
-  it("hides the whole data volume under an empty read-only tmpfs, then mounts only the session's own parts on it, the working copy inside the home's mount", () => {
+  it("hides the whole data volume under an empty read-only tmpfs, then mounts only the session's own parts on it, parent before child, with an empty read-only working-copies under the working copy", () => {
     const args = home('SHOP');
     const mounts = args.filter((arg, i) => args[i - 1] === '--mount');
     expect(mounts).toEqual([
       'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
       'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
-      'type=volume,source=v,target=/data/projects/SHOP,volume-subpath=projects/SHOP,volume-nocopy',
+      'type=volume,source=v,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
+      'type=volume,source=v,target=/data/projects/SHOP/transfer,volume-subpath=projects/SHOP/transfer,volume-nocopy,readonly',
+      'type=tmpfs,target=/data/projects/SHOP/working-copies,tmpfs-size=1m,tmpfs-mode=0555,readonly',
+      'type=volume,source=v,target=/data/projects/SHOP/working-copies/SHOP-1,volume-subpath=projects/SHOP/working-copies/SHOP-1,volume-nocopy',
     ]);
   });
 
-  it('gives a chat on a Ticket without a working copy only the empty directory it is answered from', () => {
-    const args = sessionRunArgs({
-      name: 's',
-      project: 'SHOP',
-      image: 'i',
-      dataVolume: 'v',
-      cwd: '/data/chat-without-working-copy',
-      env: {},
-      args: [],
-    });
-    const mounts = args.filter((arg, i) => args[i - 1] === '--mount');
-    expect(mounts.at(-1)).toBe(
-      'type=volume,source=v,target=/data/chat-without-working-copy,volume-subpath=chat-without-working-copy,volume-nocopy',
-    );
-    expect(mounts.join(' ')).not.toContain('working-copies');
-    expect(mounts.join(' ')).not.toContain('mirrors');
+  it('gives a chat on a Ticket without a working copy an empty read-only directory of its own, never the volume’s shared one', () => {
+    for (const readOnly of [undefined, false, true]) {
+      const args = sessionRunArgs({
+        name: 's',
+        project: 'SHOP',
+        image: 'i',
+        dataVolume: 'v',
+        cwd: '/data/chat-without-working-copy',
+        env: {},
+        args: [],
+        readOnly,
+      });
+      const mounts = args.filter((arg, i) => args[i - 1] === '--mount');
+      expect(mounts.at(-1)).toBe(
+        'type=tmpfs,target=/data/chat-without-working-copy,tmpfs-size=1m,tmpfs-mode=0555,readonly',
+      );
+      expect(mounts.join(' ')).not.toContain('chat-without-working-copy,volume-subpath');
+      expect(mounts.join(' ')).not.toContain('working-copies');
+      expect(mounts.join(' ')).not.toContain('mirrors');
+    }
   });
 
   it("sets HOME to the Project's home itself, so Project B's session never gets Project A's", () => {
@@ -331,7 +346,7 @@ describe('the check of a Local LLM', () => {
     const args = localLlmCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v', ...llm });
     const joined = args.join(' ');
     expect(joined).toContain('--add-host host.docker.internal:host-gateway');
-    expect(joined).toContain('--user agent');
+    expect(joined).toContain('--user 1001:1001');
     expect(args).not.toContain('--mount');
     expect(args.slice(-2)[0]).toBe('http://host.docker.internal:11434');
     expect(JSON.parse(args.at(-1)!)).toMatchObject({ model: 'qwen3.5:9b', max_tokens: 1 });
@@ -607,20 +622,127 @@ describe("a code review's container", () => {
   const mounts = (run: string[]) => run.filter((_, i) => run[i - 1] === '--mount');
   const copy = `type=volume,source=v,target=${cwd},volume-subpath=projects/SHOP/working-copies/SHOP-1,volume-nocopy,readonly`;
 
-  it('mounts the working copy read-only over the Project mount, a session or a command', () => {
+  it('mounts the working copy read-only over working-copies, a session or a command', () => {
     const session = sessionRunArgs({ ...base, env: {}, args: [], readOnly: true });
     const command = engineContainerRunArgs({ ...base, readOnly: true });
     for (const run of [session, command]) {
       expect(mounts(run)).toContain(copy);
-      // The Project's own mount, home included, stays writable.
-      expect(mounts(run).filter((m) => m.includes('target=/data/projects/SHOP,'))).toEqual([
-        'type=volume,source=v,target=/data/projects/SHOP,volume-subpath=projects/SHOP,volume-nocopy',
+      // The home stays writable.
+      expect(mounts(run).filter((m) => m.includes('/home,'))).toEqual([
+        'type=volume,source=v,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
       ]);
     }
   });
 
-  it('mounts nothing read-only otherwise', () => {
+  it('mounts the working copy read-write otherwise, and only transfer and an empty working-copies read-only', () => {
     const session = sessionRunArgs({ ...base, env: {}, args: [] });
-    expect(mounts(session).some((m) => m.includes('readonly'))).toBe(false);
+    expect(mounts(session).filter((m) => m.endsWith(',readonly'))).toEqual([
+      'type=volume,source=v,target=/data/projects/SHOP/transfer,volume-subpath=projects/SHOP/transfer,volume-nocopy,readonly',
+      'type=tmpfs,target=/data/projects/SHOP/working-copies,tmpfs-size=1m,tmpfs-mode=0555,readonly',
+    ]);
+  });
+});
+
+describe("what a session container may rename in its Project's directory (DAIL-2764)", () => {
+  const mountsFor = (cwd: string) =>
+    sessionRunArgs({ name: 's', project: 'SHOP', image: 'i', dataVolume: 'v', cwd, env: {}, args: [] }).filter(
+      (_, i, all) => all[i - 1] === '--mount',
+    );
+
+  it('mounts never the Project directory whole, nor staging, in any kind of container', () => {
+    const base = {
+      name: 's',
+      project: 'SHOP',
+      image: 'i',
+      dataVolume: 'v',
+      cwd: '/data/projects/SHOP/working-copies/SHOP-1',
+    };
+    for (const run of [
+      sessionRunArgs({ ...base, env: {}, args: [] }),
+      commandRunArgs({ ...base, script: 'true', allowedDomains: [], denyRead: [] }),
+      engineContainerRunArgs({ ...base, readOnly: false }),
+    ]) {
+      const mounts = run.filter((_, i) => run[i - 1] === '--mount').join(' ');
+      expect(mounts).not.toContain('volume-subpath=projects/SHOP,');
+      expect(mounts).not.toContain('staging');
+    }
+  });
+
+  it("shows no other Ticket's working copy: working-copies is an empty tmpfs, not a subpath of the volume (DAIL-2776)", () => {
+    for (const cwd of ['/data/projects/SHOP/working-copies/SHOP-1', '/data/projects/SHOP/working-copies/SHOP-1/src']) {
+      const mounts = mountsFor(cwd);
+      expect(mounts.filter((m) => m.includes('working-copies'))).toEqual([
+        'type=tmpfs,target=/data/projects/SHOP/working-copies,tmpfs-size=1m,tmpfs-mode=0555,readonly',
+        'type=volume,source=v,target=/data/projects/SHOP/working-copies/SHOP-1,volume-subpath=projects/SHOP/working-copies/SHOP-1,volume-nocopy',
+      ]);
+      expect(mounts.join(' ')).not.toContain('SHOP-2');
+    }
+  });
+
+  it('mounts the working copy after working-copies, whose own mount allows no change, for a folder of the working copy too', () => {
+    const mounts = mountsFor('/data/projects/SHOP/working-copies/SHOP-1/src');
+    const paths = mounts.map((m) => /target=([^,]+)/.exec(m)![1]);
+    expect(paths.slice(-2)).toEqual([
+      '/data/projects/SHOP/working-copies',
+      '/data/projects/SHOP/working-copies/SHOP-1',
+    ]);
+    expect(mounts.at(-2)).toMatch(/,readonly$/);
+  });
+
+  it('gives a chat and a relevance check their Project’s home, and no more of the Project’s directory', () => {
+    const chat = mountsFor('/data/chat-without-working-copy');
+    expect(chat).toEqual([
+      'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
+      'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
+      'type=volume,source=v,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
+      'type=tmpfs,target=/data/chat-without-working-copy,tmpfs-size=1m,tmpfs-mode=0555,readonly',
+    ]);
+    expect(mountsFor('/data/relevance-checks/SHOP/abc')).toEqual([
+      'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
+      'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
+      'type=volume,source=v,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
+      'type=volume,source=v,target=/data/relevance-checks/SHOP/abc,volume-subpath=relevance-checks/SHOP/abc,volume-nocopy',
+    ]);
+  });
+
+  it('refuses any other working directory in the Project directory, and never falls back to mounting the Project directory', () => {
+    for (const cwd of [
+      '/data/projects/SHOP',
+      '/data/projects/SHOP/home',
+      '/data/projects/SHOP/staging/SHOP-1',
+      '/data/projects/SHOP/transfer',
+      '/data/projects/SHOP/working-copies',
+      '/data/projects/SHOP/working-copies/',
+      '/data/projects/SHOP/working-copies/../home',
+      '/data/projects/SHOP/working-copies/./SHOP-1',
+      '/data/projects/SHOP/working-copies//SHOP-1',
+    ])
+      expect(() => mountsFor(cwd), cwd).toThrow(/not in a Ticket's working copy/);
+  });
+});
+
+describe('the Agent user is given by number', () => {
+  const base = {
+    name: 'c',
+    project: 'SHOP',
+    image: 'img',
+    dataVolume: 'vol',
+    cwd: '/data/projects/SHOP/working-copies/SHOP-1',
+  };
+  const userOf = (args: string[]) => args[args.indexOf('--user') + 1];
+
+  it('follows --user with a numeric uid:gid in every kind of container', () => {
+    expect(userOf(sessionRunArgs({ ...base, env: {}, args: [] }))).toBe('1001:1001');
+    expect(userOf(commandRunArgs({ ...base, script: 'true', allowedDomains: [], denyRead: [] }))).toBe('1001:1001');
+    expect(userOf(engineContainerRunArgs({ ...base, readOnly: false }))).toBe('1001:1001');
+    expect(userOf(sandboxCheckArgs({ name: 'c', image: 'img', owner: 'v' }))).toBe('1001:1001');
+    expect(userOf(localLlmCheckArgs({ name: 'c', image: 'img', owner: 'v', host: 'h', port: 1, model: 'm' }))).toBe(
+      '1001:1001',
+    );
+  });
+
+  it('has the sandbox check assert the uid and a closed core_pattern', () => {
+    expect(SANDBOX_CHECK_SCRIPT).toContain('"$(id -u)" = 1001');
+    expect(SANDBOX_CHECK_SCRIPT).toContain('/proc/sys/kernel/core_pattern');
   });
 });

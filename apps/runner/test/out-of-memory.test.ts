@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { commandRanOutOfMemory, memoryForPeople, oomKillCount, outOfMemoryMessage } from '../src/out-of-memory';
+import {
+  commandRanOutOfMemory,
+  machineRanOutOfMemory,
+  memoryForPeople,
+  oomCount,
+  oomKillCount,
+  outOfMemoryMessage,
+  parseMemoryUse,
+} from '../src/out-of-memory';
 
 describe('the out-of-memory message', () => {
   it('writes the limit for people and the raw setting next to the variable, with the Docker Desktop advice', () => {
@@ -65,5 +73,74 @@ describe('the count of kills for memory', () => {
       containerEnded: true,
     });
     expect(await commandRanOutOfMemory(1, async () => null, Promise.resolve(null))).toEqual({ outOfMemory: false });
+  });
+});
+
+describe('telling the machine running out of memory from the container passing its limit', () => {
+  const gib = 1024 ** 3;
+
+  it('reads the peak and the limit, and nothing when there is no limit', () => {
+    expect(parseMemoryUse(`${gib}\n${3 * gib}\n`)).toEqual({ peak: gib, limit: 3 * gib });
+    expect(parseMemoryUse(`${gib}\nmax\n`)).toBeNull();
+    expect(parseMemoryUse('')).toBeNull();
+  });
+
+  it('says the machine ran out when the container stayed well below its limit, and only then', () => {
+    expect(machineRanOutOfMemory({ peak: gib, limit: 3 * gib })).toBe(true);
+    expect(machineRanOutOfMemory({ peak: 3 * gib, limit: 3 * gib })).toBe(false);
+    expect(machineRanOutOfMemory(null)).toBe(false);
+  });
+
+  it('tells a killed command so, with or without the container', async () => {
+    const low = () => ({ peak: gib, limit: 3 * gib });
+    expect(await commandRanOutOfMemory(0, async () => 1, Promise.resolve(null), low)).toEqual({
+      outOfMemory: true,
+      machineMemory: true,
+    });
+    expect(await commandRanOutOfMemory(0, async () => null, Promise.resolve(true), low)).toEqual({
+      outOfMemory: true,
+      containerEnded: true,
+      machineMemory: true,
+    });
+    expect(
+      await commandRanOutOfMemory(
+        0,
+        async () => 1,
+        Promise.resolve(null),
+        () => ({ peak: 3 * gib, limit: 3 * gib }),
+      ),
+    ).toEqual({
+      outOfMemory: true,
+    });
+  });
+
+  it('does not tell a Run to raise the limit when the machine ran out', () => {
+    const text = outOfMemoryMessage('The session', { limit: '3g', backend: 'docker', cause: 'machine' });
+    expect(text).toContain("the worker's machine ran out of memory");
+    expect(text).toContain('Lower Max active build Runs');
+    expect(text).toContain('bigger instance');
+    expect(text).not.toContain('Raise DEVAILOOP_AGENT_MEMORY');
+  });
+});
+
+describe('the verdict from the cgroup limit hits', () => {
+  const high = () => ({ peak: 2.9 * 1024 ** 3, limit: 3 * 1024 ** 3 });
+
+  it('reads the oom count apart from oom_kill', () => {
+    expect(oomCount('max 3\noom 3\noom_kill 5\n')).toBe(3);
+    expect(oomCount('true\n')).toBeNull();
+  });
+
+  it('is the machine when kills rose and the limit hits did not, even with a peak above 80%', async () => {
+    expect(
+      await commandRanOutOfMemory(1, async () => 2, Promise.resolve(null), high, { before: 0, read: async () => 0 }),
+    ).toEqual({ outOfMemory: true, machineMemory: true });
+  });
+
+  it('is the container limit when both rose, even with a low last peak', async () => {
+    const low = () => ({ peak: 1024 ** 3, limit: 3 * 1024 ** 3 });
+    expect(
+      await commandRanOutOfMemory(1, async () => 2, Promise.resolve(null), low, { before: 0, read: async () => 1 }),
+    ).toEqual({ outOfMemory: true });
   });
 });

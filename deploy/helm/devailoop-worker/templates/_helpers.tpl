@@ -84,7 +84,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (not $r.registry.existingSecret) (ne (not (not $r.registry.username)) (not (not $r.registry.password))) }}{{ fail "Set both runner.registry.username and runner.registry.password, or neither." }}{{ end -}}
 {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $r.image.tag) (not (semverCompare ">=0.6.0-0" $r.image.tag)) }}{{ fail (printf "runner.image.tag is %s, which predates buildctl (image builds on Kubernetes): use a runner release of 0.6.0 or later, or a main-<sha> / dev build (docs/kubernetes-worker.md, \"Installing the runner with the chart\")" $r.image.tag) }}{{ end -}}
 {{- if and (regexMatch "^v?[0-9]+[.][0-9]+[.][0-9]+" $r.image.tag) (not (semverCompare ">=0.8.0-0" $r.image.tag)) }}{{ fail (printf "runner.image.tag is %s, which predates the runner's limited Role (it lists Secrets at start, which the Role no longer allows, and makes pods with the default ServiceAccount): use a runner release of 0.8.0 or later, or a main-<sha> / dev build (docs/kubernetes-worker.md, \"Upgrading a release that has the runner\")" $r.image.tag) }}{{ end -}}
+{{- if and (not $r.registry.existingSecret) (not $r.registry.username) (not $r.registry.allowAnonymous) }}{{ fail "runner.registry.username and runner.registry.password are required: without a login the runner pushes anonymously, and anyone who reaches the registry can replace its images. Set runner.registry.existingSecret, or runner.registry.allowAnonymous=true for a registry that only the runner and BuildKit reach (docs/kubernetes-worker.md, \"Registry paths and logins\")" }}{{ end -}}
 {{- required "runner.registry.host is required with runner.enabled: the registry that holds the images the runner builds (devailoop-agent-base and the Environments), such as registry.example.com" $r.registry.host -}}
+{{- end -}}
+
+{{/* The path of the images under the registry: the release's own unless set, so that releases sharing a registry do not share names. */}}
+{{- define "devailoop-worker.runnerRegistryPath" -}}
+{{- .Values.runner.registry.path | default (printf "devailoop/%s" .Release.Name) -}}
+{{- end -}}
+
+{{/* The claim holding the runner's record of the images it built. */}}
+{{- define "devailoop-worker.runnerStateClaim" -}}
+{{- printf "%s-state" (include "devailoop-worker.runnerName" .) -}}
 {{- end -}}
 
 {{/* The claim holding the GitHub App's key and the worker's credential, mounted in the worker pod only. */}}
@@ -96,3 +107,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "devailoop-worker.mirrorsClaim" -}}
 {{- printf "%s-mirrors" (include "devailoop-worker.fullname" .) -}}
 {{- end -}}
+
+{{/*
+The cluster's DNS pods, the only peer any policy opens port 53 to: the kube-dns label in kube-system (CoreDNS and kube-dns
+both carry it). Not every pod of every namespace, so a pod someone labels elsewhere gets no queries.
+*/}}
+{{- define "devailoop-worker.dnsPeer" -}}
+namespaceSelector:
+  matchLabels:
+    kubernetes.io/metadata.name: kube-system
+podSelector:
+  matchLabels:
+    k8s-app: kube-dns
+{{- end }}

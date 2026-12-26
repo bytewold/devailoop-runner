@@ -62,6 +62,19 @@ export function sandboxCheckReply(
   platform: CheckPlatform = 'docker',
 ): SandboxCheckReply {
   if (code === 0) return { available: true };
+  // The user and /proc/sys checks are about the container's own options, not about bubblewrap: loosening
+  // seccomp or AppArmor is not the answer to them.
+  if (code === 7)
+    return {
+      available: false,
+      reason: `In the Agent's image: ${firstLine(stderr) || 'the Agent does not run as uid 1001'}. The runner refuses sessions in it.`,
+    };
+  if (code === 8)
+    return {
+      available: false,
+      reason:
+        "The container's /proc/sys is writable to the Agent, so the runner refuses sessions for safety. Check how the Agent's containers are started (a user, user namespace or runtime that gives it more than an ordinary user).",
+    };
   if (platform === 'kubernetes' && code !== 3 && code !== 5) {
     if (code === 6) log(`the sandbox check failed in srt: ${stderr.trim().slice(0, 4000)}`);
     const said =

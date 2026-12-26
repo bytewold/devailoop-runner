@@ -4,9 +4,10 @@ import { AGENT_BASE_IMAGE, createLogger } from '@devailoop/runner-shared';
 import { retiredAgentImageWarning } from './agent-image';
 import { findDataVolume } from './data-volume';
 import { agentContainerSettings, dockerVersionProblem } from './docker-args';
+import { LISTEN_EVERYWHERE_WARNING, listenAddress, listenOn } from './listen';
 import { createKubernetesRunner } from './kubernetes/start';
 import { realCosign, signingRepositoryOf } from './self-update';
-import { builderName, createDockerBackend, createRunner, realDocker } from './docker-backend';
+import { baseBuilderName, createDockerBackend, createRunner, realDocker } from './docker-backend';
 
 const log = createLogger('runner');
 
@@ -19,6 +20,8 @@ function refuse(why: string): never {
 const port = Number(process.env.DEVAILOOP_RUNNER_PORT || 7070);
 if (!Number.isInteger(port) || port <= 0)
   refuse(`DEVAILOOP_RUNNER_PORT is "${process.env.DEVAILOOP_RUNNER_PORT}". It must be a port number.`);
+const listening = await listenAddress(process.env.DEVAILOOP_RUNNER_LISTEN);
+if ('problem' in listening) refuse(listening.problem);
 const container = agentContainerSettings(process.env);
 if ('problem' in container) refuse(container.problem);
 const limits = container.settings;
@@ -33,7 +36,13 @@ if (process.env.DEVAILOOP_RUNNER_BACKEND?.trim().toLowerCase() === 'kubernetes')
   if ('problem' in kubernetes) refuse(kubernetes.problem);
   if (kubernetes.removed.containers > 0)
     log.info(`removed ${kubernetes.removed.containers} pod(s) left over from earlier sessions`);
-  kubernetes.server.listen(port, () => log.info(`listening on ${port}, ${kubernetes.summary}`));
+  const failed = await listenOn(kubernetes.server, port, listening.address, () =>
+    log.info(`listening on ${listening.address ?? 'every interface'}:${port}, ${kubernetes.summary}`),
+  );
+  if (failed) refuse(failed.problem);
+  // Only now does the runner's own port answer, which the check tries from a pod with a session's labels.
+  const networkProblem = await kubernetes.verifyNetwork();
+  if (networkProblem) refuse(networkProblem);
   const stop = () => {
     kubernetes.server.close();
     process.exit(0);
@@ -72,11 +81,13 @@ if (process.env.DEVAILOOP_RUNNER_BACKEND?.trim().toLowerCase() === 'kubernetes')
       trustedRoot: fileURLToPath(new URL('../sigstore/trusted_root.json', import.meta.url)),
     },
   });
-  server.listen(port, () =>
+  if (listening.address === undefined) log.warn(LISTEN_EVERYWHERE_WARNING);
+  const failed = await listenOn(server, port, listening.address, () =>
     log.info(
-      `listening on ${port}, sessions run in ${image} (or their Project's Environment image) with parts of ${dataVolume} under /data (Docker ${version.stdout.trim()}); each container may take ${limits.memory} of memory and ${limits.pids} processes${limits.cpus ? ` and ${limits.cpus} CPUs` : ''}, builds run in the builder ${builderName(dataVolume)} with the same limits (${limits.buildkitImage}), system calls filtered by ${limits.seccomp === 'unconfined' ? 'nothing (DEVAILOOP_AGENT_SECCOMP=unconfined)' : "the runner's profile"}, AppArmor profile ${limits.apparmor}`,
+      `listening on ${listening.address ?? 'every interface'}:${port}, sessions run in ${image} (or their Project's Environment image) with parts of ${dataVolume} under /data (Docker ${version.stdout.trim()}); each container may take ${limits.memory} of memory and ${limits.pids} processes${limits.cpus ? ` and ${limits.cpus} CPUs` : ''}, builds run in a builder of their own for each Project (and ${baseBuilderName(dataVolume)} for the agent base) with the same limits (${limits.buildkitImage}), system calls filtered by ${limits.seccomp === 'unconfined' ? 'nothing (DEVAILOOP_AGENT_SECCOMP=unconfined)' : "the runner's profile"}, AppArmor profile ${limits.apparmor}`,
     ),
   );
+  if (failed) refuse(failed.problem);
 
   function shutdown() {
     server.close();

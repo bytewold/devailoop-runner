@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -14,6 +15,9 @@ const run = promisify(execFile);
 /** Pulling BuildKit the first time can take longer than a `docker` command usually may. */
 const PREPARE_TIMEOUT_MS = 10 * 60 * 1000;
 
+/** The cache one builder keeps, in MB: 2000 kept, no free-space rule, at most 10000 (the same form as the chart's BuildKit). */
+const BUILDKITD_FLAGS = '--oci-worker-gc-keepstorage 2000,0,10000';
+
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
 
 /** The line buildx says its error in: the last `ERROR:` line, else the last line, since BuildKit's progress comes first. */
@@ -26,14 +30,29 @@ function errorLine(text: string): string {
   return (error ?? lines.at(-1) ?? 'no reason given').replace(/^ERROR:\s*/, '');
 }
 
+/** The name the runner's one shared builder had before each Project got its own (DAIL-2685); it is removed at start. */
+export const legacyBuilderName = (owner: string) => `devailoop-${owner.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40)}`;
+
 /**
- * The name of the runner's buildx builder: one for each runner, named from its owner (its data
- * volume), so runners of different Organisations on one Docker host never share a builder or its limits.
+ * What the names of a runner's builders start with: its owner (its data volume), cut short, and a hash of the whole of
+ * it, so runners of different Organisations on one Docker host never share a builder, and two long names that
+ * start alike are still apart.
  */
-export const builderName = (owner: string) => `devailoop-${owner.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40)}`;
+const builderPrefix = (owner: string) =>
+  `devailoop-${owner.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 30)}-${createHash('sha256').update(owner).digest('hex').slice(0, 8)}`;
+
+/**
+ * The buildx builder one Project's Environment builds run in. `RUN --mount=type=cache` mounts and layers are shared
+ * by every build a builder runs, so a Project's builds get a builder, with its own state, that no other Project uses.
+ */
+export const projectBuilderName = (owner: string, projectId: number) => `${builderPrefix(owner)}-p${projectId}`;
+
+/** The builder the runner's own build of devailoop-agent-base runs in: never a Project's. */
+export const baseBuilderName = (owner: string) => `${builderPrefix(owner)}-base`;
 
 /** The container buildx runs a `docker-container` builder in. */
 const builderContainer = (name: string) => `buildx_buildkit_${name}0`;
+const builderState = (name: string) => `${builderContainer(name)}_state`;
 
 /**
  * How many processes the kernel has killed in the builder's container for want of memory, from its cgroup's
@@ -114,6 +133,10 @@ export async function ensureBuilder(
       'docker-container',
       '--driver-opt',
       `image=${limits.buildkitImage}`,
+      // Replaces buildx's default flags, which allow the network.host entitlement; nothing is allowed here. BuildKit
+      // prunes the builder's cache to this size while it runs.
+      '--buildkitd-flags',
+      BUILDKITD_FLAGS,
     ]);
     return created.code === 0 ? null : `The builder ${name} could not be made: ${errorLine(created.stderr)}. ${needs}`;
   };
@@ -160,6 +183,78 @@ export async function ensureBuilder(
   ]);
   if (updated.code !== 0) return `The limits of the builder ${name} could not be set: ${firstLine(updated.stderr)}`;
   return null;
+}
+
+/** Stops a builder when its build is over, keeping its state (cache), so an idle Project's builder takes no memory. */
+export async function stopBuilder(docker: Docker, name: string): Promise<void> {
+  await docker.exec(['buildx', 'stop', name]).catch(() => {});
+}
+
+/** Removes a builder with its state. When buildx does not know it, its container and state volume are removed by name. */
+export async function removeBuilder(docker: Docker, name: string): Promise<void> {
+  const removed = await docker.exec(['buildx', 'rm', name]).catch(() => null);
+  if (removed?.code === 0) return;
+  await docker.exec(['rm', '--force', builderContainer(name)]).catch(() => {});
+  await docker.exec(['volume', 'rm', '--force', builderState(name)]).catch(() => {});
+}
+
+interface BuilderContainer {
+  /** The builder's name, as buildx knows it. */
+  name: string;
+  /** The Project it is the builder of, or 'base' for the one of devailoop-agent-base. */
+  kind: number | 'base';
+  running: boolean;
+}
+
+/** The runner's own builders as containers: the exact names `projectBuilderName` and `baseBuilderName` make, nothing else. */
+async function ownBuilders(docker: Docker, owner: string): Promise<BuilderContainer[]> {
+  const listed = await docker.exec([
+    'ps',
+    '--all',
+    '--format',
+    '{{.Names}} {{.State}}',
+    '--filter',
+    'name=buildx_buildkit_',
+  ]);
+  if (listed.code !== 0) return [];
+  const prefix = `buildx_buildkit_${builderPrefix(owner)}-`;
+  const found: BuilderContainer[] = [];
+  for (const line of listed.stdout.split('\n')) {
+    const [container, state] = line.trim().split(' ');
+    if (!container?.startsWith(prefix) || !container.endsWith('0')) continue;
+    const kind = container.slice(prefix.length, -1);
+    const match = /^p([1-9][0-9]*)$/.exec(kind);
+    if (kind !== 'base' && !match) continue;
+    found.push({
+      name: container.slice('buildx_buildkit_'.length, -1),
+      kind: match ? Number(match[1]) : 'base',
+      running: state === 'running',
+    });
+  }
+  return found;
+}
+
+/**
+ * Start of a runner: removes the builder every Project shared before DAIL-2685, which may hold cache a Project planted
+ * (devailoop-agent-base gets a builder of its own), and stops the runner's builders a stopped runner left running.
+ */
+export async function removeLeftoverBuilders(docker: Docker, owner: string): Promise<void> {
+  await removeBuilder(docker, legacyBuilderName(owner));
+  for (const builder of await ownBuilders(docker, owner)) if (builder.running) await stopBuilder(docker, builder.name);
+}
+
+/** Removes the builders, with their state, of Projects that are not in `keep` (the Projects that still exist). */
+export async function removeBuildersOfGoneProjects(
+  docker: Docker,
+  owner: string,
+  keep: Record<string, string[]>,
+  log: (line: string) => void = () => {},
+): Promise<void> {
+  for (const builder of await ownBuilders(docker, owner)) {
+    if (builder.kind === 'base' || String(builder.kind) in keep) continue;
+    log(`removing the builder ${builder.name}: Project ${builder.kind} is gone`);
+    await removeBuilder(docker, builder.name);
+  }
 }
 
 /** devailoop-agent-base as an OCI layout on disk, which a build can name as a context. */

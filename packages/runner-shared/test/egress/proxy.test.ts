@@ -138,6 +138,42 @@ describe('the egress proxy', () => {
     expect(status((await ask(p.port, tunnel('llm.local:443'))).text)).toBe('403');
   });
 
+  it("refuses the model endpoint on the proxy of a container runtime's network, which has none, while the session's own allows it", async () => {
+    const echoPort = await echo();
+    const answers = {
+      'api.anthropic.com': ['160.79.104.10'],
+      'llm.internal': ['10.0.0.5'],
+      'example.com': ['93.184.216.34'],
+    };
+    const sites = ['example.com'];
+    const session = await start({ sites, model: { host: 'api.anthropic.com', port: 443 } }, answers, echoPort);
+    const runtime = await start({ sites }, answers, echoPort);
+    expect(
+      status((await ask(session.port, tunnel('api.anthropic.com:443'), '200 Connection Established\r\n\r\n')).text),
+    ).toBe('200');
+    const refused = await ask(runtime.port, tunnel('api.anthropic.com:443'));
+    expect(status(refused.text)).toBe('403');
+    expect(runtime.lines).toContainEqual(
+      expect.objectContaining({ host: 'api.anthropic.com', allowed: false, reason: 'not on the site list' }),
+    );
+    expect(runtime.connected).toEqual([]);
+    // A Local LLM's address and port are not pinned there either: refused for the port, before anything is resolved.
+    expect(status((await ask(runtime.port, tunnel('llm.internal:11434'))).text)).toBe('403');
+    expect(status((await ask(runtime.port, tunnel('host.docker.internal:11434'))).text)).toBe('403');
+    expect(runtime.lines).toContainEqual(
+      expect.objectContaining({ host: 'llm.internal', allowed: false, reason: 'port 11434: only 443 is open' }),
+    );
+    expect(runtime.lines).toContainEqual(
+      expect.objectContaining({ host: 'host.docker.internal', allowed: false, reason: 'port 11434: only 443 is open' }),
+    );
+    expect(runtime.connected).toEqual([]);
+    // A site the Project lists still works there: it carries the image pulls.
+    const listed = await ask(runtime.port, tunnel('example.com:443'), '200 Connection Established\r\n\r\n');
+    expect(status(listed.text)).toBe('200');
+    expect(runtime.connected).toEqual([{ address: '93.184.216.34', port: 443 }]);
+    listed.socket.destroy();
+  });
+
   it('serves no plain HTTP', async () => {
     const p = await start({ sites: ['*'] }, { 'example.com': ['93.184.216.34'] }, await echo());
     const { text } = await ask(p.port, 'GET http://example.com/ HTTP/1.1\r\nhost: example.com\r\n\r\n');

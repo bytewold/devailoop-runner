@@ -18,7 +18,13 @@ describe('what a session container holds, for the checklist', () => {
 
   it("mounts only the Project's own directories of the data volume", () => {
     const parts = mounts.filter((m) => m.startsWith('type=volume')).map((m) => /volume-subpath=([^,]+)/.exec(m)![1]);
-    expect(parts.sort()).toEqual(['claude-configs/SHOP', 'projects/SHOP']);
+    // Never the Project's directory whole: a session cannot rename an entry of working-copies (DAIL-2764).
+    expect(parts).toEqual([
+      'claude-configs/SHOP',
+      'projects/SHOP/home',
+      'projects/SHOP/transfer',
+      'projects/SHOP/working-copies/SHOP-1',
+    ]);
   });
 
   it('holds no other mount of the data volume or the host: no bundle, SDK, credentials, App key, Docker socket', () => {

@@ -14,7 +14,7 @@ variables:
     expression: "request.resource.resource == 'secrets'"
   # The names the runner gives its pods and their Secrets (`podName` in backend.ts).
   - name: ownName
-    expression: "request.name.matches('^devailoop-(session|command|engine|check|llm-check|screenshot|proxy|probe)-[0-9a-f]{12}$')"
+    expression: "request.name.matches('^devailoop-(session|command|engine|check|llm-check|screenshot|proxy|probe|runtime)-[0-9a-f]{12}$')"
   - name: containers
     expression: "variables.isPodCreate ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) : []"
   - name: claimVolumes
@@ -51,7 +51,13 @@ validations:
   - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !has(m.subPathExpr)))"
     message: "a mount may not use subPathExpr"
   # Of the worker's volume a pod mounts parts of a Project's directories only (the GitHub App's key and the worker's credential are in a volume of their own, not in it).
-  - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !(m.name in variables.claimVolumes) || (has(m.subPath) && (m.subPath.matches('^(projects|claude-configs|relevance-checks)(/[^/]+)+$') || m.subPath.matches('^chat-without-working-copy(/[^/]+)*$')) && !m.subPath.matches('(^|/)[.][.](/|$)'))))"
-    message: "a pod mounts only a subPath of the worker's volume that lies in a Project's directory (projects/, claude-configs/, relevance-checks/ or chat-without-working-copy)"
+  - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !(m.name in variables.claimVolumes) || (has(m.subPath) && (m.subPath.matches('^(projects|claude-configs|relevance-checks)(/[^/]+)+$') ) && !m.subPath.matches('(^|/)[.][.](/|$)'))))"
+    message: "a pod mounts only a subPath of the worker's volume that lies in a Project's directory (projects/, claude-configs/ or relevance-checks/; a chat without a working copy gets an emptyDir, never the shared directory)"
   - expression: "!variables.isPodCreate || !has(object.spec.imagePullSecrets) || object.spec.imagePullSecrets.all(s, s.name == variables.pullSecret)"
     message: "a pod pulls its image with the configured pull Secret only"
+  - expression: "!variables.isPodCreate || (!has(object.spec.runtimeClassName) && !has(object.spec.priorityClassName))"
+    message: "a pod may not choose a runtime class or a priority class"
+  - expression: "variables.containers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop)"
+    message: "a container drops all capabilities"
+  - expression: "!variables.isPodCreate || (has(object.spec.hostUsers) && object.spec.hostUsers == false) || variables.containers.all(c, (has(c.securityContext) && has(c.securityContext.runAsUser)) ? c.securityContext.runAsUser != 0 : (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser)) ? object.spec.securityContext.runAsUser != 0 : ((has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot) || (has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot)))"
+    message: "a pod that may run as root (a user of 0, or none and no runAsNonRoot) needs a user namespace of its own (hostUsers: false)"

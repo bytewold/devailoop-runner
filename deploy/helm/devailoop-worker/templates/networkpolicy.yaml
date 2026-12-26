@@ -1,9 +1,11 @@
-{{- if and .Values.runner.enabled .Values.runner.networkPolicy.enabled }}
-{{- $n := .Values.runner.networkPolicy }}
-# What may talk to what (docs/kubernetes-worker.md, "Network policies"). They are enforced only by a network
-# plugin that supports NetworkPolicy (Calico, Cilium, ...). Egress rules that name no port open every port.
-#
-# The worker takes no connections: not the runner's, and not a session pod's.
+{{- if .Values.networkPolicy.enabled }}
+{{- $w := .Values.networkPolicy }}
+# The worker pod (docs/kubernetes-worker.md, "Network policies"). It takes no connection: not the runner's, and not a
+# session pod's. It reaches DNS, the runner (when on), and public IPv4 addresses, but nothing in networkPolicy.privateCidrs
+# (the cluster's pods, Services, nodes and API, and the cloud metadata service at 169.254.169.254), apart from what
+# networkPolicy.egressCidrs adds. IPv4 only: a network plugin that enforces NetworkPolicy admits no IPv6 address that no rule
+# names, so the IPv6 metadata address is closed too. With the runner off the Agent's commands run in this pod under srt, and
+# srt's proxy listens on the pod's own loopback, so it needs no rule.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -16,10 +18,46 @@ spec:
       {{- include "devailoop-worker.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Ingress
+    - Egress
   ingress: []
+  egress:
+    - to:
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.runner.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "devailoop-worker.runnerSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 7070
+    {{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              {{- range $w.privateCidrs }}
+              - {{ . }}
+              {{- end }}
+        {{- range $w.egressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+{{- end }}
+{{- if and .Values.runner.enabled .Values.runner.networkPolicy.enabled }}
+{{- $n := .Values.runner.networkPolicy }}
+# What may talk to what (docs/kubernetes-worker.md, "Network policies"). They are enforced only by a network
+# plugin that supports NetworkPolicy (Calico, Cilium, ...). Egress rules that name no port open every port.
 ---
 # Only the worker reaches the runner. The runner reaches DNS, BuildKit, and the registry, Docker Hub, npm and the
-# Kubernetes API (HTTPS, and what runner.networkPolicy.runnerPorts adds).
+# Kubernetes API (HTTPS, and what runner.networkPolicy.runnerPorts adds), on any address but the link-local range (the cloud
+# metadata service) and runnerExceptCidrs: the API and an in-cluster registry are on private addresses.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -43,7 +81,7 @@ spec:
           port: 7070
   egress:
     - to:
-        - namespaceSelector: {}
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
       ports:
         - protocol: UDP
           port: 53
@@ -56,7 +94,15 @@ spec:
       ports:
         - protocol: TCP
           port: 1234
-    - ports:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              {{- range $n.runnerExceptCidrs }}
+              - {{ . }}
+              {{- end }}
+      ports:
         {{- range $n.runnerPorts }}
         - protocol: TCP
           port: {{ . }}
@@ -86,7 +132,7 @@ spec:
           port: 1234
   egress:
     - to:
-        - namespaceSelector: {}
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
       ports:
         - protocol: UDP
           port: 53
@@ -129,10 +175,7 @@ spec:
   ingress: []
   egress:
     - to:
-        - namespaceSelector: {}
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
       ports:
         - protocol: UDP
           port: 53
@@ -152,7 +195,8 @@ spec:
 ---
 # A page-reading session pod (labelled devailoop.session=page-reading, so the policy above, which opens the internet, does
 # not select it; policies add up, so it must not) takes no connection and reaches only its egress proxy's pod, by address,
-# so not even DNS. It cannot reach the internet, the cluster or the Kubernetes API directly. This holds only where the
+# so not even DNS, and the gate (2376) of a container runtime's pod: no policy can say which one is its own, so the gate asks
+# for the session's token. It cannot reach the internet, the cluster or the Kubernetes API directly. This holds only where the
 # network plugin enforces NetworkPolicy: the runner's self-test checks it for every session and refuses the session if not.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -178,6 +222,14 @@ spec:
       ports:
         - protocol: TCP
           port: 3128
+    - to:
+        - podSelector:
+            matchLabels:
+              devailoop.session: container-runtime
+              devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+      ports:
+        - protocol: TCP
+          port: 2376
 ---
 # A page-reading egress proxy pod (devailoop.session=page-reading-proxy) takes connections from page-reading session pods
 # only, on its port. It reaches DNS and public addresses only: nothing in privateCidrs, so not the cluster, the nodes or the
@@ -208,10 +260,90 @@ spec:
           port: 3128
   egress:
     - to:
-        - namespaceSelector: {}
-          podSelector:
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- range (concat $n.privateCidrs $n.sessionExceptCidrs) }}
+              - {{ . }}
+              {{- end }}
+        {{- range $n.sessionEgressCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+---
+# A container runtime's pod (devailoop.session=container-runtime, DAIL-2649) holds the sidecar whose child containers are NATed to
+# the pod's address, so the pod is on a network of its own: it takes connections from page-reading session pods on the gate's port
+# only (the gate asks for a token) and reaches nothing but its own egress proxy, by address, so not even DNS. That proxy has the
+# Project's site list and no model endpoint, so a child cannot reach the model endpoint, the session's proxy or anything in the cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-container-runtimes
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      devailoop.session: container-runtime
+      devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
             matchLabels:
-              k8s-app: kube-dns
+              devailoop.session: page-reading
+              devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+      ports:
+        - protocol: TCP
+          port: 2376
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              devailoop.session: container-runtime-proxy
+              devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+      ports:
+        - protocol: TCP
+          port: 3128
+---
+# A container runtime's egress proxy pod (devailoop.session=container-runtime-proxy) takes connections from container runtime pods
+# only, on its port. Otherwise it is as a page-reading proxy: DNS and public addresses only, and the Local LLM's address
+# (sessionEgressCidrs) too, which its own rules refuse unless the Project's site list names it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devailoop-worker.fullname" . }}-container-runtime-proxies
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      devailoop.session: container-runtime-proxy
+      devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              devailoop.session: container-runtime
+              devailoop.owner: {{ include "devailoop-worker.dataClaim" . | quote }}
+      ports:
+        - protocol: TCP
+          port: 3128
+  egress:
+    - to:
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
       ports:
         - protocol: UDP
           port: 53

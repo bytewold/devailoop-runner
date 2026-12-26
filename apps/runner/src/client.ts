@@ -24,6 +24,7 @@ import {
   connectionOptions,
   encodeFrame,
   type ContainerRuntimeRequest,
+  type NoticeFrame,
 } from './protocol';
 
 export type {
@@ -100,6 +101,8 @@ export class ContainerProcess extends EventEmitter {
       pageReading?: { sites: string[] };
       containerRuntime?: ContainerRuntimeRequest;
     },
+    /** Told what the runner says about the session while it runs (protocol-additive: a runner that has nothing to say sends nothing). */
+    onNotice?: (notice: NoticeFrame) => void,
   ) {
     super();
     if (!spawned.cwd) throw new Error('A session in a container needs a working directory.');
@@ -126,7 +129,13 @@ export class ContainerProcess extends EventEmitter {
     const reader = new FrameReader((type, payload) => {
       if (type === Frame.stdout) this.stdout.write(payload);
       else if (type === Frame.stderr) onStderr?.(payload.toString('utf8'));
-      else if (type === Frame.exit) {
+      else if (type === Frame.notice) {
+        try {
+          onNotice?.(JSON.parse(payload.toString('utf8')) as NoticeFrame);
+        } catch {
+          // A notice is only information: one that cannot be read is dropped.
+        }
+      } else if (type === Frame.exit) {
         const { code, signal, outOfMemory, pageReadingLost } = JSON.parse(payload.toString('utf8')) as ExitFrame;
         this.outOfMemory = outOfMemory ?? null;
         this.pageReadingLost = pageReadingLost === true;
@@ -203,7 +212,16 @@ function ask<T>(address: string, request: RunnerRequest, timeoutMs: number): Pro
       else if (type === Frame.error)
         settle(() => reject(new Error(`The runner refused: ${(body as { message: string }).message}`)));
     });
-    socket.on('data', (chunk: Buffer) => reader.push(chunk));
+    socket.on('data', (chunk: Buffer) => {
+      // An oversized frame or a payload that is not JSON must not throw out of the socket's handler.
+      try {
+        reader.push(chunk);
+      } catch (error) {
+        settle(() =>
+          reject(new Error(`The runner sent an answer that could not be read: ${(error as Error).message}`)),
+        );
+      }
+    });
     socket.on('error', (error) =>
       settle(() => reject(new RunnerUnreachable(`The runner could not be reached: ${error.message}`))),
     );
@@ -227,6 +245,12 @@ export async function helloInContainer(address: string): Promise<RunnerHello> {
       runnerVersion: String(reply.runnerVersion ?? 'unknown'),
       ...(reply.updates === undefined ? {} : { updates: reply.updates }),
       ...(reply.backend === 'docker' || reply.backend === 'kubernetes' ? { backend: reply.backend } : {}),
+      ...(reply.containerRuntimeMode === 'none' ||
+      reply.containerRuntimeMode === 'rootless' ||
+      reply.containerRuntimeMode === 'privileged'
+        ? { containerRuntimeMode: reply.containerRuntimeMode }
+        : {}),
+      ...(typeof reply.dockerHubMirror === 'boolean' ? { dockerHubMirror: reply.dockerHubMirror } : {}),
       ...(reply.lastUpdate === undefined ? {} : { lastUpdate: reply.lastUpdate }),
       ...(reply.swapping ? { swapping: true } : {}),
     };

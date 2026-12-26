@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { containerRuntimeSettings } from '../container-runtime';
 import type { AgentContainerSettings } from '../docker-args';
 import { pageReadingLimit } from '../page-reading';
+import { createImageRecord } from '../image-record';
 import { createKubernetesImages } from '../kubernetes-images';
 import { createRegistryClient } from '../registry';
 import { ownerOfRunnerImage, screenshotImageOf, verifyScreenshotImage } from '../screenshot';
@@ -11,10 +12,47 @@ import { createRunnerServer } from '../server';
 import { type Cosign, type SelfUpdater, realCosign } from '../self-update';
 import { type KubeApi, createKubeApi } from './api';
 import { admissionPolicyProblem } from './admission-probe';
-import { createKubernetesBackend } from './backend';
+import { type KubernetesBackend, createKubernetesBackend } from './backend';
 import { type KubernetesConfig, kubernetesConfig } from './config';
 
 const log = createLogger('runner');
+
+/** How often the runner checks again that session pods cannot reach it. */
+const NETWORK_RECHECK_MS = 15 * 60_000;
+
+/** The addresses (`host:port`) that a session pod must not reach: the runner, BuildKit, the API server and the cloud metadata service. */
+export function forbiddenTargets(env: Record<string, string | undefined>, config: KubernetesConfig): string[] {
+  const apiHost = env.KUBERNETES_SERVICE_HOST?.trim();
+  return [
+    ...(config.runnerService ? [config.runnerService] : []),
+    config.buildkitAddress.replace(/^tcp:\/\//, ''),
+    ...(apiHost
+      ? [`${apiHost.includes(':') ? `[${apiHost}]` : apiHost}:${env.KUBERNETES_SERVICE_PORT?.trim() || 443}`]
+      : []),
+    // The runner's own pod, which answers once it listens, whether or not its Service has a ready endpoint yet.
+    ...(env.DEVAILOOP_POD_IP?.trim() && config.runnerService
+      ? [`${env.DEVAILOOP_POD_IP.trim()}:${config.runnerService.split(':').pop()}`]
+      : []),
+    '169.254.169.254:80',
+  ];
+}
+
+const NETWORK_NEXT_STEP =
+  'The network plugin of the cluster must enforce NetworkPolicy (kind\'s default does not), or set runner.networkPolicy.enabled: false to accept this (see "Network policies" in docs/kubernetes-worker.md).';
+
+/** What the network check found: nothing reached, a target reached, or that it could not be run. */
+type NetworkResult = { ok: true } | { reached: string } | { unchecked: string };
+
+async function networkResult(backend: KubernetesBackend, targets: string[]): Promise<NetworkResult> {
+  const found = await backend.networkProbe(targets);
+  if ('problem' in found)
+    return { unchecked: `the network policy could not be checked: ${found.problem}. ${NETWORK_NEXT_STEP}` };
+  if (found.reached.length > 0)
+    return {
+      reached: `the network policy is not enforced: a pod with a session pod's labels connected to ${found.reached.join(', ')}. ${NETWORK_NEXT_STEP}`,
+    };
+  return { ok: true };
+}
 
 /** A Kubernetes runner is updated with its Helm release, not by itself. */
 export const noSelfUpdate = (): SelfUpdater => ({
@@ -37,7 +75,27 @@ export async function createKubernetesRunner(
     cosign: realCosign,
     trustedRoot: fileURLToPath(new URL('../sigstore/trusted_root.json', import.meta.url)),
   },
-): Promise<{ server: Server; summary: string; removed: { containers: number; images: number } } | { problem: string }> {
+  /** How often the network check is repeated, and what happens when it then fails; replaced in tests. */
+  recheck: { everyMs: number; lost: (problem: string) => void } = {
+    everyMs: NETWORK_RECHECK_MS,
+    lost: (problem) => {
+      log.error(`stopping: ${problem}`);
+      process.exit(1);
+    },
+  },
+): Promise<
+  | {
+      server: Server;
+      summary: string;
+      removed: { containers: number; images: number };
+      /**
+       * Checks the network once the server listens, so that the runner's own port answers, then keeps checking. A problem means
+       * a session pod reached a target (or the first check could not run) and the runner must not go on.
+       */
+      verifyNetwork: () => Promise<string | null>;
+    }
+  | { problem: string }
+> {
   const found = kubernetesConfig(env, limits);
   if ('problem' in found) return found;
   const config: KubernetesConfig = found.config;
@@ -45,12 +103,19 @@ export async function createKubernetesRunner(
   const registry = createRegistryClient(config.registry);
   // The runner's own image says whose screenshot image to use, as the Docker runner reads it from its container.
   const screenshotImage = () => screenshotImageOf(env, ownerOfRunnerImage(env.DEVAILOOP_RUNNER_IMAGE ?? ''));
+  const containerRuntime = containerRuntimeSettings(env);
+  if (!config.imageRecord)
+    log.warn(
+      'DEVAILOOP_IMAGE_RECORD is not set: the record of the images the runner built is kept in memory only, so every image is built again after a restart',
+    );
+  const record = createImageRecord(config.imageRecord, (line) => log.warn(line));
   const backend = createKubernetesBackend({
     api: kube,
     settings: config.pods,
     screenshotImage,
     egressProxyImage: env.DEVAILOOP_EGRESS_PROXY_IMAGE?.trim() || env.DEVAILOOP_RUNNER_IMAGE?.trim(),
-    containerRuntime: containerRuntimeSettings(env),
+    forbiddenTargets: forbiddenTargets(env, config),
+    containerRuntime,
     pageReadingSessions: pageReadingLimit(env.DEVAILOOP_PAGE_READING_SESSIONS),
     images: ({ checkSandbox, imagesInUse, instance }) =>
       createKubernetesImages({
@@ -59,6 +124,7 @@ export async function createKubernetesRunner(
         path: config.registry.path,
         insecure: config.registry.insecure,
         buildkitAddress: config.buildkitAddress,
+        record,
         owner: config.pods.owner,
         memoryLimit: limits.memory,
         checkSandbox,
@@ -76,7 +142,11 @@ export async function createKubernetesRunner(
     log.warn(
       'runner.admissionPolicy.enabled is false: nothing limits what the runner may create, so a taken-over runner can reach the worker\'s credentials (see "What the runner may do" in docs/kubernetes-worker.md)',
     );
-  } else if (config.admissionPolicy) {
+  } else if (!config.admissionPolicy) {
+    log.warn(
+      'DEVAILOOP_ADMISSION_POLICY is not set: the runner does not check that the admission policy that limits it is in force, so a taken-over runner may reach the worker\'s credentials (see "What the runner may do" in docs/kubernetes-worker.md)',
+    );
+  } else {
     const problem = await admissionPolicyProblem(
       kube,
       config.pods,
@@ -85,12 +155,41 @@ export async function createKubernetesRunner(
     );
     if (problem) return { problem };
   }
+  const targets = forbiddenTargets(env, config);
+  let verifyNetwork = async (): Promise<string | null> => null;
+  if (config.networkPolicy === 'on') {
+    verifyNetwork = async () => {
+      const first = await networkResult(backend, targets);
+      if ('reached' in first) return first.reached;
+      if ('unchecked' in first) return first.unchecked;
+      let unchecked = 0;
+      const timer = setInterval(() => {
+        void networkResult(backend, targets).then((later) => {
+          if ('reached' in later) return recheck.lost(later.reached);
+          if ('unchecked' in later) {
+            // Not a finding: the API, a quota or the clock may have failed once. Say so and try again at the next turn.
+            unchecked += 1;
+            log.warn(`${later.unchecked} (${unchecked} in a row; the runner goes on)`);
+          } else unchecked = 0;
+        });
+      }, recheck.everyMs);
+      timer.unref();
+      return null;
+    };
+  } else {
+    log.warn(
+      `${config.networkPolicy === 'off' ? 'runner.networkPolicy.enabled is false' : 'DEVAILOOP_NETWORK_POLICY is not set'}: the runner does not check that session pods are cut off from it, so on a cluster whose network plugin ignores NetworkPolicy, or with no policy, a session pod that is taken over reaches the runner (7070) and BuildKit (1234), which have no authentication (see "Network policies" in docs/kubernetes-worker.md)`,
+    );
+  }
+  if (limits.seccomp === 'unconfined')
+    log.warn('DEVAILOOP_AGENT_SECCOMP=unconfined: no system calls are filtered in session pods');
   const removed = await backend.removeLeftovers();
   const server = createRunnerServer({ backend, updater: noSelfUpdate });
   const { pods } = config;
   return {
     server,
     removed,
+    verifyNetwork,
     summary: `sessions run as pods in the namespace ${pods.namespace} (images from ${config.registry.host}${config.registry.path ? `/${config.registry.path}` : ''}, built by BuildKit at ${config.buildkitAddress}) with parts of the claim ${pods.dataClaim} under /data${pods.workerNode ? `, on the node ${pods.workerNode}` : ''}; each pod may take ${limits.memory} of memory${limits.cpus ? ` and ${limits.cpus} CPUs` : ''}, system calls filtered by ${limits.seccomp === 'unconfined' ? 'nothing (DEVAILOOP_AGENT_SECCOMP=unconfined)' : `the profile ${pods.seccompProfile}`}, AppArmor profile ${limits.apparmor}`,
   };
 }

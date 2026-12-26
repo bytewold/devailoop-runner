@@ -12,7 +12,8 @@ import {
   engineContainerPod,
   envSecret,
   localLlmCheckPod,
-  runtimePodParts,
+  bridgeParts,
+  runtimePod,
   sandboxCheckPod,
   admissionProbePod,
   screenshotPod,
@@ -88,16 +89,18 @@ const bad = (
 
 const image = 'registry.example.com/devailoop-agent-base@sha256:abc';
 const cwd = '/data/projects/SHOP/working-copies/SHOP-1';
-const runtime = runtimePodParts({
+const runtime = bridgeParts({ bridgeImage: 'registry.example.com/devailoop-runner:1' });
+const runtimeInput = {
+  name: 'devailoop-runtime-0123456789ab',
+  project: 'SHOP',
   image: 'docker:dind-rootless',
-  agentImage: image,
   cwd,
   readOnly: false,
   memory: '2g',
   disk: '10g',
-  bridgeImage: 'registry.example.com/devailoop-runner:1',
+  runnerImage: 'registry.example.com/devailoop-runner:1',
   proxyEnv: { HTTP_PROXY: 'http://proxy:3128' },
-});
+};
 const session = sessionPod(settings, {
   name: 'devailoop-session-0123456789ab',
   project: 'SHOP',
@@ -119,6 +122,7 @@ const everyPod: Record<string, V1Pod> = {
     hasEnv: true,
     pageReading: true,
     runtime,
+    runnerImage: image,
   }),
   'a read-only session (a review)': sessionPod(settings, {
     name: 'devailoop-session-0123456789ab',
@@ -128,6 +132,7 @@ const everyPod: Record<string, V1Pod> = {
     args: ['-p'],
     hasEnv: false,
     readOnly: true,
+    runnerImage: image,
   }),
   'a chat without a working copy': sessionPod(settings, {
     name: 'devailoop-session-0123456789ab',
@@ -176,7 +181,26 @@ const everyPod: Record<string, V1Pod> = {
     image,
     role: 'proxy',
     env: { A: 'b' },
-    containerRuntime: true,
+  }),
+  'the egress proxy of a container runtime': egressPod(settings, {
+    name: 'devailoop-proxy-0123456789ab',
+    image,
+    role: 'runtime-proxy',
+    env: { A: 'b' },
+  }),
+  'the self-test of a container runtime’s network': egressPod(settings, {
+    name: 'devailoop-probe-0123456789ab',
+    image,
+    role: 'runtime-probe',
+    env: {},
+  }),
+  'a container runtime': runtimePod(settings, runtimeInput),
+  'a container runtime with a read-only working copy': runtimePod(settings, { ...runtimeInput, readOnly: true }),
+  'the network probe': egressPod(settings, {
+    name: 'devailoop-probe-0123456789ab',
+    image,
+    role: 'network-probe',
+    env: { DEVAILOOP_EGRESS_FORBIDDEN: 'runner:7070' },
   }),
   'the egress probe': egressPod(settings, { name: 'devailoop-probe-0123456789ab', image, role: 'probe', env: {} }),
 };
@@ -332,18 +356,27 @@ describe('the admission policy of the runner (deploy/helm/devailoop-worker/files
     });
 
     it('the same, in an init container', () => {
-      const runtimePod = everyPod['a session with a container runtime']!;
+      const runtime = everyPod['a container runtime']!;
+      const named = 'devailoop-runtime-0123456789ab';
+      expect(bad(runtime, () => undefined, named)).toEqual([]);
       expect(
         bad(
-          runtimePod,
+          runtime,
           (s) => (s.initContainers![0]!.volumeMounts = [{ name: 'data', mountPath: '/x', subPath: 'github-app' }]),
+          named,
         ),
       ).not.toEqual([]);
       expect(
-        bad(runtimePod, (s) =>
-          s.initContainers![1]!.env!.push({ name: 'K', valueFrom: { secretKeyRef: { name: 'w', key: 'k' } } }),
+        bad(
+          runtime,
+          (s) => s.initContainers![2]!.env!.push({ name: 'K', valueFrom: { secretKeyRef: { name: 'w', key: 'k' } } }),
+          named,
         ),
       ).not.toEqual([]);
+      // The gate's environment comes from the pod's own Secret only.
+      expect(bad(runtime, (s) => (s.containers[0]!.envFrom = [{ secretRef: { name: 'worker' } }]), named)).not.toEqual(
+        [],
+      );
     });
 
     it('an ephemeral container', () => {
@@ -433,12 +466,60 @@ describe('the admission policy of the runner (deploy/helm/devailoop-worker/files
       ).not.toEqual([]);
     });
 
+    it('a runtime class, a priority class, capabilities not dropped, or a user that may be root', () => {
+      expect(bad(session, (s) => (s.runtimeClassName = 'kata'))).not.toEqual([]);
+      expect(bad(session, (s) => (s.priorityClassName = 'system-node-critical'))).not.toEqual([]);
+      expect(bad(session, (s) => delete s.containers[0]!.securityContext!.capabilities)).not.toEqual([]);
+      expect(bad(session, (s) => (s.containers[0]!.securityContext!.capabilities = { drop: ['NET_RAW'] }))).not.toEqual(
+        [],
+      );
+      expect(
+        bad(session, (s) => (s.initContainers = [{ name: 'i', image: 'x', securityContext: { capabilities: {} } }])),
+      ).not.toEqual([]);
+      const root = (s: NonNullable<V1Pod['spec']> & Json, pod: Json | undefined, container: Json | undefined) => {
+        delete s.hostUsers;
+        s.securityContext = { ...pod, seccompProfile: { type: 'RuntimeDefault' } };
+        s.containers[0]!.securityContext = {
+          allowPrivilegeEscalation: false,
+          capabilities: { drop: ['ALL'] },
+          ...container,
+        };
+      };
+      // Without a user namespace of its own: uid 0 at either level, or no uid and no runAsNonRoot, is root.
+      expect(bad(session, (s) => root(s, { runAsUser: 0 }, undefined))).not.toEqual([]);
+      expect(bad(session, (s) => root(s, { runAsUser: 1000 }, { runAsUser: 0 }))).not.toEqual([]);
+      expect(bad(session, (s) => root(s, undefined, undefined))).not.toEqual([]);
+      expect(bad(session, (s) => root(s, { runAsNonRoot: true }, undefined))).toEqual([]);
+      expect(bad(session, (s) => root(s, { runAsUser: 1000 }, undefined))).toEqual([]);
+      expect(bad(session, (s) => root(s, undefined, { runAsNonRoot: true }))).toEqual([]);
+    });
+
+    it('the shared chat directory of the volume, which a chat gets as an empty directory of its own instead', () => {
+      const chat = everyPod['a chat without a working copy']!;
+      const mounts = chat.spec!.containers[0]!.volumeMounts!;
+      expect(mounts.some((m) => m.subPath?.startsWith('chat-without-working-copy'))).toBe(false);
+      expect(
+        bad(
+          chat,
+          (s) =>
+            (s.containers[0]!.volumeMounts![2] = {
+              name: 'data',
+              mountPath: '/data/chat-without-working-copy',
+              subPath: 'chat-without-working-copy',
+            }),
+        ),
+      ).not.toEqual([]);
+    });
+
     it('is satisfied by a confined pod without a user namespace of its own', () => {
       expect(
         bad(session, (s) => {
           delete s.hostUsers;
-          s.securityContext = { seccompProfile: { type: 'RuntimeDefault' } };
-          s.containers[0]!.securityContext = { allowPrivilegeEscalation: false };
+          s.securityContext = { seccompProfile: { type: 'RuntimeDefault' }, runAsNonRoot: true };
+          s.containers[0]!.securityContext = {
+            allowPrivilegeEscalation: false,
+            capabilities: { drop: ['ALL'] },
+          };
         }),
       ).toEqual([]);
     });

@@ -5,6 +5,7 @@ import {
   createLogger,
   environmentImageTag,
   environmentRepository,
+  projectDirOf,
 } from '@devailoop/runner-shared';
 import {
   AGENT_BASE_CONTEXT,
@@ -15,21 +16,25 @@ import {
   candidateBaseTag,
   type EnsureBaseImageInput,
 } from './agent-base';
-import type {
-  BuildContext,
-  CommandSpec,
-  ContainerBackend,
-  EngineContainer,
-  EngineContainerSpec,
-  EngineExecSpec,
-  Leftovers,
-  RunEvents,
-  RunningContainer,
-  SessionSpec,
+import {
+  type BuildContext,
+  type CommandSpec,
+  type ContainerBackend,
+  type EngineContainer,
+  type EngineContainerSpec,
+  type EngineExecSpec,
+  type Leftovers,
+  type RunEvents,
+  type RunningContainer,
+  type SessionSpec,
+  isCommandSpec,
 } from './backend';
 import {
-  type BaseExport,
-  builderName,
+  baseBuilderName,
+  projectBuilderName,
+  removeBuildersOfGoneProjects,
+  removeLeftoverBuilders,
+  stopBuilder,
   builderOomKills,
   builderRanOutOfMemory,
   ensureBuilder,
@@ -39,6 +44,7 @@ import type { Docker } from './docker-cli';
 import {
   type AgentContainerSettings,
   DEFAULT_CONTAINER_SETTINGS,
+  DATA_DIR,
   ENVIRONMENT_LABEL,
   INSTANCE_LABEL,
   SESSION_LABEL,
@@ -69,7 +75,15 @@ import {
   type ScreenshotReply,
 } from './protocol';
 import { localLlmReply, sandboxCheckReply } from './check-replies';
-import { MEMORY_EVENTS_COMMAND, commandRanOutOfMemory, oomKillCount } from './out-of-memory';
+import {
+  MEMORY_EVENTS_COMMAND,
+  MEMORY_USE_COMMAND,
+  commandRanOutOfMemory,
+  machineRanOutOfMemory,
+  oomCount,
+  oomKillCount,
+  parseMemoryUse,
+} from './out-of-memory';
 import { containerRuntimeSettings, createContainerRuntime, removeLeftoverRuntimeVolumes } from './container-runtime';
 import { removeLeftoverMirror } from './mirror';
 import { createPageReadingRunner, pageReadingLimit, removeLeftoverEgressNetworks } from './page-reading';
@@ -88,7 +102,7 @@ import { type SelfUpdateDeps, createSelfUpdater } from './self-update';
 import { createRunnerServer } from './server';
 import type { Server } from 'node:net';
 
-export { builderName } from './builder';
+export { baseBuilderName, projectBuilderName } from './builder';
 export { type Docker, realDocker } from './docker-cli';
 
 export interface DockerBackendOptions {
@@ -123,6 +137,8 @@ export interface DockerBackendOptions {
 export interface RunnerOptions extends DockerBackendOptions {
   /** What the runner needs to update itself (protocol 4); without it, updates are off. */
   selfUpdate?: Pick<SelfUpdateDeps, 'env' | 'self' | 'cosign' | 'trustedRoot'>;
+  /** See `RunnerServerOptions.requestFrameTimeoutMs`. */
+  requestFrameTimeoutMs?: number;
 }
 
 /** The runner on Docker: the server with a Docker backend, and a self-updater that recreates its Compose service. */
@@ -130,6 +146,7 @@ export function createRunner(options: RunnerOptions): Server {
   const log = options.log ?? ((line: string) => runnerLog.info(line));
   const { selfUpdate } = options;
   return createRunnerServer({
+    requestFrameTimeoutMs: options.requestFrameTimeoutMs,
     backend: createDockerBackend({
       verifyImage: selfUpdate?.cosign
         ? (image) => verifyScreenshotImage(selfUpdate.cosign, selfUpdate.trustedRoot, image, selfUpdate.env)
@@ -167,6 +184,46 @@ async function engineOomKills(docker: Docker, name: string): Promise<number | nu
   }
 }
 
+/** How many times a running container's cgroup reached its own memory limit (`memory.events` `oom`), or null when that cannot be read. */
+async function engineLimitHits(docker: Docker, name: string): Promise<number | null> {
+  try {
+    const events = await docker.exec(['exec', name, ...MEMORY_EVENTS_COMMAND]);
+    return events.code === 0 ? oomCount(events.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Measures a container's highest memory use and limit once a second while it runs. The cgroup is gone once the kernel
+ * kills the container, so `last()` is all that is known then. Stop it when the container is gone.
+ */
+function measureMemory(docker: Docker, name: string) {
+  let last: { peak: number; limit: number } | null = null;
+  let busy = false;
+  const timer = setInterval(() => {
+    if (busy) return;
+    busy = true;
+    void engineMemoryUse(docker, name)
+      .then((use) => {
+        if (use) last = use;
+      })
+      .finally(() => (busy = false));
+  }, 1000);
+  timer.unref();
+  return { last: () => last, stop: () => clearInterval(timer) };
+}
+
+/** A running container's highest memory use and its limit (cgroup v2), or null when that cannot be read. */
+async function engineMemoryUse(docker: Docker, name: string): Promise<{ peak: number; limit: number } | null> {
+  try {
+    const use = await docker.exec(['exec', name, ...MEMORY_USE_COMMAND]);
+    return use.code === 0 ? parseMemoryUse(use.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Removes the containers of sessions that were cut off, such as by a restart of the runner or the worker. */
 export async function removeLeftoverContainers(docker: Docker, owner: string): Promise<number> {
   const listed = await docker.exec(['ps', '--all', '--quiet', '--no-trunc', '--filter', `label=${SESSION_LABEL}`]);
@@ -189,20 +246,16 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
   const limits = options.limits ?? DEFAULT_CONTAINER_SETTINGS;
   const buildTimeLimitMs = options.buildTimeLimitMs ?? ENVIRONMENT_BUILD_TIME_LIMIT_MS;
   const exportBaseImage = options.exportBase ?? exportBase;
-  const builder = builderName(options.dataVolume);
+  const baseBuilder = baseBuilderName(options.dataVolume);
   // The instance the worker belongs to, once it has said; stamped on everything the runner makes.
   let instance: string | undefined;
-  // The builder and the exported base are made by one build at a time.
-  let preparing: Promise<unknown> = Promise.resolve();
-  const prepareBuild = (): Promise<{ base: BaseExport } | { problem: string }> => {
-    const prepared = preparing.then(async () => {
-      const problem = await ensureBuilder(docker, builder, limits, log);
-      if (problem) return { problem };
-      const base = await exportBaseImage(docker, AGENT_BASE_IMAGE);
-      return 'problem' in base ? { problem: base.problem } : { base };
-    });
-    preparing = prepared.catch(() => {});
-    return prepared;
+  // One build at a time, Environment or base: the builders have the limits of one, and a base build must not change
+  // under an Environment build, which exports it. A builder that is not building is stopped.
+  let queue: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(work: () => Promise<T>): Promise<T> => {
+    const result = queue.then(work);
+    queue = result.catch(() => {});
+    return result;
   };
   // A passing sandbox check is remembered per image: an image with the same id passes again. A failure is not, since
   // it mostly belongs to the host, which an admin may fix while the runner runs.
@@ -290,7 +343,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
   ): Promise<{ stdout: string; stopped?: string } | { problem: string }> {
     return new Promise((resolve) => {
       const name = containerName('screenshot');
-      const child = docker.spawn(screenshotRunArgs(image, name), {});
+      const child = docker.spawn(screenshotRunArgs(image, name, limits), {});
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -326,6 +379,54 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     });
   }
 
+  /** A read-only container mounts the working directory as a mount of its own, which follows a link: its chain is checked first. */
+  const needsChainCheck = (spec: { project: string; cwd: string; readOnly?: boolean }) =>
+    spec.readOnly === true && spec.cwd.startsWith(`${projectDirOf(DATA_DIR, spec.project)}/`);
+
+  /**
+   * Starts a container with `start` once the working directory's chain is known to be real folders (see
+   * `checkWorkingDirectory`); a refusal ends the session with its message and nothing is started. What is written or asked of the
+   * container before it is started is kept and done then.
+   */
+  function startAfterChainCheck(
+    name: string,
+    spec: { project: string; cwd: string; readOnly?: boolean },
+    events: RunEvents,
+    start: () => RunningContainer,
+  ): RunningContainer {
+    if (!needsChainCheck(spec)) return start();
+    let inner: RunningContainer | null = null;
+    let removed = false;
+    const waiting: ((container: RunningContainer) => void)[] = [];
+    const later = (action: (container: RunningContainer) => void) =>
+      inner ? action(inner) : void waiting.push(action);
+    void containerRuntime
+      .checkWorkingDirectory(spec)
+      .then((problem) => {
+        if (removed) return;
+        if (problem) {
+          log(`${name}: ${problem}`);
+          return events.error(problem);
+        }
+        inner = start();
+        for (const action of waiting.splice(0)) action(inner);
+      })
+      .catch((error: unknown) => {
+        if (!removed)
+          events.error(`The working copy was not used: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    return {
+      name,
+      write: (chunk) => later((container) => container.write(chunk)),
+      end: () => later((container) => container.end()),
+      signal: (signal) => later((container) => container.signal(signal)),
+      remove: () => {
+        removed = true;
+        later((container) => container.remove());
+      },
+    };
+  }
+
   /** Starts a `docker run` and reports its output; it ends with the exit, after the container is looked at and removed. */
   function launch(
     name: string,
@@ -337,6 +438,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
   ): RunningContainer {
     const child = docker.spawn(args, env);
     log(where);
+    const memory = measureMemory(docker, name);
     let exited = false;
     let removed = false;
     const remove = () => {
@@ -351,6 +453,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     child.on('error', (error) => {
       if (exited) return;
       exited = true;
+      memory.stop();
       events.error(`docker could not be started: ${error.message}`);
     });
     // 'close', not 'exit': only then has everything the process wrote been passed on.
@@ -362,15 +465,21 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     });
     /** When the container ran out of memory the worker is told so on stderr; the container (started without --rm, so that Docker still knew) is then removed. */
     async function finish(code: number | null, signal: string | null) {
+      memory.stop();
       let outOfMemory = false;
+      let machineMemory = false;
       if (!removed) {
         try {
           const inspected = await docker.exec(['container', 'inspect', '--format', '{{.State.OOMKilled}}', name]);
           if (inspected.code === 0 && inspected.stdout.trim() === 'true') {
             outOfMemory = true;
+            // Docker says OOMKilled for the machine's OOM killer too; a container far below its limit was that.
+            machineMemory = machineRanOutOfMemory(memory.last());
             events.stderr(
               Buffer.from(
-                `The container ran out of memory at its limit of ${limits.memory} and was stopped. DEVAILOOP_AGENT_MEMORY on the runner raises the limit.\n`,
+                machineMemory
+                  ? `The worker's machine ran out of memory and the container was stopped before it reached its limit of ${limits.memory}. Lower Max active build Runs or use a bigger instance; raising DEVAILOOP_AGENT_MEMORY would not help.\n`
+                  : `The container ran out of memory at its limit of ${limits.memory} and was stopped. DEVAILOOP_AGENT_MEMORY on the runner raises the limit.\n`,
               ),
             );
           }
@@ -379,7 +488,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         }
       }
       void docker.exec(['rm', '--force', name]);
-      events.exit({ code, signal, outOfMemory });
+      events.exit({ code, signal, outOfMemory, ...(machineMemory ? { machineMemory } : {}) });
     }
     return {
       name,
@@ -457,7 +566,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       options.pageReadingSessions ?? pageReadingLimit((options.env ?? process.env).DEVAILOOP_PAGE_READING_SESSIONS),
     name: containerName,
     startSession: ({ name, net, env, spec, runtimeSocket }, events) =>
-      'script' in spec
+      isCommandSpec(spec)
         ? launch(
             name,
             `started ${name} on ${net.network} (command)`,
@@ -472,6 +581,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
               script: spec.script,
               allowedDomains: spec.allowedDomains,
               denyRead: spec.denyRead,
+              ...(spec.denyWrite ? { denyWrite: spec.denyWrite } : {}),
               pageReading: net,
               env,
               ...(runtimeSocket ? { runtimeSocket } : {}),
@@ -480,27 +590,29 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
             events,
             true,
           )
-        : launch(
-            name,
-            `started ${name} on ${net.network}`,
-            sessionRunArgs({
+        : startAfterChainCheck(name, spec, events, () =>
+            launch(
               name,
-              project: spec.project,
-              image: spec.image || options.image,
-              dataVolume: options.dataVolume,
-              instance,
-              cwd: spec.cwd,
+              `started ${name} on ${net.network}`,
+              sessionRunArgs({
+                name,
+                project: spec.project,
+                image: spec.image || options.image,
+                dataVolume: options.dataVolume,
+                instance,
+                cwd: spec.cwd,
+                env,
+                args: spec.args,
+                profile: spec.profile,
+                limits,
+                readOnly: spec.readOnly,
+                pageReading: net,
+                ...(runtimeSocket ? { runtimeSocket } : {}),
+              }),
               env,
-              args: spec.args,
-              profile: spec.profile,
-              limits,
-              readOnly: spec.readOnly,
-              pageReading: net,
-              ...(runtimeSocket ? { runtimeSocket } : {}),
-            }),
-            env,
-            events,
-            false,
+              events,
+              false,
+            ),
           ),
   });
 
@@ -536,25 +648,27 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       if (spec.pageReading) return runPageReading(spec, events);
       const name = containerName('session');
       const image = spec.image || options.image;
-      return launch(
-        name,
-        `started ${name} in ${spec.cwd} (${image})`,
-        sessionRunArgs({
+      return startAfterChainCheck(name, spec, events, () =>
+        launch(
           name,
-          project: spec.project,
-          image,
-          dataVolume: options.dataVolume,
-          instance,
-          cwd: spec.cwd,
-          env: spec.env,
-          args: spec.args,
-          profile: spec.profile,
-          limits,
-          readOnly: spec.readOnly,
-        }),
-        spec.env,
-        events,
-        false,
+          `started ${name} in ${spec.cwd} (${image})`,
+          sessionRunArgs({
+            name,
+            project: spec.project,
+            image,
+            dataVolume: options.dataVolume,
+            instance,
+            cwd: spec.cwd,
+            env: spec.env,
+            args: spec.args,
+            profile: spec.profile,
+            limits,
+            readOnly: spec.readOnly,
+          }),
+          spec.env,
+          events,
+          false,
+        ),
       );
     },
 
@@ -576,6 +690,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           script: spec.script,
           allowedDomains: spec.allowedDomains,
           denyRead: spec.denyRead,
+          ...(spec.denyWrite ? { denyWrite: spec.denyWrite } : {}),
         }),
         {},
         events,
@@ -589,10 +704,17 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       const endVerdict = new Promise<boolean | null>((resolve) => (endedForMemory = resolve));
       const image = spec.image || options.image;
       const name = containerName('engine');
+      if (needsChainCheck(spec)) {
+        const refused = await containerRuntime.checkWorkingDirectory(spec);
+        if (refused) return { problem: refused };
+      }
       let gone = false;
+      /** The container's highest use and limit as last measured, once a second while it runs: the cgroup is gone when the kernel killed the container. */
+      let measure: ReturnType<typeof measureMemory> | undefined;
       const remove = () => {
         if (gone) return;
         gone = true;
+        measure?.stop();
         endedForMemory(null);
         void docker.exec(['rm', '--force', name]);
       };
@@ -647,9 +769,10 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
               // Not known: the end is reported without a word of memory.
             }
           }
+          const machineMemory = oomKilled === true && machineRanOutOfMemory(measure?.last() ?? null);
           endedForMemory(oomKilled);
           remove();
-          onEnded({ outOfMemory: oomKilled === true });
+          onEnded({ outOfMemory: oomKilled === true, ...(machineMemory ? { machineMemory } : {}) });
         })();
       });
       // `docker exec` needs it running: wait for that, for at most a minute.
@@ -667,6 +790,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         remove();
         return { problem: 'the container did not start in time' };
       }
+      measure = measureMemory(docker, name);
       const container: EngineContainer = {
         name,
         remove,
@@ -677,6 +801,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           let run: ReturnType<Docker['spawn']> | undefined;
           // How many processes the kernel had killed in the container for memory when the command started.
           const killsBefore = engineOomKills(docker, name);
+          const hitsBefore = engineLimitHits(docker, name);
           // Only this command's process group; the container stays for the session's next command. Asked for before the
           // group leader has written its pid, the kill finds nothing, so it is asked again until the command has ended.
           const kill = () => {
@@ -690,7 +815,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
             again.unref();
             void docker.exec(engineExecKillArgs(name, pidFile));
           };
-          void killsBefore.then((before) => {
+          void Promise.all([killsBefore, hitsBefore]).then(([before, hitsBeforeCommand]) => {
             // Given up on before the command was started: it never runs.
             if (killed) {
               exited = true;
@@ -714,7 +839,13 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
                 const memory =
                   code === 0
                     ? { outOfMemory: false }
-                    : await commandRanOutOfMemory(before, () => engineOomKills(docker, name), endVerdict);
+                    : await commandRanOutOfMemory(
+                        before,
+                        () => engineOomKills(docker, name),
+                        endVerdict,
+                        () => measure?.last() ?? null,
+                        { before: hitsBeforeCommand, read: () => engineLimitHits(docker, name) },
+                      );
                 events.exit({ code, signal: sig, ...memory });
               })();
             });
@@ -762,59 +893,87 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         };
       }
       log(`building ${candidate} for Project ${projectId}`);
-      say('Preparing the builder...\n');
-      const prepared = await prepareBuild().catch((error: Error) => ({ problem: error.message }));
-      if ('problem' in prepared) {
-        say(`${prepared.problem}\n`);
-        return { built: false, reason: prepared.problem } satisfies BuildImageReply;
-      }
-      // The worker went away while the builder was made: nobody is waiting for the image.
-      if (signal.aborted) return null;
-      const { base } = prepared;
-
-      const killsBefore = await builderOomKills(docker, builder);
-      const built = await runDockerBuild(
-        signal,
-        buildImageArgs({ builder, base, tag: candidate, projectId, owner: options.dataVolume, instance }),
-        dockerfile,
-        say,
-      );
-      if (built.gone) {
-        await untagCandidate();
-        return null;
-      }
-      if (built.code !== 0) {
-        await untagCandidate();
-        if (!built.timedOut && (await builderRanOutOfMemory(docker, builder, killsBefore))) {
-          say(`${memoryReason}\n`);
-          return { built: false, reason: memoryReason };
+      const builder = projectBuilderName(options.dataVolume, projectId);
+      return exclusive(async (): Promise<BuildImageReply | null> => {
+        try {
+          return await buildInBuilder(builder);
+        } finally {
+          await stopBuilder(docker, builder);
         }
-        return { built: false, reason: failedBuildReason(built) };
-      }
+      });
 
-      say("\nChecking that the Agent's sandbox works in the new image...\n");
-      let check: SandboxCheckReply;
-      try {
-        check = await checkSandboxOf(candidate);
-      } catch (error) {
-        check = { available: false, reason: (error as Error).message };
-      }
-      if (!check.available) {
-        say(`The sandbox check failed: ${check.reason}\n`);
+      async function buildInBuilder(builder: string): Promise<BuildImageReply | null> {
+        say("Preparing this Project's builder...\n");
+        const problem = await ensureBuilder(docker, builder, limits, log);
+        const base = problem ? null : await exportBaseImage(docker, AGENT_BASE_IMAGE);
+        const prepared = problem ? { problem } : base && 'problem' in base ? base : { base: base! };
+        if ('problem' in prepared) {
+          say(`${prepared.problem}\n`);
+          return { built: false, reason: prepared.problem } satisfies BuildImageReply;
+        }
+        // The worker went away while the builder was made: nobody is waiting for the image.
+        if (signal.aborted) return null;
+        const { base: exportedBase } = prepared;
+
+        const killsBefore = await builderOomKills(docker, builder);
+        const built = await runDockerBuild(
+          signal,
+          buildImageArgs({
+            builder,
+            base: exportedBase,
+            tag: candidate,
+            projectId,
+            owner: options.dataVolume,
+            instance,
+          }),
+          dockerfile,
+          say,
+        );
+        if (built.gone) {
+          await untagCandidate();
+          return null;
+        }
+        if (built.code !== 0) {
+          await untagCandidate();
+          if (!built.timedOut && (await builderRanOutOfMemory(docker, builder, killsBefore))) {
+            say(`${memoryReason}\n`);
+            return { built: false, reason: memoryReason };
+          }
+          return { built: false, reason: failedBuildReason(built) };
+        }
+
+        say("\nChecking that the Agent's sandbox works in the new image...\n");
+        let check: SandboxCheckReply;
+        try {
+          check = await checkSandboxOf(candidate);
+        } catch (error) {
+          check = { available: false, reason: (error as Error).message };
+        }
+        if (!check.available) {
+          say(`The sandbox check failed: ${check.reason}\n`);
+          await untagCandidate();
+          return {
+            built: false,
+            reason: `The image built, but the Agent's sandbox cannot work in it. ${check.reason}`,
+          };
+        }
+        say('The sandbox check passed.\n');
+
+        const tagged = await docker.exec(['image', 'tag', candidate, image]);
         await untagCandidate();
-        return { built: false, reason: `The image built, but the Agent's sandbox cannot work in it. ${check.reason}` };
+        if (tagged.code !== 0)
+          return { built: false, reason: `The image could not be tagged ${image}: ${firstLine(tagged.stderr)}` };
+        say(`Tagged ${image}.\n`);
+        return { built: true, image, baseImageId: exportedBase.id };
       }
-      say('The sandbox check passed.\n');
-
-      const tagged = await docker.exec(['image', 'tag', candidate, image]);
-      await untagCandidate();
-      if (tagged.code !== 0)
-        return { built: false, reason: `The image could not be tagged ${image}: ${firstLine(tagged.stderr)}` };
-      say(`Tagged ${image}.\n`);
-      return { built: true, image, baseImageId: base.id };
     },
 
-    pruneEnvironmentImages: (keep) => pruneEnvironmentImages(docker, keep, options.dataVolume, log),
+    pruneEnvironmentImages: async (keep) => {
+      const pruned = await pruneEnvironmentImages(docker, keep, options.dataVolume, log);
+      // After a build, never during one: a builder is removed only while no build runs.
+      await exclusive(() => removeBuildersOfGoneProjects(docker, options.dataVolume, keep, log));
+      return pruned;
+    },
 
     /** Builds devailoop-agent-base from the runner's own recipe unless the image of that name already comes from it. */
     async ensureAgentBase(input: EnsureBaseImageInput, { say, signal }: BuildContext) {
@@ -825,8 +984,8 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       const untagCandidate = () => docker.exec(['image', 'rm', candidate]);
 
       // One base build at a time, and never while an Environment build is exporting the base.
-      const work = preparing.then(async (): Promise<EnsureBaseImageReply | undefined> => {
-        if (signal.aborted) return;
+      return exclusive(async (): Promise<EnsureBaseImageReply | null> => {
+        if (signal.aborted) return null;
         // Read now, every time: the image may have been removed or replaced since the last request.
         const current = await docker.exec([
           'image',
@@ -840,23 +999,29 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
 
         say(`Building ${AGENT_BASE_IMAGE} with Claude Code ${input.sdkVersion}...\n`);
         const before = await baseImageId(docker, AGENT_BASE_IMAGE);
-        const builderProblem = await ensureBuilder(docker, builder, limits, log);
-        if (builderProblem) {
-          say(`${builderProblem}\n`);
-          return { built: false, reason: builderProblem };
-        }
-        if (signal.aborted) return;
-        const killsBefore = await builderOomKills(docker, builder);
         try {
+          const builderProblem = await ensureBuilder(docker, baseBuilder, limits, log);
+          if (builderProblem) {
+            say(`${builderProblem}\n`);
+            return { built: false, reason: builderProblem };
+          }
+          if (signal.aborted) return null;
+          const killsBefore = await builderOomKills(docker, baseBuilder);
           const built = await runDockerBuild(
             signal,
-            agentBaseBuildArgs({ builder, tag: candidate, sdkVersion: input.sdkVersion, recipe, contextDir }),
+            agentBaseBuildArgs({
+              builder: baseBuilder,
+              tag: candidate,
+              sdkVersion: input.sdkVersion,
+              recipe,
+              contextDir,
+            }),
             dockerfile,
             say,
           );
-          if (built.gone) return;
+          if (built.gone) return null;
           if (built.code !== 0) {
-            if (!built.timedOut && (await builderRanOutOfMemory(docker, builder, killsBefore))) {
+            if (!built.timedOut && (await builderRanOutOfMemory(docker, baseBuilder, killsBefore))) {
               say(`${memoryReason}\n`);
               return { built: false, reason: memoryReason };
             }
@@ -894,10 +1059,9 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           return { built: true, image: AGENT_BASE_IMAGE, skipped: false };
         } finally {
           await untagCandidate();
+          await stopBuilder(docker, baseBuilder);
         }
       });
-      preparing = work.catch(() => {});
-      return (await work) ?? null;
     },
 
     baseImageId: () => baseImageId(docker, AGENT_BASE_IMAGE),
@@ -930,6 +1094,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
 
     async removeLeftovers(): Promise<Leftovers> {
       const containers = await removeLeftoverContainers(docker, options.dataVolume);
+      await removeLeftoverBuilders(docker, options.dataVolume);
       // Before the session networks: a leftover front is a member of one, and a network with a member cannot be removed.
       // The mirror is made again by the first session that needs it, so that it runs the configuration of now; its cache is kept.
       const configured = containerRuntimeSettings(options.env ?? process.env);

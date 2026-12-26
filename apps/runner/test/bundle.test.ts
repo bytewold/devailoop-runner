@@ -20,7 +20,10 @@ describe('the bundled runner', () => {
     expect(dist).toEqual(expect.arrayContaining(['compose-update.js', 'main.js', 'swap.js']));
     expect(
       dist.filter(
-        (name) => !/^(compose-update|egress-probe|egress-proxy|main|mirror-front|swap)\.js$|^chunk-.+\.js$/.test(name),
+        (name) =>
+          !/^(compose-update|egress-probe|egress-proxy|main|mirror-front|port-forwarder|runtime-gate|swap)\.js$|^chunk-.+\.js$/.test(
+            name,
+          ),
       ),
     ).toEqual([]);
     expect(readFileSync(join(dir, 'dist/main.js'), 'utf8')).not.toContain('sourceMappingURL');

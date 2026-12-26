@@ -20,7 +20,8 @@ const REGISTRY = 'https://registry.npmjs.org';
 const SDK_PACKAGE = 'claude-agent-sdk';
 
 /** What agent-base is built on: Node 24 on Debian, as the worker's image is. */
-export const NODE_BASE_IMAGE = 'node:24-bookworm-slim';
+export const NODE_BASE_IMAGE =
+  'node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8';
 
 /** The labels that say what an agent-base was built from. */
 export const SDK_VERSION_LABEL = 'devailoop.agent-base.sdk-version';
@@ -66,8 +67,11 @@ ARG TARGETARCH
 # needs pip, venv or the full standard library adds them in its Environment.
 RUN apt-get update \\
  && apt-get install -y --no-install-recommends git bubblewrap socat ripgrep ca-certificates procps curl python3-minimal tini \\
- && rm -rf /var/lib/apt/lists/* \\
- && npm install -g pnpm@10.33.2 @anthropic-ai/sandbox-runtime@0.0.82
+ && rm -rf /var/lib/apt/lists/*
+# pnpm and srt from a lockfile: npm ci stops when a package does not match the integrity in it.
+COPY tools /usr/local/lib/devailoop-tools
+RUN npm ci --ignore-scripts --prefix /usr/local/lib/devailoop-tools \\
+ && ln -s /usr/local/lib/devailoop-tools/node_modules/.bin/pnpm /usr/local/lib/devailoop-tools/node_modules/.bin/pnpx /usr/local/lib/devailoop-tools/node_modules/.bin/srt /usr/local/bin/
 # The same uid as the worker's agent user, so both can work on the files in /data. The runner
 # makes /var/lib/devailoop-sandbox Claude Code's TMPDIR (SANDBOX_TMPDIR), so the sandbox's own
 # sockets are kept there, out of /tmp and out of every command's reach. The runner's sandbox
@@ -90,6 +94,9 @@ RUN case "$TARGETARCH" in \\
 # not here, to keep the image small: a Project's Environment adds it (docs/agent-containers.md,
 # "Xvfb in the Environment").
 COPY --chmod=755 devailoop-display /usr/local/bin/devailoop-display
+# The published-port forward's listener and the BASH_ENV file that starts it, used only when a container runtime has the forward on.
+COPY --chmod=755 devailoop-ports /usr/local/bin/devailoop-ports
+COPY --chmod=644 devailoop-ports.sh /usr/local/lib/devailoop-ports.sh
 USER agent
 CMD ["claude", "--version"]
 `;
@@ -97,8 +104,17 @@ CMD ["claude", "--version"]
 
 /** What names a build of agent-base: its Dockerfile and the files it copies. Equal recipes give the same image. */
 export function agentBaseRecipe(dockerfile: string, contextDir: string = AGENT_BASE_CONTEXT): string {
-  const display = readFileSync(`${contextDir}devailoop-display`);
-  return createHash('sha256').update(dockerfile).update('\0').update(display).digest('hex');
+  const hash = createHash('sha256').update(dockerfile);
+  for (const file of [
+    'devailoop-display',
+    'devailoop-ports',
+    'devailoop-ports.sh',
+    'tools/package.json',
+    'tools/package-lock.json',
+  ]) {
+    hash.update('\0').update(readFileSync(`${contextDir}${file}`));
+  }
+  return hash.digest('hex');
 }
 
 /** The `docker buildx build` arguments for one build of agent-base; the Dockerfile comes on stdin. */

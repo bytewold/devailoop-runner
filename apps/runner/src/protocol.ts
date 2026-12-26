@@ -28,7 +28,15 @@ export const Frame = {
   log: 0x15,
   /** Runner to worker, last, on an engine container's connection: the container ended, as JSON `EngineEndedFrame`. */
   ended: 0x16,
+  /** Runner to worker, during a session: something the worker may tell the person, as JSON `NoticeFrame`. Older workers ignore it. */
+  notice: 0x17,
 } as const;
+
+/** The payload of the `notice` frame. Informational: the session goes on. */
+export type NoticeFrame =
+  | { kind: 'docker-hub-mirror-unavailable'; reason: string }
+  /** Protocol 10: the session has a container runtime but not the bounded port forward; `reason` names what was found. */
+  | { kind: 'port-forward-unavailable'; reason: string };
 
 /**
  * Present in the exit frame when the container was killed for passing its memory limit. `limit` is the runner's
@@ -37,6 +45,8 @@ export const Frame = {
 export interface OutOfMemory {
   limit: string;
   backend: 'docker' | 'kubernetes';
+  /** `machine`: the container was far below its own limit, so the worker's machine ran out of memory. Left out when it passed its limit or when that is not known. */
+  cause?: 'machine';
 }
 
 /** The payload of the `ended` frame: a session container of the new engine ended, killed for memory or not. Older runners never send it. */
@@ -126,10 +136,13 @@ export interface PageReadingRefusal {
  * Version 9 changes how a session or command reaches its container runtime: a unix socket (`CONTAINER_RUNTIME_SOCKET`) instead of
  * `tcp://container-runtime:2375`, which cannot carry Docker's hijacked streams (`exec`, `attach`) out of the sandbox. A runner older than 9
  * sets the TCP address, so the worker asks for a runtime only from a runner that reports 9 or later.
+ * Version 10 adds the bounded port forward on Docker runners: when dockerd's published-port range is 40000-40099 (checked), the session's
+ * variables gain `DEVAILOOP_RUNTIME_PORTS`, `TESTCONTAINERS_HOST_OVERRIDE` and `BASH_ENV`, and a `port-forward-unavailable` notice says why when it is not.
+ * The worker's minimum is unchanged: it sends nothing new, and an older runner simply has no forward.
  * Protocol 2 had `engine-command`, one container for each command of the new engine; it was removed when the
  * worker began to need protocol 3 (DAIL-1626), and the version was not changed: a worker checks only a minimum.
  */
-export const RUNNER_PROTOCOL_VERSION = 9;
+export const RUNNER_PROTOCOL_VERSION = 10;
 
 /**
  * What the runner's refusal of a request it does not know starts with. The worker's client takes it, as the
@@ -192,6 +205,8 @@ export type RunnerRequest =
       image?: string | null;
       allowedDomains: string[];
       denyRead: string[];
+      /** Paths the command may not change, besides the home's protected ones, which the runner always adds. Older runners ignore it. */
+      denyWrite?: string[];
       /** Protocol 8: as for `session`, with no model endpoint: the command's container runs on the internal network behind the egress proxy, which tunnels to these sites only. */
       pageReading?: { sites: string[] };
       /** Protocol 8: as for `session`; needs `pageReading`. */
@@ -351,6 +366,8 @@ export interface HelloReply {
   backend?: 'docker' | 'kubernetes';
   /** How the runner's container runtime runs (`DEVAILOOP_CONTAINER_RUNTIME_MODE`): `none` when it is off. Absent from an older runner; the worker reads that as unknown. */
   containerRuntimeMode?: 'none' | 'rootless' | 'privileged';
+  /** Whether the runner's container runtime has a Docker Hub mirror (`DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE`). Absent from an older runner; the worker reads that as unknown. */
+  dockerHubMirror?: boolean;
   /** Protocol 4: the result of the last swap, told once, by the runner that started after it. */
   lastUpdate?: LastUpdate;
   /** An update helper is still working: the runner that answers is not the final verdict yet. */
@@ -389,21 +406,38 @@ export function encodeFrame(type: FrameType, payload: Buffer | string = Buffer.a
 /** Frames bigger than this are refused: nothing legitimate comes near it. */
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
+/**
+ * The largest frame a connection may send before its request frame has been taken. The biggest request is a screenshot
+ * of 4 variants of 1 MiB of HTML; JSON escaping can grow that up to 6 times (control characters), so 32 MiB fits it.
+ */
+export const MAX_REQUEST_FRAME_BYTES = 32 * 1024 * 1024;
+
 /** Turns a stream of bytes back into frames, however they were split on the way. */
 export class FrameReader {
-  private pending: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private size = 0;
 
-  constructor(private readonly onFrame: (type: number, payload: Buffer) => void) {}
+  constructor(
+    private readonly onFrame: (type: number, payload: Buffer) => void,
+    /** The most a frame may hold; read at each frame, so the caller may lower it once it knows what is coming. */
+    private readonly maxBytes: () => number = () => MAX_FRAME_BYTES,
+  ) {}
 
   push(chunk: Buffer): void {
-    this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk]);
-    while (this.pending.length >= 5) {
-      const length = this.pending.readUInt32BE(1);
-      if (length > MAX_FRAME_BYTES) throw new Error(`a frame of ${length} bytes is too big`);
-      if (this.pending.length < 5 + length) return;
-      const type = this.pending.readUInt8(0);
-      const payload = this.pending.subarray(5, 5 + length);
-      this.pending = this.pending.subarray(5 + length);
+    this.chunks.push(chunk);
+    this.size += chunk.length;
+    // Pieces are joined only once a whole frame is there, so a large frame sent in small pieces costs one copy.
+    while (this.size >= 5) {
+      if (this.chunks[0]!.length < 5) this.chunks = [Buffer.concat(this.chunks)];
+      const length = this.chunks[0]!.readUInt32BE(1);
+      if (length > Math.min(this.maxBytes(), MAX_FRAME_BYTES)) throw new Error(`a frame of ${length} bytes is too big`);
+      if (this.size < 5 + length) return;
+      const all = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks);
+      const type = all.readUInt8(0);
+      const payload = all.subarray(5, 5 + length);
+      const rest = all.subarray(5 + length);
+      this.chunks = rest.length ? [rest] : [];
+      this.size = rest.length;
       this.onFrame(type, payload);
     }
   }

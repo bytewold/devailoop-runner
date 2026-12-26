@@ -6,6 +6,8 @@ const env = {
   DEVAILOOP_NAMESPACE: 'devailoop',
   DEVAILOOP_DATA_CLAIM: 'worker-data',
   DEVAILOOP_REGISTRY: 'registry.example.com',
+  DEVAILOOP_REGISTRY_USERNAME: 'pusher',
+  DEVAILOOP_REGISTRY_PASSWORD: 'secret',
   DEVAILOOP_BUILDKIT_ADDRESS: 'tcp://devailoop-buildkitd:1234',
 };
 
@@ -17,6 +19,24 @@ describe('the Kubernetes backend’s settings', () => {
         registry: { host: 'registry.example.com', path: '', insecure: false },
         buildkitAddress: 'tcp://devailoop-buildkitd:1234',
       },
+    });
+  });
+
+  it('read where the record of built images is kept', () => {
+    expect(
+      kubernetesConfig({ ...env, DEVAILOOP_IMAGE_RECORD: '/state/images.json' }, DEFAULT_CONTAINER_SETTINGS),
+    ).toMatchObject({ config: { imageRecord: '/state/images.json' } });
+  });
+
+  it('read the network policy switch and the runner Service, and refuse others', () => {
+    expect(
+      kubernetesConfig(
+        { ...env, DEVAILOOP_NETWORK_POLICY: 'OFF', DEVAILOOP_RUNNER_SERVICE: 'w-runner:7070' },
+        DEFAULT_CONTAINER_SETTINGS,
+      ),
+    ).toMatchObject({ config: { networkPolicy: 'off', runnerService: 'w-runner:7070' } });
+    expect(kubernetesConfig({ ...env, DEVAILOOP_NETWORK_POLICY: 'maybe' }, DEFAULT_CONTAINER_SETTINGS)).toMatchObject({
+      problem: expect.stringContaining('on or off'),
     });
   });
 
@@ -37,7 +57,10 @@ describe('the Kubernetes backend’s settings', () => {
     expect(problem({ DEVAILOOP_DATA_CLAIM: 'Bad Name' })).toMatch(/name of a Kubernetes object/);
     expect(problem({ DEVAILOOP_REGISTRY: 'https://x' })).toMatch(/DEVAILOOP_REGISTRY is "https:\/\/x"/);
     expect(problem({ DEVAILOOP_BUILDKIT_ADDRESS: undefined })).toMatch(/DEVAILOOP_BUILDKIT_ADDRESS is not set/);
-    expect(problem({ DEVAILOOP_REGISTRY_USERNAME: 'u' })).toMatch(/together/);
+    expect(problem({ DEVAILOOP_REGISTRY_PASSWORD: undefined })).toMatch(/together/);
+    const anonymous = { DEVAILOOP_REGISTRY_USERNAME: undefined, DEVAILOOP_REGISTRY_PASSWORD: undefined };
+    expect(problem(anonymous)).toMatch(/push anonymously/);
+    expect(problem({ ...anonymous, DEVAILOOP_REGISTRY_ALLOW_ANONYMOUS: 'true' })).toBeNull();
     expect(problem({ DEVAILOOP_PULL_SECRET: 'Bad' })).toMatch(/DEVAILOOP_PULL_SECRET/);
   });
 

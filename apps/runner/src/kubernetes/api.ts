@@ -23,10 +23,13 @@ export interface PodStatus {
   waiting?: { reason: string; message: string };
   /** How the container ended. `oomKilled` is the kubelet's own word for a kill at the memory limit. */
   terminated?: { exitCode: number; signal: number | null; oomKilled: boolean };
+  /** The pod's address on the pod network, once it has one. */
+  ip?: string;
   /** The init containers (and native sidecars) of the pod, in the kubelet's words; only the ones it has reported on. */
   init?: {
     name: string;
     restarts: number;
+    running?: boolean;
     waiting?: { reason: string; message: string };
     terminated?: { exitCode: number; message?: string };
   }[];
@@ -59,11 +62,14 @@ export interface KubeApi {
   ): Promise<Stream>;
   /** The container's log (stdout and stderr together), from its start; resolves when the container has ended. */
   logs(pod: string, out: Writable): Promise<void>;
-  /** Runs a command in the container; `exit` is its exit code, null when the connection broke first. */
+  /**
+   * Runs a command in the container (the pod's one, or `container`, which may be an init container that is a native sidecar);
+   * `exit` is its exit code, null when the connection broke first. `stdin` is what the command reads (nothing by default).
+   */
   exec(
     pod: string,
     command: string[],
-    io: { stdout: Writable; stderr: Writable },
+    io: { stdout: Writable; stderr: Writable; stdin?: Readable; container?: string },
   ): Promise<Stream & { exit: Promise<number | null> }>;
 }
 
@@ -78,6 +84,7 @@ function statusOf(pod: V1Pod): PodStatus {
   const init = pod.status?.initContainerStatuses?.map((c) => ({
     name: c.name,
     restarts: c.restartCount,
+    ...(c.state?.running ? { running: true } : {}),
     ...(c.state?.waiting
       ? { waiting: { reason: c.state.waiting.reason ?? '', message: c.state.waiting.message ?? '' } }
       : {}),
@@ -91,6 +98,7 @@ function statusOf(pod: V1Pod): PodStatus {
       : {}),
   }));
   return {
+    ...(pod.status?.podIP ? { ip: pod.status.podIP } : {}),
     ...(init?.length ? { init } : {}),
     started: Boolean(state?.running ?? ended),
     ...(state?.waiting
@@ -221,11 +229,11 @@ export function createKubeApi(namespace: string, config: KubeConfig = defaultCon
       const socket = await executor.exec(
         namespace,
         pod,
-        CONTAINER_NAME,
+        io.container ?? CONTAINER_NAME,
         command,
         io.stdout,
         io.stderr,
-        new PassThrough(),
+        io.stdin ?? new PassThrough(),
         false,
         (status) => settle(exitCodeOf(status)),
       );

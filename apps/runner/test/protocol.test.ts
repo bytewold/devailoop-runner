@@ -24,6 +24,24 @@ describe('frames', () => {
     header.writeUInt32BE(0xffffffff, 1);
     expect(() => new FrameReader(() => {}).push(header)).toThrow('too big');
   });
+
+  it('are refused above the limit the caller sets, and a large one sent in small pieces comes back whole', () => {
+    const header = Buffer.alloc(5);
+    header.writeUInt32BE(1000, 1);
+    expect(() =>
+      new FrameReader(
+        () => {},
+        () => 999,
+      ).push(header),
+    ).toThrow('too big');
+    const big = Buffer.alloc(300_000, 7);
+    const bytes = encodeFrame(Frame.stdin, big);
+    const got: Buffer[] = [];
+    const reader = new FrameReader((_type, payload) => got.push(payload));
+    for (let i = 0; i < bytes.length; i += 1000) reader.push(bytes.subarray(i, i + 1000));
+    expect(got).toHaveLength(1);
+    expect(got[0]!.equals(big)).toBe(true);
+  });
 });
 
 describe("the runner's address", () => {

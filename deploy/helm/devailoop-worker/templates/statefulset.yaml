@@ -146,6 +146,11 @@ spec:
             # The parent of github-app/ and worker-credential/.
             - name: DEVAILOOP_SECRETS_DIR
               value: /opt/devailoop/secrets
+            {{- with .Values.localLlmHosts }}
+            # The hosts a Project's Local LLM, and its check, may use; any other is refused.
+            - name: DEVAILOOP_LOCAL_LLM_HOSTS
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.runner.enabled }}
             # Sessions run in pods of their own, started by the runner (runner.yaml).
             - name: DEVAILOOP_RUNNER

@@ -1,5 +1,5 @@
 import { posix } from 'node:path';
-import { PROTECTED_PATHS } from '@devailoop/runner-shared';
+import { PORT_FORWARD_RANGE, PORT_FORWARD_SOCKET, PROTECTED_PATHS, projectDirOf } from '@devailoop/runner-shared';
 import type { SessionSpec } from './backend';
 import {
   DATA_DIR,
@@ -9,6 +9,7 @@ import {
   SESSION_LABEL,
   type PageReadingNetwork,
   pageReadingProxyEnv,
+  relayNodeFlags,
 } from './docker-args';
 import type { Docker } from './docker-cli';
 import {
@@ -29,16 +30,16 @@ import {
 } from './protocol';
 
 /**
- * The container runtime of a session (protocol 7): a Docker-Engine-API endpoint the runner starts as a sidecar on the session's
- * internal network, so that Dagger, `docker compose` and Testcontainers are all clients of it. Its one way out is the session's
- * egress proxy. It gets no Docker socket, no host network, no published port and no variable of the worker's or the Project's.
+ * The container runtime of a session (protocol 7): a Docker-Engine-API endpoint the runner starts as a sidecar on the container
+ * runtime's own internal network (a second one, apart from the session's), so that Dagger, `docker compose` and Testcontainers are
+ * all clients of it. Its one way out is that network's own egress proxy, which has the Project's site list and no model endpoint. It gets no Docker socket, no host network, no published port and no variable of the worker's or the Project's.
  */
 
-/** The port the sidecar's Docker API listens on, on the internal network (plain TCP: the network is the session's own). */
+/** The port the sidecar's Docker API listens on, on the internal network (plain TCP: the network is the runtime's own). */
 export const CONTAINER_RUNTIME_PORT = 2375;
 
 /**
- * The sidecar's host on the session's own internal network: a network alias, the same in every session, so the worker can allow it in
+ * The sidecar's host on the container runtime's own internal network: a network alias, the same in every session, so the worker can allow it in
  * the session's sandbox before the sidecar (whose container name is random) exists. Part of the protocol, like the variables.
  */
 export { CONTAINER_RUNTIME_HOST, CONTAINER_RUNTIME_SOCKET, CONTAINER_RUNTIME_SOCKET_DIR } from './protocol';
@@ -170,6 +171,41 @@ check() {
 for p in "$@"; do check "\${p%%:*}" "$p"; done
 for p in "$@"; do t="\${p#?:}"; [ -L "$t" ] && continue; case "$p" in d:*) mkdir -p "$t";; f:*) mkdir -p "$(dirname "$t")"; [ -e "$t" ] || : > "$t";; esac; done`;
 
+/** The exit code of `WORKING_COPY_CHAIN_SCRIPT` when the working directory, or a folder above it, is a link or not a folder. */
+export const CHAIN_REFUSED_EXIT = 3;
+
+/**
+ * The shell that checks, from `$1` (a Project's directory, which is mounted as it is) and `$2` (the working directory below it),
+ * that every folder from the Project's directory down to the working directory is a real folder: no link (a dangling one included)
+ * and nothing missing. A session container can rename its Project's `working-copies` entries, and a subPath mount of the working
+ * directory (a code review, a container runtime) follows a link to anything on the volume, another Project's folders included. It
+ * must run where it sees the real volume and be given the Project's directory, never the working directory as a mount of its own,
+ * which would follow the link and pass. It creates nothing. On refusal it writes one line (to stderr, and to
+ * `/dev/termination-log`, which is a Kubernetes init container's message) and exits with `CHAIN_REFUSED_EXIT`. The link's target is
+ * the Agent's text: no control character or backtick, and at most 80 characters.
+ */
+export const WORKING_COPY_CHAIN_SCRIPT = [
+  'set -f; root="$1"; cwd="$2"',
+  "q=$(printf '\\140')",
+  `refuse() { printf '%s\\n' "$1" >&2; { printf '%s\\n' "$1" > /dev/termination-log; } 2>/dev/null; exit ${CHAIN_REFUSED_EXIT}; }`,
+  'rel="${cwd#"$root"/}"',
+  'tail="Ask your operator to check the last Run of the Ticket, and to remove the link itself (not what it points to) or the stray file, before starting the Ticket again."',
+  'warn="A link here means a previous Run may have broken out of its sandbox, so nothing was run."',
+  '[ "$rel" != "$cwd" ] || refuse "The working copy was not used: $q$cwd$q is not inside $q$root$q. $tail"',
+  'cur="$root"; old="$IFS"; IFS=/; set -- $rel; IFS="$old"',
+  'for c in "$@"; do',
+  '  cur="$cur/$c"',
+  '  if [ -L "$cur" ]; then',
+  '    t=$(readlink "$cur" | tr -d "[:cntrl:]$q"); [ "${#t}" -gt 80 ] && t="$(printf %s "$t" | cut -c1-80)…"',
+  '    refuse "The working copy was not used: $q$cur$q is a symbolic link (to $q$t$q), but it must be a real folder. $warn $tail"',
+  '  fi',
+  '  [ -d "$cur" ] || refuse "The working copy was not used: $q$cur$q is missing or is not a folder, but it must be a real folder. $warn $tail"',
+  'done',
+].join('\n');
+
+/** The arguments of `WORKING_COPY_CHAIN_SCRIPT` for a session of a Project with this working directory. */
+export const workingCopyChainArgs = (project: string, cwd: string): string[] => [projectDirOf(DATA_DIR, project), cwd];
+
 /** The arguments of `PROTECTED_PATHS_SCRIPT` for a working copy: the working copy, then each protected path. */
 export const protectedPathsScriptArgs = (cwd: string): string[] => [cwd, ...protectedPathArgs(cwd)];
 
@@ -190,11 +226,66 @@ export const containerRuntimeEnv = (): Record<string, string> => ({
  */
 export const dockerClientConfigEnv = (): Record<string, string> => ({ DOCKER_CONFIG: CONTAINER_RUNTIME_DOCKER_CONFIG });
 
+/** Protocol 10: where the agent image keeps the `BASH_ENV` hook that starts the in-sandbox listener (apps/runner/agent-base/devailoop-ports.sh). */
+export const PORTS_HOOK = '/usr/local/lib/devailoop-ports.sh';
+
 /**
- * The docker client's `config.json` for a session: the session's egress proxy under `proxies`, which the client gives every
+ * Protocol 10, Docker runners: what a session adds only when the bounded port forward is up (`portForwardCheck` passed and the
+ * forwarder runs in the bridge). Without these the hook does nothing and Testcontainers keeps its own host.
+ */
+export const portForwardEnv = (): Record<string, string> => ({
+  DEVAILOOP_RUNTIME_PORTS: PORT_FORWARD_RANGE,
+  TESTCONTAINERS_HOST_OVERRIDE: '127.0.0.1',
+  BASH_ENV: PORTS_HOOK,
+});
+
+const [RANGE_FIRST, RANGE_LAST] = PORT_FORWARD_RANGE.split('-');
+
+/**
+ * Run in the sidecar: prints what dockerd's own network namespace has, as `range=<first> <last>`, and in rootless mode what the
+ * sidecar's outer namespace reserves, as `reserved=<list>`. In rootless mode dockerd runs in RootlessKit's child namespace, entered
+ * through its user namespace as the nosuid check does.
+ */
+export const PORT_RANGE_SCRIPT = [
+  'pid=$(pgrep -x dockerd | head -n1)',
+  '[ -n "$pid" ] || { echo "dockerd is not running" >&2; exit 1; }',
+  'if [ "$1" = rootless ]; then ns="-U -n"; else ns="-n"; fi',
+  'echo "range=$(nsenter -t "$pid" $ns cat /proc/sys/net/ipv4/ip_local_port_range | tr -s "[:space:]" " ")"',
+  '[ "$1" = rootless ] && echo "reserved=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)"',
+  'exit 0',
+].join('\n');
+
+/**
+ * Whether dockerd's published-port range is the forward's, from the output of `PORT_RANGE_SCRIPT`: null when it is right, else what was
+ * found, for the Run's activity. Only then does the runner start the forwarder.
+ */
+export function portForwardCheck(mode: ContainerRuntimeSettings['mode'], output: string): string | null {
+  const field = (name: string) => new RegExp(`^${name}=(.*)$`, 'm').exec(output)?.[1]?.trim();
+  const range = field('range')?.replace(/\s+/g, ' ');
+  if (range !== `${RANGE_FIRST} ${RANGE_LAST}`)
+    return `dockerd's port range is ${range ? range.replace(' ', '-') : 'unknown'}, not ${PORT_FORWARD_RANGE}`;
+  if (mode === 'rootless') {
+    const reserved = field('reserved');
+    if (reserved !== PORT_FORWARD_RANGE)
+      return `the sidecar reserves ${reserved || 'no ports'}, not ${PORT_FORWARD_RANGE}, so its own connections could take a published port`;
+  }
+  return null;
+}
+
+/** The first IPv4 address of `docker inspect`'s output for the sidecar on the container runtime's network; null when it is anything else. */
+export const pinnedSidecarAddress = (output: string): string | null => {
+  const address = output.trim();
+  return /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(address) &&
+    address.split('.').every((part) => Number(part) <= 255)
+    ? address
+    : null;
+};
+
+/**
+ * The docker client's `config.json` for a session: the container runtime's egress proxy (the one on its own network, with no model endpoint) under `proxies`, which the client gives every
  * container it starts as its proxy variables. Dagger's engine is such a container, and pulls images itself; without them it has
  * no way out. Inside the sandbox the shell's own proxy variables name srt's local proxy, which no container can reach, so the
- * client needs the proxy's address on the session's network. Local addresses go direct, as in `pageReadingProxyEnv`.
+ * client needs the proxy's address on the runtime's network. Local addresses go direct, as in `pageReadingProxyEnv`.
  */
 export function dockerClientConfig(net: PageReadingNetwork): string {
   const env = pageReadingProxyEnv(net);
@@ -205,6 +296,25 @@ export function dockerClientConfig(net: PageReadingNetwork): string {
 
 /** The bridge's start: write the docker client's configuration ($1) where the session reads it, then become socat. */
 export const BRIDGE_SCRIPT = `mkdir ${CONTAINER_RUNTIME_DOCKER_CONFIG} && printf '%s' "$1" > ${CONTAINER_RUNTIME_DOCKER_CONFIG}/config.json && shift && exec socat "$@"`;
+
+/** Stops the forwarder in the bridge (no `pkill` there) and removes its socket ($1); fails if a process could not be killed. */
+export const STOP_FORWARDER_SCRIPT = [
+  'rc=0',
+  'for p in /proc/[0-9]*; do',
+  '  [ "$(cat "$p/comm" 2>/dev/null)" = node ] && { kill "${p#/proc/}" || rc=1; }',
+  'done',
+  'rm -f "$1"',
+  'exit $rc',
+].join('\n');
+
+/** The forwarder's memory in the bridge (protocol 10): Node, where socat alone needed 64m. */
+const BRIDGE_PORTS_MEMORY_MIB = 128;
+
+/** `BRIDGE_SCRIPT` with the port forwarder started first (its target is in `DEVAILOOP_PORTS_TARGET`); socat stays the container's main process. */
+export const BRIDGE_PORTS_SCRIPT = BRIDGE_SCRIPT.replace(
+  '&& exec socat',
+  `&& { node ${relayNodeFlags(BRIDGE_PORTS_MEMORY_MIB).join(' ')} /app/dist/port-forwarder.js & } && exec socat`,
+);
 
 /**
  * How long the bridge keeps a connection after one side has closed its half: a day, longer than any session. socat's own
@@ -223,7 +333,7 @@ export const bridgeSocatArgs = (target: string): string[] => [
 ];
 
 /**
- * The `docker run` of the bridge (protocol 9): socat from the runner's own image, outside the sandbox, on the session's network,
+ * The `docker run` of the bridge (protocol 9): socat from the runner's own image, outside the sandbox, on the container runtime's network,
  * listening on the one socket in `socketVolume` and dialling the sidecar and nothing else. First it writes `clientConfig`
  * (`dockerClientConfig`) beside the socket. No variable, no host path, no Docker socket, no capability, a read-only root; only
  * that volume is mounted. The session mounts the same volume read-only.
@@ -237,7 +347,10 @@ export function bridgeRunArgs(input: {
   socketVolume: string;
   /** The docker client's `config.json` for the session (`dockerClientConfig`). */
   clientConfig: string;
+  /** Protocol 10: the sidecar's address on the container runtime's network (`pinnedSidecarAddress`); given only where the port forward is up. */
+  forwardTarget?: string;
 }): string[] {
+  const memory = input.forwardTarget ? `${BRIDGE_PORTS_MEMORY_MIB}m` : '64m';
   return [
     'run',
     '--detach',
@@ -259,9 +372,10 @@ export function bridgeRunArgs(input: {
     'no-new-privileges',
     '--read-only',
     '--memory',
-    '64m',
+    memory,
     '--memory-swap',
-    '64m',
+    memory,
+    ...(input.forwardTarget ? ['--env', `DEVAILOOP_PORTS_TARGET=${input.forwardTarget}`] : []),
     // socat forks for each connection: compose, Dagger and parallel `exec`s hold several streams at once.
     '--pids-limit',
     '256',
@@ -271,7 +385,7 @@ export function bridgeRunArgs(input: {
     'sh',
     input.image,
     '-c',
-    BRIDGE_SCRIPT,
+    input.forwardTarget ? BRIDGE_PORTS_SCRIPT : BRIDGE_SCRIPT,
     'sh',
     input.clientConfig,
     ...bridgeSocatArgs(`${CONTAINER_RUNTIME_HOST}:${CONTAINER_RUNTIME_PORT}`),
@@ -347,6 +461,105 @@ export function cacheSizeHelperArgs(input: {
   ];
 }
 
+/** What the offline clear leaves in a cache volume's top level: the images and the build cache, and the storage drivers' layers. Everything else is state the daemon acts on at start. */
+export const CACHE_KEEP = ['image', 'buildkit', 'overlay2', 'fuse-overlayfs', 'vfs', 'containerd'] as const;
+
+/**
+ * Run as root by `cacheClearHelperArgs`, with the cache volume at `$1`: removes what a dockerd acts on when it starts (the records of
+ * containers and their restart policies, networks, volumes, plugins, swarm services) from a data-root, with no daemon running.
+ * The volume is what an earlier Run's Agent could write, so it is read as hostile: it never changes into it or runs anything from
+ * it, refuses a kept folder that is a link (a link would make `rm` or the next daemon follow it elsewhere), reads an id from a
+ * regular file only, at most 80 bytes, and removes a container's layer only if the id is 64 hexadecimal characters. It fails when
+ * anything but the kept entries is left, naming at most ten of them, each cut and without control characters.
+ */
+export const CLEAR_CACHE_SCRIPT = [
+  'c="$1"',
+  'fail() { printf "%s\\n" "$1" >&2; exit 1; }',
+  'gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }',
+  'plain() { gone "$1" || { [ ! -L "$1" ] && [ -d "$1" ]; }; }',
+  'for k in ' + CACHE_KEEP.join(' ') + '; do plain "$c/$k" || fail "$k is not a plain folder"; done',
+  'for d in "$c"/image/*; do',
+  '  gone "$d" && continue',
+  '  plain "$d" && [ -d "$d" ] && plain "$d/layerdb" && plain "$d/layerdb/mounts" || fail "image holds a link or a file where a folder belongs"',
+  '  for m in "$d"/layerdb/mounts/*; do',
+  '    [ -d "$m" ] && [ ! -L "$m" ] || continue',
+  '    for f in mount-id init-id; do',
+  '      [ -f "$m/$f" ] && [ ! -L "$m/$f" ] || continue',
+  '      id=$(head -c 80 "$m/$f")',
+  '      base="${id%-init}"',
+  '      [ "${#base}" -eq 64 ] || continue',
+  '      case "$base" in *[!0-9a-f]*) continue;; esac',
+  '      for s in overlay2 fuse-overlayfs vfs vfs/dir; do rm -rf "$c/$s/$base" "$c/$s/$base-init"; done',
+  '    done',
+  '  done',
+  '  rm -rf "$d/layerdb/mounts" || fail "the records of the containers layers could not be removed"',
+  'done',
+  'rest() {',
+  '  for e in "$c"/* "$c"/.[!.]* "$c"/..?*; do',
+  '    gone "$e" && continue',
+  '    n="${e##*/}"',
+  '    case "$n" in ' + CACHE_KEEP.join('|') + ') continue;; esac',
+  '    "$@"',
+  '  done',
+  '}',
+  'remove() { rm -rf "$e" || fail "something in the cache could not be removed"; }',
+  'rest remove',
+  'show() { printf "%s\\n" "$n" | head -n 1 | cut -c1-60 | tr -d "[:cntrl:]"; }',
+  'left=$(rest show | head -n 10 | tr "\\n" " ")',
+  '[ -z "$left" ] || fail "left in the cache: $left"',
+  'for d in "$c"/image/*; do gone "$d/layerdb/mounts" || fail "the records of the containers layers are still there"; done',
+].join('\n');
+
+/** How long the offline clear may take: a planted tree of many files must not hold a session for ever. */
+export const CLEAR_CACHE_TIMEOUT_MS = 120_000;
+
+/**
+ * The `docker run` of the helper that clears a cache volume with no daemon on it (`CLEAR_CACHE_SCRIPT`): as root with only the two
+ * capabilities to remove files of other uids (the data-root holds sub-uid files), no network, a read-only root, and the volume at
+ * `/cache`. Run before a sidecar starts on the volume, and after it is removed.
+ */
+export function cacheClearHelperArgs(input: {
+  name: string;
+  image: string;
+  volume: string;
+  owner: string;
+  instance?: string;
+}): string[] {
+  return [
+    'run',
+    '--rm',
+    '--name',
+    input.name,
+    ...labels(input.owner, input.instance, input.name),
+    '--network',
+    'none',
+    '--read-only',
+    '--user',
+    '0',
+    '--cap-drop',
+    'ALL',
+    '--cap-add',
+    'DAC_OVERRIDE',
+    '--cap-add',
+    'FOWNER',
+    '--security-opt',
+    'no-new-privileges',
+    '--memory',
+    '128m',
+    '--pids-limit',
+    '32',
+    '--mount',
+    `type=volume,source=${input.volume},target=/cache,volume-nocopy`,
+    '--entrypoint',
+    'sh',
+    input.image,
+    '-c',
+    CLEAR_CACHE_SCRIPT,
+    'sh',
+    '/cache',
+  ];
+}
+
 const labels = (owner: string, instance: string | undefined, session: string) => [
   '--label',
   `${OWNER_LABEL}=${owner}`,
@@ -383,6 +596,34 @@ const ROOTLESS_DAEMON_OPTIONS = [
   '--device',
   '/dev/net/tun',
 ];
+
+/**
+ * Protocol 10: the sidecar's published-port range. Privileged, dockerd shares the sidecar's namespace, so the range is a sysctl on it.
+ * Rootless, dockerd runs in RootlessKit's child namespace, which a sysctl on the sidecar does not reach (`ROOTLESS_PRELUDE` sets it
+ * there); the outer namespace, where the outbound connections are made and RootlessKit listens, reserves the range instead.
+ * Reserving it in privileged mode would leave dockerd no source ports at all.
+ */
+const portRangeOptions = (mode: ContainerRuntimeSettings['mode']): string[] =>
+  mode === 'rootless'
+    ? ['--sysctl', `net.ipv4.ip_local_reserved_ports=${PORT_FORWARD_RANGE}`]
+    : ['--sysctl', `net.ipv4.ip_local_port_range=${RANGE_FIRST} ${RANGE_LAST}`];
+
+/**
+ * The rootless sidecar's entrypoint: puts a `dockerd` wrapper first on the `PATH`, then runs the image's own entrypoint, which has
+ * RootlessKit start `dockerd` by that name. So the wrapper runs in RootlessKit's child network namespace, sets the port range there
+ * and becomes the real `dockerd`, which it finds by taking itself off the `PATH`. It must start it by that name, not by its full path:
+ * `pgrep -x dockerd` (below, and in `PORT_RANGE_SCRIPT`) looks for it. The wrapper has the daemon's name because the image offers no
+ * setting for its path. It depends on the image's internals; `portForwardCheck` reads the range back, so a drift only turns the
+ * forward off.
+ */
+export const ROOTLESS_PRELUDE = [
+  'd="${TMPDIR:-/tmp}/devailoop-bin"',
+  '[ -d "$d" ] || mkdir "$d"',
+  `printf '#!/bin/sh\\necho "${RANGE_FIRST} ${RANGE_LAST}" > /proc/sys/net/ipv4/ip_local_port_range || echo "dockerd: the port range was not set" >&2\\nPATH="$(echo "$PATH" | sed "s#%s:##")"\\nexec dockerd "$@"\\n' "$d" > "$d/dockerd"`,
+  'chmod +x "$d/dockerd"',
+  'export PATH="$d:$PATH"',
+  'exec dockerd-entrypoint.sh "$@"',
+].join('\n');
 
 /**
  * The `docker run` of the sidecar. In `rootless` mode it drops every capability but the two RootlessKit needs and mounts the working copy at its own absolute
@@ -444,7 +685,10 @@ export function sidecarRunArgs(input: {
     '--mount',
     `type=volume,source=${input.cacheVolume},target=${rootless ? '/home/rootless/.local/share/docker' : '/var/lib/docker'}`,
     ...(rootless ? ['--mount', sub(cwd, input.readOnly === true), ...overlays] : []),
+    ...portRangeOptions(settings.mode),
+    ...(rootless ? ['--entrypoint', 'sh'] : []),
     settings.image,
+    ...(rootless ? ['-c', ROOTLESS_PRELUDE, 'sh'] : []),
     ...(input.mirror ? [`--registry-mirror=${MIRROR_ENDPOINT}`] : []),
   ];
 }
@@ -505,6 +749,51 @@ export function protectedPathsHelperArgs(input: {
   ];
 }
 
+/**
+ * The `docker run` of the helper that checks a working directory's chain (`WORKING_COPY_CHAIN_SCRIPT`): the runner's own image,
+ * no network, the Project's directory (and nothing else of the volume) mounted read-only, so that it sees the real folders.
+ */
+export function workingCopyChainHelperArgs(input: {
+  name: string;
+  image: string;
+  dataVolume: string;
+  project: string;
+  cwd: string;
+  owner: string;
+  instance?: string;
+}): string[] {
+  const dir = projectDirOf(DATA_DIR, input.project);
+  return [
+    'run',
+    '--rm',
+    '--name',
+    input.name,
+    '--network',
+    'none',
+    '--user',
+    'node',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+    '--read-only',
+    '--memory',
+    '64m',
+    '--pids-limit',
+    '32',
+    ...labels(input.owner, input.instance, input.name),
+    '--mount',
+    `type=volume,source=${input.dataVolume},target=${dir},volume-subpath=projects/${input.project},volume-nocopy,readonly`,
+    '--entrypoint',
+    'sh',
+    input.image,
+    '-c',
+    WORKING_COPY_CHAIN_SCRIPT,
+    'sh',
+    ...workingCopyChainArgs(input.project, input.cwd),
+  ];
+}
+
 export interface ContainerRuntimeDeps {
   docker: Docker;
   log: (line: string) => void;
@@ -524,7 +813,7 @@ export interface ContainerRuntimeDeps {
 
 /**
  * The seam of the mirror: which endpoint of the owner's Docker Hub mirror a session's sidecar uses, and how it is let go, or why
- * the session goes without. Docker makes a front on the session's network; another backend plugs in here.
+ * the session goes without. Docker makes a front on the container runtime's network; another backend plugs in here.
  */
 export type MirrorForSession = (input: {
   settings: MirrorSettings;
@@ -538,6 +827,10 @@ export interface PreparedRuntime {
   env: Record<string, string>;
   /** The volume holding the bridge's socket: the session mounts it read-only at `CONTAINER_RUNTIME_SOCKET_DIR`. */
   socketVolume: string;
+  /** Why the Docker Hub mirror is not used by this session although the runner has one; absent when it is used or there is none. */
+  mirrorUnavailable?: string;
+  /** Protocol 10: why the bounded port forward is off for this session although a runtime is; absent when it is up. */
+  portForwardUnavailable?: string;
   release(): Promise<void>;
 }
 
@@ -629,6 +922,38 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
   });
 
   /**
+   * Checks, in a helper of the runner's own image that sees the Project's real directory, that the working directory and every
+   * folder above it (down from the Project's directory) is a real folder. Null when it is, else why not: a link, a missing folder,
+   * or a check that could not be run (which refuses too). For any container that mounts the working directory as a mount of its own.
+   */
+  async function checkWorkingDirectory(input: { project: string; cwd: string }): Promise<string | null> {
+    const image = await deps.helperImage();
+    if (!image) return 'The working copy was not used: the runner could not find its own image to check it with.';
+    const run = await docker
+      .exec(
+        workingCopyChainHelperArgs({
+          name: deps.name('chain'),
+          image,
+          dataVolume: deps.dataVolume,
+          project: input.project,
+          cwd: input.cwd,
+          owner: deps.owner,
+          instance: deps.instance(),
+        }),
+        { timeoutMs: 30_000 },
+      )
+      .catch((error: unknown) => ({
+        code: 1,
+        stdout: '',
+        stderr: error instanceof Error ? error.message : String(error),
+      }));
+    if (run.code === 0) return null;
+    return run.code === CHAIN_REFUSED_EXIT
+      ? firstLine(run.stderr)
+      : `The working copy was not used: it could not be checked (${firstLine(run.stderr) || `exit ${run.code}`}).`;
+  }
+
+  /**
    * Makes the sidecar for a session whose network and proxy are up. `sessionName` names the sidecar's host (the session's own
    * name with a `-runtime` suffix is not used: the sidecar has a name of its own, which resolves on the network).
    */
@@ -639,7 +964,7 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
     dataRoot: RuntimeDataRoot;
     net: PageReadingNetwork;
     isStopped: () => boolean;
-  }): Promise<{ prepared: PreparedRuntime } | { problem: string; refusal: ContainerRuntimeRefusal }> {
+  }): Promise<{ prepared: PreparedRuntime } | { problem: string; refusal?: ContainerRuntimeRefusal }> {
     const { spec, net } = input;
     const request = spec.containerRuntime;
     if (!request) return { problem: 'no container runtime was asked for', refusal: refusal('failed') };
@@ -667,6 +992,45 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
     let front: (() => Promise<void>) | null = null;
     const clearChildren = (sidecar: string) =>
       docker.exec(['exec', sidecar, 'sh', '-c', CLEAR_CHILDREN_SCRIPT]).catch(() => undefined);
+    /**
+     * Clears a Project's cache volume with no daemon on it, so that nothing the daemon would start at its own start survives
+     * (a `--restart always` child, a plugin, a swarm service). Null when it is cleared, else why not; the volume is then not used.
+     * Not run while a container uses the volume (another runner's session): a clear under a live daemon would corrupt it.
+     */
+    const clearCacheOffline = async (volume: string): Promise<{ why: string; helperFailed?: true } | null> => {
+      const using = await docker
+        .exec(['ps', '--all', '--quiet', '--filter', `volume=${volume}`])
+        .catch(() => undefined);
+      if (!using || using.code !== 0)
+        return {
+          why: `it could not be checked whether a container uses it: ${firstLine(using?.stderr ?? '') || 'no answer'}`,
+        };
+      if (using.stdout.trim() !== '') return { why: 'a container of another session still uses it' };
+      const image = await deps.helperImage();
+      if (!image) return { why: 'the runner could not find its own image to clear it with' };
+      const helper = deps.name('clear');
+      const cleared = await docker
+        .exec(cacheClearHelperArgs({ name: helper, image, volume, owner: deps.owner, instance: deps.instance() }), {
+          timeoutMs: CLEAR_CACHE_TIMEOUT_MS,
+        })
+        .catch((error: unknown) => ({
+          code: 1,
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+        }));
+      if (cleared.code === 0) return null;
+      // A helper that timed out is still running: it must not go on removing files under a sidecar started after it.
+      await docker.exec(['rm', '--force', helper]).catch(() => undefined);
+      // Only here is the volume known to be free and its content to blame: `prepare` may drop it.
+      return {
+        helperFailed: true,
+        why: `the clear failed (exit ${cleared.code}): ${
+          firstLine(cleared.stderr)
+            .replace(/[\u0000-\u001f\u007f]/g, '')
+            .slice(0, 300) || 'no output'
+        }`,
+      };
+    };
     const release = async () => {
       if (removed) return;
       removed = true;
@@ -674,6 +1038,13 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
       if (madeContainer) await clearChildren(name);
       if (madeBridge) await docker.exec(['rm', '--force', '--volumes', bridgeName]).catch(() => undefined);
       if (madeContainer) await docker.exec(['rm', '--force', '--volumes', name]).catch(() => undefined);
+      // The daemon is gone, so the cache can be cleared offline now, whether or not the clear through the daemon worked. Only logged
+      // when it fails: the next session clears again before its sidecar starts, and that clear is the one that counts.
+      if (madeContainer && !scratch) {
+        const reason = await clearCacheOffline(cacheVolume);
+        if (reason !== null)
+          log(`${name}: the image cache ${cacheVolume} was not cleared after the session: ${reason.why}`);
+      }
       if (madeSocketVolume) await docker.exec(['volume', 'rm', '--force', socketVolume]).catch(() => undefined);
       await front?.().catch(() => undefined);
       if (scratch && madeVolume) await docker.exec(['volume', 'rm', '--force', cacheVolume]).catch(() => undefined);
@@ -690,13 +1061,13 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
       scratch = true;
       cacheVolume = `${cacheVolume}-scratch-${name.slice(-12)}`;
     } else held.add(cacheVolume);
-    const volumeLabels = [
+    const volumeLabels = () => [
       '--label',
       `${OWNER_LABEL}=${deps.owner}`,
       '--label',
       `${RUNTIME_VOLUME_LABEL}=${scratch ? 'scratch' : 'cache'}`,
     ];
-    let volume = await docker.exec(['volume', 'create', ...volumeLabels, cacheVolume]);
+    let volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
     madeVolume = true;
     if (!scratch && volume.code === 0) {
       // Between sessions, with no session of this runner holding the volume (`held`): a volume over the cap is dropped.
@@ -710,10 +1081,50 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
         helperImage: deps.helperImage,
         name: deps.name('size'),
       });
-      if (dropped) volume = await docker.exec(['volume', 'create', ...volumeLabels, cacheVolume]);
+      if (dropped) volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
     }
     if (volume.code !== 0) return fail(firstLine(volume.stderr) || 'docker volume create failed');
     if (input.isStopped()) return fail('the session was stopped');
+
+    // What a daemon starts by itself (restart policies) is removed from the cache before any sidecar starts on it: an Agent of an
+    // earlier build Run may have planted it, and made the clear at the end of its Run fail. A cache that cannot be cleared is not used.
+    if (!scratch) {
+      let notCleared = await clearCacheOffline(cacheVolume);
+      // The helper itself failed on a volume nothing uses: something in it (a file where a folder belongs, a link) defeats the clear,
+      // and would do so for every later session. Drop the volume, as a volume over the cap is, and start a fresh cache. Docker's local
+      // driver removes a volume without following the links inside it. In the other cases the volume is not touched.
+      if (notCleared?.helperFailed) {
+        const dropped = await docker.exec(['volume', 'rm', cacheVolume]);
+        if (dropped.code === 0) {
+          log(`${name}: the image cache ${cacheVolume} was dropped, so that it starts again empty: ${notCleared.why}`);
+          volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
+          if (volume.code !== 0) return fail(firstLine(volume.stderr) || 'docker volume create failed');
+          notCleared = null;
+        } else notCleared = { why: `${notCleared.why}; it could not be dropped: ${firstLine(dropped.stderr)}` };
+      }
+      if (notCleared !== null) {
+        log(
+          `${name}: the image cache ${cacheVolume} is not used, this session starts with an empty one: ${notCleared.why}`,
+        );
+        held.delete(cacheVolume);
+        scratch = true;
+        cacheVolume = `${cacheVolume}-scratch-${name.slice(-12)}`;
+        volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
+        if (volume.code !== 0) return fail(firstLine(volume.stderr) || 'docker volume create failed');
+      }
+      if (input.isStopped()) return fail('the session was stopped');
+    }
+
+    // The sidecar mounts the working directory as a subPath of its own, which follows a link to anything on the volume: so every
+    // folder down to it is checked first, for a code review too, and a refusal ends the session (it does not go on without a runtime).
+    if (settings.mode === 'rootless') {
+      const bad = await checkWorkingDirectory({ project: spec.project, cwd: spec.cwd });
+      if (bad) {
+        await release();
+        return { problem: bad };
+      }
+      if (input.isStopped()) return fail('the session was stopped');
+    }
 
     // A read-only session writes nothing, and the helper would write the working copy.
     if (settings.mode === 'rootless' && !spec.readOnly) {
@@ -735,8 +1146,9 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
       if (input.isStopped()) return fail('the session was stopped');
     }
 
-    // The session's front of the mirror. Never a reason to refuse the session: without it, pulls go through the session's proxy.
+    // The session's front of the mirror. Never a reason to refuse the session: without it, pulls go through the container runtime's proxy.
     let mirrored = false;
+    let mirrorUnavailable: string | undefined;
     if (settings.mirror) {
       const attached = await mirrorForSession({
         settings: settings.mirror,
@@ -744,11 +1156,12 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
         net,
         isStopped: input.isStopped,
       }).catch((error: unknown) => ({ unavailable: error instanceof Error ? error.message : String(error) }));
-      if ('unavailable' in attached)
+      if ('unavailable' in attached) {
+        mirrorUnavailable = attached.unavailable;
         log(
-          `${name}: the Docker Hub mirror is not used, pulls go through the session's proxy: ${attached.unavailable}`,
+          `${name}: the Docker Hub mirror is not used, pulls go through the container runtime's proxy: ${attached.unavailable}`,
         );
-      else {
+      } else {
         front = attached.release;
         mirrored = true;
       }
@@ -808,6 +1221,27 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
     // Whatever a crashed runner left in the cache must not start in this session (restart policies).
     await clearChildren(name);
 
+    // The port forward, only if dockerd really has the range: else no forwarder is started at all (fail closed), and the Run is told why.
+    let forwardTarget: string | undefined;
+    let portForwardUnavailable: string | undefined;
+    const ranged = await docker.exec(['exec', name, 'sh', '-c', PORT_RANGE_SCRIPT, 'sh', settings.mode]);
+    const wrongRange =
+      ranged.code === 0
+        ? portForwardCheck(settings.mode, ranged.stdout)
+        : `dockerd's port range could not be read (${firstLine(ranged.stderr) || 'no output'})`;
+    if (wrongRange === null) {
+      const inspected = await docker.exec([
+        'inspect',
+        '--format',
+        `{{(index .NetworkSettings.Networks ${JSON.stringify(net.network)}).IPAddress}}`,
+        name,
+      ]);
+      forwardTarget = (inspected.code === 0 ? pinnedSidecarAddress(inspected.stdout) : null) ?? undefined;
+      if (!forwardTarget)
+        portForwardUnavailable = "the sidecar's address on the container runtime's network could not be read";
+    } else portForwardUnavailable = wrongRange;
+    if (portForwardUnavailable) log(`${name}: the port forward is off: ${portForwardUnavailable}`);
+
     // The bridge, only now that the sidecar answers: the session reaches it through a socket, never by the network.
     const bridgeImage = await deps.helperImage();
     if (!bridgeImage) return fail('the runner could not find its own image to start the bridge from');
@@ -824,6 +1258,7 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
         image: bridgeImage,
         socketVolume,
         clientConfig: dockerClientConfig(net),
+        ...(forwardTarget ? { forwardTarget } : {}),
       }),
     );
     if (bridged.code !== 0) return fail(`the bridge could not be started: ${firstLine(bridged.stderr)}`);
@@ -834,20 +1269,41 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
       if (!listening) await sleep(500);
     }
     if (!listening) return fail('the bridge did not make its socket in time');
+    if (forwardTarget) {
+      let forwarding = false;
+      for (let waited = 0; waited < 5_000 && !forwarding; waited += 500) {
+        forwarding = (await docker.exec(['exec', bridgeName, 'test', '-S', PORT_FORWARD_SOCKET])).code === 0;
+        if (!forwarding) await sleep(500);
+      }
+      if (!forwarding) {
+        // A forwarder that is late must not start listening after the session was told there is none.
+        // The image has no pkill (no procps): walk /proc. Only the forwarder is a node process in the bridge.
+        const stopped = await docker
+          .exec(['exec', bridgeName, 'sh', '-c', STOP_FORWARDER_SCRIPT, 'sh', PORT_FORWARD_SOCKET])
+          .catch(() => ({ code: 1, stdout: '', stderr: '' }));
+        if (stopped.code !== 0)
+          return fail(`the late port forwarder could not be stopped: ${firstLine(stopped.stderr) || 'kill failed'}`);
+        forwardTarget = undefined;
+        portForwardUnavailable = 'the forwarder did not make its socket in time';
+        log(`${name}: the port forward is off: ${portForwardUnavailable}`);
+      }
+    }
 
     log(
       `${name}: container runtime (${settings.mode}, API ${version}) for ${spec.project} on ${net.network}, ${scratch ? `scratch (${input.dataRoot === 'scratch' ? 'a review or command' : 'the cache is in use'})` : 'cache'} volume ${cacheVolume}`,
     );
     return {
       prepared: {
-        env: { ...containerRuntimeEnv(), ...dockerClientConfigEnv() },
+        env: { ...containerRuntimeEnv(), ...dockerClientConfigEnv(), ...(forwardTarget ? portForwardEnv() : {}) },
         socketVolume,
+        ...(forwardTarget || !portForwardUnavailable ? {} : { portForwardUnavailable }),
+        ...(mirrorUnavailable === undefined ? {} : { mirrorUnavailable }),
         release,
       },
     };
   }
 
-  return { prepare };
+  return { prepare, checkWorkingDirectory };
 }
 
 /** Removes the scratch volumes a runner of this owner left behind, and the cache volumes no sidecar uses are kept. */

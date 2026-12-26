@@ -123,6 +123,62 @@ type: kubernetes.io/service-account-token
 YAML
 )
 
+echo "== a working copy that a Run replaced with a link is refused before a review mounts it (docs/agent-containers.md)"
+# What a session container can do to its own Project's directory: it makes KIND-1, a real working copy, and KIND-2, a link to
+# another Project's folder, in Project KIND's directory.
+plant=devailoop-session-cccccccccccc
+allowed "the creation of the pod that plants the link" create -f <(cat <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: $plant}
+spec:
+  serviceAccountName: $session
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: main
+      image: busybox:1.37
+      command: [sh, -c, "mkdir -p /data/projects/KIND/working-copies/KIND-1 /data/projects/KIND/working-copies/KIND-3 /data/projects/KIND/home /data/projects/KIND/transfer /data/projects/KIND/staging && ln -s ../../OTHER /data/projects/KIND/working-copies/KIND-2 && chown -R 1001:1001 /data/projects/KIND"]
+      securityContext: {allowPrivilegeEscalation: false}
+      resources: {limits: {memory: 64Mi}}
+      volumeMounts: [{name: d, mountPath: /data/projects/KIND, subPath: projects/KIND}]
+  volumes: [{name: d, persistentVolumeClaim: {claimName: $claim}}]
+YAML
+)
+if kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$plant" --timeout=120s > /dev/null; then pass "the link is planted"; else fail "the link was not planted"; fi
+init_exit() { kubectl -n "$ns" get pod "$1" -o jsonpath='{.status.initContainerStatuses[0].state.terminated.exitCode}' 2>/dev/null; }
+for file in chain-ordinary chain-linked; do
+  allowed "the creation of the review pod $file" create -f "$manifests/$file.json"
+done
+ordinary=devailoop-session-dddddddddddd
+linked=devailoop-session-eeeeeeeeeeee
+for _ in $(seq 1 60); do
+  [[ -n $(init_exit $ordinary) && -n $(init_exit $linked) ]] && break
+  sleep 2
+done
+if [[ $(init_exit $ordinary) == 0 ]]; then pass "the check of an ordinary working copy passes"; else fail "the check of an ordinary working copy: exit '$(init_exit $ordinary)'"; fi
+if [[ $(init_exit $linked) == 3 ]]; then pass "the check of a working copy that is a link refuses (exit 3)"; else fail "the check of a linked working copy: exit '$(init_exit $linked)'"; fi
+message=$(kubectl -n "$ns" get pod $linked -o jsonpath='{.status.initContainerStatuses[0].state.terminated.message}' 2>/dev/null)
+if grep -q 'is a symbolic link' <<<"$message"; then pass "its message says why: ${message:0:90}"; else fail "its message: $message"; fi
+if [[ -z $(kubectl -n "$ns" get pod $linked -o jsonpath='{.status.containerStatuses[0].state.running}' 2>/dev/null) ]]; then pass "the review's container never started"; else fail "the review's container started on a linked working copy"; fi
+for pod_ in $plant $ordinary $linked; do kubectl -n "$ns" delete pod "$pod_" --wait=false > /dev/null 2>&1; done
+
+echo "== a session container cannot rename, remove or replace an entry of working-copies (DAIL-2764)"
+# The pod of a session of the new engine, with the runner's own mounts, runs the script of scripts/session-mount-tries.ts in place of
+# `sleep`: it plays a session that has escaped `srt`. Every change it tries must fail, and its own working copy and the home stay writable.
+tries=devailoop-engine-ffffffffffff
+allowed "the creation of the pod that tries the changes" create -f "$manifests/mount-tries.json"
+if kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$tries" --timeout=180s > /dev/null; then pass "the script ran to the end"; else fail "the script did not run to the end"; kubectl -n "$ns" describe pod "$tries" | tail -20; fi
+codes=$(kubectl -n "$ns" logs "$tries" 2>/dev/null)
+for name in see_other_copy make_other_copy make_entry rename_own_copy remove_own_copy rename_working_copies remove_working_copies rename_over_working_copies write_transfer rename_transfer rename_home make_staging stat_staging; do
+  code=$(sed -n "s/^$name=//p" <<<"$codes")
+  if [[ $code =~ ^[1-9][0-9]*$ ]]; then pass "$name fails (exit $code)"; else fail "$name: exit '$code'"; fi
+done
+for name in write_own_copy write_home; do
+  if [[ $(sed -n "s/^$name=//p" <<<"$codes") == 0 ]]; then pass "$name works"; else fail "$name does not work"; fi
+done
+kubectl -n "$ns" delete pod "$tries" --wait=false > /dev/null 2>&1
+
 echo "== what the runner must not reach"
 refused "the deletion of the worker pod" delete pod "$worker_pod" --dry-run=server
 refused "the deletion of the worker's Secret" delete secret "$worker_secret" --dry-run=server

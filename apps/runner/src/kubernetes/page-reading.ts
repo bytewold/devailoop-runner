@@ -1,7 +1,10 @@
 import { Writable } from 'node:stream';
-import type { RunEvents, RunningContainer, SessionSpec } from '../backend';
+import { randomBytes } from 'node:crypto';
+import type { V1Pod, V1Secret } from '@kubernetes/client-node';
+import type { ContainerRuntimeRefusal } from '../protocol';
+import { type CommandSpec, type RunEvents, type RunningContainer, type SessionSpec, isCommandSpec } from '../backend';
 import { EGRESS_MEMORY_MIB, EGRESS_RUNTIME_MEMORY_MIB, type PageReadingNetwork, egressProxyEnv } from '../docker-args';
-import { modelEndpointOf } from '@devailoop/runner-shared/egress';
+import { RUNTIME_GATE_PORT, hostAllowed, modelEndpointOf } from '@devailoop/runner-shared/egress';
 import { egressProxyEndedMessage } from '../out-of-memory';
 import type { PageReadingUnavailableReason } from '../protocol';
 import type { KubeApi } from './api';
@@ -16,7 +19,7 @@ const SEE_DOCS = 'see docs/kubernetes-worker.md';
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
 
 export interface KubernetesPageReadingDeps {
-  api: Pick<KubeApi, 'createPod' | 'deletePod' | 'logs' | 'podStatus'>;
+  api: Pick<KubeApi, 'createPod' | 'deletePod' | 'createSecret' | 'deleteSecret' | 'logs' | 'podStatus'>;
   settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>;
   log: (line: string) => void;
   instance: () => string | undefined;
@@ -29,20 +32,48 @@ export interface KubernetesPageReadingDeps {
   name: (kind: string) => string;
   /** Waits until the pod's container runs; throws why it cannot, null when `stopped` says so. */
   waitStarted: (name: string, stopped: () => boolean) => Promise<unknown>;
+  /** Addresses (`host:port`) that the self-test must find unreachable, besides its own checks. */
+  forbidden?: string[];
   /** Runs the self-test pod to its end (and deletes it): its output, or why it could not run. */
   runProbe: (
     pod: ReturnType<typeof egressPod>,
     limitMs: number,
   ) => Promise<{ code: number | null; output: string } | { problem: string }>;
   /**
-   * Starts the session's pod, with the proxy variables in its environment; `name` is the name the session must have. The
-   * pod is labelled so that the chart's page-reading policy, which lets it reach the proxy only, applies to it.
+   * The session's container runtime, which runs in a pod of its own on a network that reaches only a proxy with the Project's
+   * site list and no model endpoint (DAIL-2649); absent when this runner cannot start one.
    */
-  startSession(
-    input: { name: string; net: PageReadingNetwork; env: Record<string, string>; spec: SessionSpec },
+  runtime?: {
+    /** The runtime pod for a session, whose sidecar uses the runtime's proxy at `proxy`; or why it cannot be made. */
+    pod(input: { name: string; spec: SessionSpec | CommandSpec; proxy: string }): V1Pod | { problem: string };
+    /** The Secret the runtime pod's gate reads its token from (named like the pod). */
+    secret(name: string, token: string): V1Secret;
+    /** Waits until the runtime pod's sidecar answers and its gate runs; its address, or why it did not start (or null when `stopped`). */
+    started(
+      name: string,
+      stopped: () => boolean,
+    ): Promise<{ ip: string } | { problem: string; refusal?: ContainerRuntimeRefusal } | null>;
+  };
+  /**
+   * Starts the pod of a session or of a command (a Test step's), with the proxy variables in its environment; `name` is the name
+   * it must have. The pod is labelled so that the chart's page-reading policy, which lets it reach the proxy only, applies to it.
+   * With a runtime, `runtime` is what its bridge is given once it runs (the gate's address and the token): not in the pod's spec
+   * or environment. A command ends through `events` as a session does, and the pods made here are deleted when it does.
+   */
+  start(
+    input: {
+      name: string;
+      net: PageReadingNetwork;
+      env: Record<string, string>;
+      spec: SessionSpec | CommandSpec;
+      runtime?: { gate: string; token: string };
+    },
     events: RunEvents,
   ): RunningContainer;
 }
+
+/** Why a probe found a network open that a missing NetworkPolicy would leave open (the chart older than the runner). */
+const OPEN_NETWORK_CHECKS = new Set(['direct IPv4', 'direct IPv6', 'external DNS', 'direct connection']);
 
 /**
  * Runs a page-reading session on Kubernetes: the session's own egress proxy in a pod of its own (a sidecar would share the
@@ -54,10 +85,15 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
   const { api, log } = deps;
   let active = 0;
 
-  return function run(spec: SessionSpec, events: RunEvents): RunningContainer {
-    const sessionName = deps.name('session');
+  return function run(spec: SessionSpec | CommandSpec, events: RunEvents): RunningContainer {
+    const command = isCommandSpec(spec);
+    const sessionName = deps.name(command ? 'command' : 'session');
     const proxyName = deps.name('proxy');
     const probeName = deps.name('probe');
+    // A session with a container runtime also has a proxy and a self-test for the runtime's network, and the runtime's pod.
+    const runtimeProxyName = deps.name('proxy');
+    const runtimeProbeName = deps.name('probe');
+    const runtimeName = deps.name('runtime');
     const queued: Buffer[] = [];
     let queuedEnd = false;
     let real: RunningContainer | undefined;
@@ -65,14 +101,19 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
     let finished = false;
     let counted = false;
     let made = false;
-    let proxyReady = false;
+    let madeRuntime = false;
     let lost = false;
     let proxyDied = false;
     let cleaning: Promise<void> | undefined;
 
     const cleanup = () =>
       (cleaning ??= (async () => {
-        if (made) await Promise.all([proxyName, probeName].map((name) => api.deletePod(name).catch(() => undefined)));
+        const names = [
+          ...(made ? [proxyName, probeName] : []),
+          ...(madeRuntime ? [runtimeName, runtimeProxyName, runtimeProbeName] : []),
+        ];
+        await Promise.all(names.map((name) => api.deletePod(name).catch(() => undefined)));
+        if (madeRuntime) await api.deleteSecret(runtimeName).catch(() => undefined);
         if (counted) active--;
         counted = false;
       })());
@@ -94,51 +135,37 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
           ? stoppedExit()
           : undefined;
 
-    void (async () => {
-      await Promise.resolve();
-      if (active >= deps.limit)
-        return refuse(
-          'busy',
-          `Busy: ${active} page-reading sessions are already running on this runner, its limit (DEVAILOOP_PAGE_READING_SESSIONS is ${deps.limit})`,
-        );
-      active++;
-      counted = true;
-      const model = modelEndpointOf(spec.env);
-      if (!model)
-        return refuse(
-          'not-configured',
-          'Not configured: ANTHROPIC_BASE_URL is not a usable URL, so the egress proxy cannot be told which model endpoint to allow',
-        );
-      const image = deps.proxyImage();
-      if (!image)
-        return refuse(
-          'not-configured',
-          "Not configured: the runner does not know its own image to run the egress proxy in (set DEVAILOOP_RUNNER_IMAGE or DEVAILOOP_EGRESS_PROXY_IMAGE to the runner's image)",
-        );
-      const instance = deps.instance();
-      const setupFailed = (what: string) =>
-        refuse('not-configured', `Not configured: the page-reading network could not be set up: ${what}`);
-
-      made = true;
-      const containerRuntime = Boolean(spec.containerRuntime);
-      const proxyMemory = `${containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB}m`;
-      const proxyEnv = egressProxyEnv({ session: sessionName, sites: spec.pageReading?.sites ?? [], model });
+    /**
+     * Makes a proxy pod and waits until it says where it listens, then follows its log. When it ends after that, the session lost
+     * its way out (or, before its session pod started, the set-up is stopped).
+     */
+    async function startProxy(input: {
+      name: string;
+      role: 'proxy' | 'runtime-proxy';
+      image: string;
+      instance: string | undefined;
+      env: Record<string, string>;
+      memory: string;
+      /** Which proxy the session's stderr names when it ends. */
+      what?: string;
+    }): Promise<{ address: string } | { failure: string }> {
+      let ready = false;
       await api.createPod(
-        egressPod(deps.settings, { name: proxyName, image, instance, role: 'proxy', env: proxyEnv, containerRuntime }),
+        egressPod(deps.settings, {
+          name: input.name,
+          image: input.image,
+          instance: input.instance,
+          role: input.role,
+          env: input.env,
+        }),
       );
-      {
-        const h = halted();
-        if (h) return h;
-      }
+      if (stopped || proxyDied) return { failure: 'stopped' };
       try {
-        await deps.waitStarted(proxyName, () => stopped);
+        await deps.waitStarted(input.name, () => stopped);
       } catch (error) {
-        return setupFailed(`the egress proxy pod did not start: ${(error as Error).message}`);
+        return { failure: `the egress proxy pod did not start: ${(error as Error).message}` };
       }
-      {
-        const h = halted();
-        if (h) return h;
-      }
+      if (stopped || proxyDied) return { failure: 'stopped' };
 
       // The proxy's log: its first line says where it listens, then each decision is a line. It ends with the proxy.
       let address: string | undefined;
@@ -167,24 +194,24 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
       });
       const ended = (killed: boolean) => {
         heard?.(null);
-        if (!proxyReady || finished) return;
+        if (!ready || finished) return;
         if (!real) {
           proxyDied = true;
           return;
         }
         // The session lost its way out: its network stays closed, and the session ends.
         lost = true;
-        events.stderr(Buffer.from(egressProxyEndedMessage(killed, killed ? proxyMemory : undefined)));
+        events.stderr(Buffer.from(egressProxyEndedMessage(killed, killed ? input.memory : undefined, input.what)));
         real.remove();
       };
       // A followed log can end while the pod still runs (a dropped connection, an idle timeout): only the pod's end is the proxy's.
       const follow = (): void => {
         buffered = '';
-        api.logs(proxyName, lines).then(afterStream, afterStream);
+        api.logs(input.name, lines).then(afterStream, afterStream);
       };
       const afterStream = async (): Promise<void> => {
         if (finished) return;
-        const status = await api.podStatus(proxyName).catch(() => undefined);
+        const status = await api.podStatus(input.name).catch(() => undefined);
         if (finished) return;
         if (status === null || status?.terminated) return ended(status?.terminated?.oomKilled === true);
         await new Promise((resolve) => setTimeout(resolve, deps.refollowMs ?? 1000));
@@ -199,49 +226,205 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
           resolve(found);
         };
       });
-      if (!listening) return setupFailed(`the egress proxy did not start${lastLine ? `: ${firstLine(lastLine)}` : ''}`);
-      proxyReady = true;
-      {
-        const h = halted();
-        if (h) return h;
-      }
+      if (!listening) return { failure: `the egress proxy did not start${lastLine ? `: ${firstLine(lastLine)}` : ''}` };
+      ready = true;
+      return { address: listening };
+    }
 
-      const net: PageReadingNetwork = { network: proxyName, proxy: listening };
-      const probed = await deps.runProbe(
-        egressPod(deps.settings, {
-          name: probeName,
-          image,
-          instance,
-          role: 'probe',
-          env: { DEVAILOOP_EGRESS_PROXY: net.proxy, DEVAILOOP_EGRESS_MODEL: `${model.host}:${model.port}` },
-        }),
-        PROBE_LIMIT_MS,
-      );
-      {
-        const h = halted();
-        if (h) return h;
-      }
-      let failures: { reason: PageReadingUnavailableReason; detail: string }[];
+    /** Runs a self-test pod and says what it found: null when the network is as it must be, else the refusal's reason and message. */
+    async function selfTest(
+      pod: ReturnType<typeof egressPod>,
+      where: string,
+    ): Promise<{ reason: PageReadingUnavailableReason; message: string } | null> {
+      const probed = await deps.runProbe(pod, PROBE_LIMIT_MS);
+      let failures: { check?: string; reason: PageReadingUnavailableReason; detail: string }[];
       try {
         if ('problem' in probed) throw new Error(probed.problem);
         const last = probed.output.trim().split('\n').pop() ?? '';
         failures = (JSON.parse(last) as { failures: typeof failures }).failures;
         if (probed.code !== 0 || !Array.isArray(failures)) throw new Error('no result');
       } catch (error) {
-        return refuse(
-          'check-failed',
-          `Network check failed: the self-test did not run (${firstLine((error as Error).message)})`,
-        );
+        return {
+          reason: 'check-failed',
+          message: `Network check failed: ${where}the self-test did not run (${firstLine((error as Error).message)})`,
+        };
       }
       const failed = failures[0];
-      if (failed)
-        return failed.reason === 'model-unreachable'
-          ? refuse('model-unreachable', `Not reachable: ${failed.detail}`)
-          : refuse('check-failed', `Network check failed: ${failed.detail}`);
+      if (!failed) return null;
+      if (failed.reason === 'model-unreachable')
+        return { reason: 'model-unreachable', message: `Not reachable: ${failed.detail}` };
+      // An open network on the runtime's pods most likely means a chart older than the runner, which has no policy for them.
+      const hint =
+        where && failures.some((f) => f.check && OPEN_NETWORK_CHECKS.has(f.check))
+          ? ". Its pods are not under a NetworkPolicy: if the runner was updated, update the Helm chart to the same version (it adds NetworkPolicies for the container runtime's pods)"
+          : '';
+      return { reason: 'check-failed', message: `Network check failed: ${where}${failed.detail}${hint}` };
+    }
 
-      log(`${sessionName}: page reading through the proxy pod ${proxyName} at ${listening}`);
-      real = deps.startSession(
-        { name: sessionName, net, spec, env: spec.env },
+    void (async () => {
+      await Promise.resolve();
+      if (active >= deps.limit)
+        return refuse(
+          'busy',
+          `Busy: ${active} page-reading sessions and commands are already running on this runner, its limit (DEVAILOOP_PAGE_READING_SESSIONS is ${deps.limit})`,
+        );
+      active++;
+      counted = true;
+      // A command (a Test step's) calls no model: its proxy has none, and its self-test leaves that check out.
+      const model = isCommandSpec(spec) ? undefined : (modelEndpointOf(spec.env) ?? undefined);
+      if (!model && !isCommandSpec(spec))
+        return refuse(
+          'not-configured',
+          'Not configured: ANTHROPIC_BASE_URL is not a usable URL, so the egress proxy cannot be told which model endpoint to allow',
+        );
+      const image = deps.proxyImage();
+      if (!image)
+        return refuse(
+          'not-configured',
+          "Not configured: the runner does not know its own image to run the egress proxy in (set DEVAILOOP_RUNNER_IMAGE or DEVAILOOP_EGRESS_PROXY_IMAGE to the runner's image)",
+        );
+      const instance = deps.instance();
+      const setupFailed = (what: string) =>
+        refuse('not-configured', `Not configured: the page-reading network could not be set up: ${what}`);
+      if (spec.containerRuntime && !deps.runtime)
+        return end(() =>
+          events.error('The container runtime is not available: this runner cannot start one', {
+            code: 'container-runtime-unavailable',
+            reason: 'not-supported',
+          }),
+        );
+
+      made = true;
+      const sites = spec.pageReading?.sites ?? [];
+      const started = await startProxy({
+        name: proxyName,
+        role: 'proxy',
+        image,
+        instance,
+        env: egressProxyEnv({ session: sessionName, sites, model }),
+        memory: `${EGRESS_MEMORY_MIB}m`,
+      });
+      {
+        const h = halted();
+        if (h) return h;
+      }
+      if ('failure' in started) return setupFailed(started.failure);
+
+      const net: PageReadingNetwork = { network: proxyName, proxy: started.address };
+      const failedCheck = await selfTest(
+        egressPod(deps.settings, {
+          name: probeName,
+          image,
+          instance,
+          role: 'probe',
+          env: {
+            DEVAILOOP_EGRESS_PROXY: net.proxy,
+            DEVAILOOP_EGRESS_MODEL: model ? `${model.host}:${model.port}` : '',
+            ...(deps.forbidden?.length ? { DEVAILOOP_EGRESS_FORBIDDEN: deps.forbidden.join(',') } : {}),
+          },
+        }),
+        '',
+      );
+      {
+        const h = halted();
+        if (h) return h;
+      }
+      if (failedCheck) return refuse(failedCheck.reason, failedCheck.message);
+
+      // The container runtime's own pod, on its own network: a child container is NATed to the address of the pod it runs in, so in
+      // the session's pod no rule could tell it from the session, and the session's proxy tunnels to the model endpoint (with its
+      // own API key, a child could post the working copy there; with a Local LLM, the address check is skipped for it). The runtime
+      // pod's policy reaches a proxy with the Project's site list and no model endpoint, and the session pod reaches the runtime
+      // only through its gate, which asks for a token only this session's pod is given (DAIL-2649).
+      let runtimeKey: { gate: string; token: string } | undefined;
+      if (spec.containerRuntime && deps.runtime) {
+        const runtimeSetupFailed = (detail: string) =>
+          refuse('not-configured', `Not configured: the container runtime's network could not be set up: ${detail}`);
+        madeRuntime = true;
+        const runtimeProxy = await startProxy({
+          name: runtimeProxyName,
+          role: 'runtime-proxy',
+          image,
+          instance,
+          env: egressProxyEnv({ session: sessionName, sites, model: undefined }),
+          memory: `${EGRESS_RUNTIME_MEMORY_MIB}m`,
+          what: "the container runtime's egress proxy",
+        });
+        {
+          const h = halted();
+          if (h) return h;
+        }
+        if ('failure' in runtimeProxy) return runtimeSetupFailed(runtimeProxy.failure);
+        // The model endpoint must be refused there, unless the Project's own site list names it; and the session's proxy must be
+        // out of direct reach, so a runtime pod that is on the session's network by mistake fails the session.
+        const refused =
+          !model || hostAllowed(model.host, model.port, { sites }).allowed ? '' : `${model.host}:${model.port}`;
+        const failedRuntimeCheck = await selfTest(
+          egressPod(deps.settings, {
+            name: runtimeProbeName,
+            image,
+            instance,
+            role: 'runtime-probe',
+            env: {
+              DEVAILOOP_EGRESS_PROXY: runtimeProxy.address,
+              DEVAILOOP_EGRESS_MODEL: '',
+              DEVAILOOP_EGRESS_FORBIDDEN: [net.proxy, ...(deps.forbidden ?? [])].join(','),
+              ...(refused ? { DEVAILOOP_EGRESS_REFUSED: refused } : {}),
+            },
+          }),
+          "the container runtime's network: ",
+        );
+        {
+          const h = halted();
+          if (h) return h;
+        }
+        if (failedRuntimeCheck) return refuse(failedRuntimeCheck.reason, failedRuntimeCheck.message);
+
+        const token = randomBytes(32).toString('hex');
+        const pod = deps.runtime.pod({ name: runtimeName, spec, proxy: runtimeProxy.address });
+        if ('problem' in pod)
+          return end(() =>
+            events.error(`The container runtime could not be started: ${pod.problem}`, {
+              code: 'container-runtime-unavailable',
+              reason: 'failed',
+            }),
+          );
+        // The Secret first (the gate takes its token from it); both are deleted with the session.
+        await api.createSecret(deps.runtime.secret(runtimeName, token));
+        await api.createPod(pod);
+        log(`${sessionName}: container runtime in the pod ${runtimeName}, through the proxy pod ${runtimeProxyName}`);
+        {
+          const h = halted();
+          if (h) return h;
+        }
+        const up = await deps.runtime.started(runtimeName, () => stopped);
+        {
+          const h = halted();
+          if (h) return h;
+        }
+        if (!up || 'problem' in up)
+          return end(() =>
+            events.error(
+              !up
+                ? 'The container runtime was stopped'
+                : up.refusal
+                  ? `The container runtime could not be started: ${up.problem}`
+                  : up.problem,
+              up ? up.refusal : { code: 'container-runtime-unavailable', reason: 'failed' },
+            ),
+          );
+        runtimeKey = { gate: `${up.ip}:${RUNTIME_GATE_PORT}`, token };
+      }
+
+      log(`${sessionName}: page reading through the proxy pod ${proxyName} at ${started.address}`);
+      real = deps.start(
+        {
+          name: sessionName,
+          net,
+          spec,
+          env: isCommandSpec(spec) ? {} : spec.env,
+          ...(runtimeKey ? { runtime: runtimeKey } : {}),
+        },
         {
           stdout: (chunk) => events.stdout(chunk),
           stderr: (chunk) => events.stderr(chunk),
@@ -251,6 +434,25 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
       );
       for (const chunk of queued.splice(0)) real.write(chunk);
       if (queuedEnd) real.end();
+      if (runtimeKey) {
+        // A runtime pod that ends (evicted, deleted, its node gone) leaves the session's `docker` commands with a refused connection: say why.
+        const watch = setInterval(() => {
+          if (finished) return clearInterval(watch);
+          void api.podStatus(runtimeName).then(
+            (status) => {
+              if (finished || status === undefined || (status && !status.terminated)) return;
+              clearInterval(watch);
+              events.stderr(
+                Buffer.from(
+                  `The container runtime's pod ended; \`docker\` commands will fail for the rest of this ${command ? 'command' : 'session'}.\n`,
+                ),
+              );
+            },
+            () => undefined,
+          );
+        }, deps.refollowMs ?? 5000);
+        watch.unref();
+      }
     })().catch(
       (error: Error) =>
         void refuse('not-configured', `Not configured: the page-reading network could not be set up: ${error.message}`),
