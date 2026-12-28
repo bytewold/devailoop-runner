@@ -293,7 +293,7 @@ export function compareModules(name, arch, actual, manifestBinary) {
 }
 
 export const NEXT_STEP =
-  'Run the "Licences" workflow (.github/workflows/licences.yml) on this ref, unpack its artifact at the repository root over apps/runner/licences/texts/ and apps/runner/screenshot/licences/, and commit it.';
+  'Run the "Licences" workflow (.github/workflows/licences.yml) on this ref, unpack its artifact at the repository root over apps/runner/licences/texts/, apps/runner/screenshot/licences/ and apps/runner/screenshot/chromium-pins.json, and commit it.';
 
 /** The plain-ASCII index.txt of a set of binaries. `imageName` says which image it is for. */
 export function renderIndex(manifest, imageName) {
@@ -465,7 +465,8 @@ function goEnvironment(cache) {
     GOMODCACHE: join(cache, 'mod'),
     GOPROXY: 'https://proxy.golang.org',
     GOSUMDB: 'sum.golang.org',
-    GOFLAGS: '',
+    // Go makes the module cache read-only, and then it could not be removed at the end.
+    GOFLAGS: '-modcacherw',
     GOPRIVATE: '',
     GONOSUMDB: '',
     GONOSUMCHECK: '',
@@ -478,7 +479,7 @@ function goEnvironment(cache) {
   for (const [key, value] of Object.entries({
     GOPROXY: env.GOPROXY,
     GOSUMDB: env.GOSUMDB,
-    GOFLAGS: '',
+    GOFLAGS: env.GOFLAGS,
     GOPRIVATE: '',
     GONOSUMDB: '',
     GONOPROXY: '',

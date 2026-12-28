@@ -54,7 +54,7 @@ export const DEFAULT_MIN_API_VERSION = '1.41';
  */
 export const CONTAINER_RUNTIME_ENV_NAMES = ['DOCKER_HOST', 'TESTCONTAINERS_RYUK_DISABLED', 'DOCKER_CONFIG'] as const;
 
-/** Marks the volumes of a container runtime: `cache` is a Project's data-root, `scratch` is a concurrent session's own, `socket` is the bridge's socket directory. */
+/** Marks the volumes of a container runtime: `cache` is a Ticket's data-root (DAIL-2251), `scratch` is a concurrent session's own, `socket` is the bridge's socket directory. */
 export const RUNTIME_VOLUME_LABEL = 'devailoop.runtime-volume';
 
 /** Removes the containers, networks and volumes inside the sidecar's own dockerd, keeping images and the build cache. */
@@ -411,9 +411,221 @@ export const socketVolumeArgs = (owner: string, name: string): string[] => [
   name,
 ];
 
-/** The name of a Project's cache volume, the sidecar's data-root. */
-export const cacheVolumeName = (owner: string, project: string) =>
-  `devailoop-runtime-${ownerTag(owner)}-${project.toLowerCase()}`;
+/** Labels of a Ticket's cache volume (DAIL-2251). Docker cannot change a volume's labels, so nothing in a session can rewrite them. */
+export const CACHE_PROJECT_LABEL = 'devailoop.runtime-project';
+export const CACHE_TICKET_LABEL = 'devailoop.runtime-ticket';
+/** The identity of the working copy the cache was made for: its inode and birth time. */
+export const CACHE_IDENTITY_LABEL = 'devailoop.runtime-working-copy';
+
+/** The name of a Ticket's cache volume, the sidecar's data-root. The owner tag is 8 hex characters and a Ticket Number has one hyphen, so no two names collide. */
+export const cacheVolumeName = (owner: string, ticket: string) =>
+  `devailoop-runtime-${ownerTag(owner)}-${ticket.toLowerCase()}`;
+
+/** The Ticket Number of a working directory `/data/projects/<P>/working-copies/<P>-<n>` of this Project, or null (a chat, a relevance check). */
+export function ticketOfWorkingDirectory(project: string, cwd: string): string | null {
+  const prefix = `${projectDirOf(DATA_DIR, project)}/working-copies/`;
+  if (!cwd.startsWith(prefix)) return null;
+  const name = cwd.slice(prefix.length);
+  return new RegExp(`^${project}-[1-9][0-9]*$`).test(name) ? name : null;
+}
+
+const PROJECT_CODE_PATTERN = /^[A-Z][A-Z0-9]*$/;
+
+/**
+ * Run in the helper of `workingCopiesHelperArgs` with a Project's directory at `$1`: prints, for each real folder of its
+ * `working-copies` (`find -P` and `stat` never follow a link, and a session can rename or replace the entries), the path, the inode and
+ * the birth time, each ended by a NUL, so that an entry's name cannot add a record of its own. The birth time comes from `stat`: the
+ * `%B@` of `find` is always empty on Linux. Fails when there is no real `working-copies` folder.
+ */
+export const WORKING_COPIES_SCRIPT = [
+  'd="$1/working-copies"',
+  '[ -d "$d" ] && [ ! -L "$d" ] || { echo "the Project has no working-copies folder" >&2; exit 1; }',
+  `find -P "$d" -mindepth 1 -maxdepth 1 -type d -exec stat --printf '%n\\0%i\\0%.9W\\0' {} +`,
+].join('\n');
+
+/** The `docker run` of the helper that lists a Project's working copies with their identity: no network, the Project's directory read-only. */
+export function workingCopiesHelperArgs(input: {
+  name: string;
+  image: string;
+  dataVolume: string;
+  project: string;
+  owner: string;
+  instance?: string;
+}): string[] {
+  const dir = projectDirOf(DATA_DIR, input.project);
+  return [
+    'run',
+    '--rm',
+    '--name',
+    input.name,
+    '--network',
+    'none',
+    '--user',
+    'node',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+    '--read-only',
+    '--memory',
+    '64m',
+    '--pids-limit',
+    '32',
+    ...labels(input.owner, input.instance, input.name),
+    '--mount',
+    `type=volume,source=${input.dataVolume},target=${dir},volume-subpath=projects/${input.project},volume-nocopy,readonly`,
+    '--entrypoint',
+    'sh',
+    input.image,
+    '-c',
+    WORKING_COPIES_SCRIPT,
+    'sh',
+    dir,
+  ];
+}
+
+/**
+ * A Project's working copies by Ticket Number, each with its identity (`<inode>:<birth time>`), or null when the birth time is not
+ * reported (then the identity is unreadable: an inode alone is reused). Null for the whole listing when the helper fails: nothing is then
+ * concluded from it.
+ */
+export function parseWorkingCopies(project: string, stdout: string): Map<string, string | null> | null {
+  const parts = stdout.split('\0');
+  if (parts.pop() !== '' || parts.length % 3 !== 0) return stdout === '' ? new Map() : null;
+  const found = new Map<string, string | null>();
+  const name = new RegExp(`^${project}-[1-9][0-9]*$`);
+  for (let i = 0; i < parts.length; i += 3) {
+    const [path, inode, birth] = [parts[i]!, parts[i + 1]!, parts[i + 2]!];
+    // A name holds no slash, so what follows the last one is the whole name.
+    const entry = path.slice(path.lastIndexOf('/') + 1);
+    if (!name.test(entry)) continue;
+    found.set(
+      entry,
+      /^[1-9][0-9]*$/.test(inode) && /^[1-9][0-9]*(\.[0-9]+)?$/.test(birth) ? `${inode}:${birth}` : null,
+    );
+  }
+  return found;
+}
+
+/** Lists a Project's working copies (see `parseWorkingCopies`); null when it could not be done. */
+async function listWorkingCopies(input: {
+  docker: Docker;
+  project: string;
+  owner: string;
+  dataVolume: string;
+  instance?: string;
+  helperImage: () => Promise<string | null>;
+  name: string;
+}): Promise<{ copies: Map<string, string | null> } | { why: string }> {
+  if (!PROJECT_CODE_PATTERN.test(input.project)) return { why: 'the Project code is not one' };
+  const image = await input.helperImage();
+  if (!image) return { why: 'the runner could not find its own image to list the working copies with' };
+  const run = await input.docker
+    .exec(
+      workingCopiesHelperArgs({
+        name: input.name,
+        image,
+        dataVolume: input.dataVolume,
+        project: input.project,
+        owner: input.owner,
+        instance: input.instance,
+      }),
+      { timeoutMs: 30_000 },
+    )
+    .catch((error: unknown) => ({
+      code: 1,
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+    }));
+  if (run.code !== 0)
+    return { why: `the working copies could not be listed: ${firstLine(run.stderr) || `exit ${run.code}`}` };
+  const copies = parseWorkingCopies(input.project, run.stdout);
+  return copies ? { copies } : { why: 'the list of the working copies was not understood' };
+}
+
+/**
+ * Removes the cache volumes of this owner that no Ticket can use any more (DAIL-2251): a Ticket's whose working copy is gone or is a
+ * different one (a Ticket made again), and every cache of the earlier kind, shared by a whole Project, which a build Run of another Ticket
+ * may have changed. `docker volume rm` runs without `--force`, so a volume a container uses is kept and the next call tries again. Nothing
+ * is removed for a Project whose working copies cannot be listed. `skip` is what this runner holds. With `only`, just that Project's
+ * Ticket caches (and the legacy ones) are looked at, using `known` for it when already listed. Returns the number removed.
+ */
+export async function pruneRuntimeCaches(input: {
+  docker: Docker;
+  log: (line: string) => void;
+  owner: string;
+  dataVolume: string;
+  instance?: string;
+  helperImage: () => Promise<string | null>;
+  name: (kind: string) => string;
+  skip: ReadonlySet<string>;
+  only?: { project: string; copies: Map<string, string | null> };
+}): Promise<number> {
+  const { docker, log } = input;
+  const listed = await docker.exec([
+    'volume',
+    'ls',
+    '--quiet',
+    '--filter',
+    `label=${RUNTIME_VOLUME_LABEL}=cache`,
+    '--filter',
+    `label=${OWNER_LABEL}=${input.owner}`,
+  ]);
+  const names =
+    listed.code === 0
+      ? listed.stdout
+          .split('\n')
+          .map((n) => n.trim())
+          .filter(Boolean)
+      : [];
+  if (names.length === 0) return 0;
+  const inspected = await docker.exec([
+    'volume',
+    'inspect',
+    '--format',
+    `{{.Name}}\t{{index .Labels "${CACHE_PROJECT_LABEL}"}}\t{{index .Labels "${CACHE_TICKET_LABEL}"}}\t{{index .Labels "${CACHE_IDENTITY_LABEL}"}}`,
+    ...names,
+  ]);
+  if (inspected.code !== 0) return 0;
+  const listings = new Map<string, Map<string, string | null> | null>();
+  if (input.only) listings.set(input.only.project, input.only.copies);
+  let removed = 0;
+  for (const line of inspected.stdout.split('\n')) {
+    const [name, project = '', ticket = '', identity = ''] = line.trim().split('\t');
+    if (!name || !names.includes(name) || input.skip.has(name)) continue;
+    let why: string;
+    if (project === '' || ticket === '') why = 'it is shared by a whole Project, which the Ticket caches replace';
+    else {
+      if (input.only && input.only.project !== project) continue;
+      if (!PROJECT_CODE_PATTERN.test(project)) continue;
+      if (!listings.has(project)) {
+        const result = await listWorkingCopies({
+          docker,
+          project,
+          owner: input.owner,
+          dataVolume: input.dataVolume,
+          instance: input.instance,
+          helperImage: input.helperImage,
+          name: input.name('list'),
+        });
+        listings.set(project, 'copies' in result ? result.copies : null);
+        if (!('copies' in result)) log(`${project}: its image caches were not checked: ${result.why}`);
+      }
+      const copies = listings.get(project);
+      if (!copies) continue;
+      const current = copies.get(ticket);
+      if (current === undefined) why = `the working copy of ${ticket} is gone`;
+      else if (current === null || current !== identity) why = `${ticket} has a different working copy now`;
+      else continue;
+    }
+    const gone = await docker.exec(['volume', 'rm', name]);
+    if (gone.code === 0) {
+      removed++;
+      log(`${name}: the image cache was removed, ${why}`);
+    }
+  }
+  return removed;
+}
 
 /** A size such as `20g`, `512m` or `1.5G` (or plain bytes) in bytes; null when it is not one. */
 export function parseSize(text: string): number | null {
@@ -835,8 +1047,8 @@ export interface PreparedRuntime {
 }
 
 /**
- * Where a session's sidecar keeps its images (DAIL-2191). Only a build Run, a session that may write the working copy, shares
- * the Project's cache; a code review, the Test step's checks and the integration-branch merge checks start from an empty image store
+ * Where a session's sidecar keeps its images (DAIL-2191). Only a build Run, a session that may write the working copy, has
+ * its Ticket's cache (DAIL-2251: one per Ticket, never shared with another Ticket's build Run); a code review, the Test step's checks and the integration-branch merge checks start from an empty image store
  * of their own, so an image a build Run planted (`docker tag evil postgres:16`) never reaches them. Anything that is not clearly
  * a writable session, including a request kind added later, gets `scratch`.
  */
@@ -980,8 +1192,15 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
     active++;
     const instance = deps.instance();
     const name = deps.name('runtime');
-    let cacheVolume = cacheVolumeName(deps.owner, spec.project);
+    // A build Run's cache is its Ticket's, the Ticket of the working directory the runner has checked and mounts (DAIL-2251).
+    const ticket = ticketOfWorkingDirectory(spec.project, spec.cwd);
+    let cacheVolume = ticket
+      ? cacheVolumeName(deps.owner, ticket)
+      : `devailoop-runtime-${ownerTag(deps.owner)}-${spec.project.toLowerCase()}`;
     let scratch = input.dataRoot === 'scratch';
+    /** Why a build Run has no cache of its Ticket, for the log. */
+    let scratchWhy = input.dataRoot === 'scratch' ? 'a review or command' : undefined;
+    let identity = '';
     let removed = false;
     let madeContainer = false;
     let madeVolume = false;
@@ -1056,9 +1275,56 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
       return { problem: `The container runtime could not be started: ${problem}`, refusal: refusal(reason) };
     };
 
+    if (!scratch) {
+      // The cache is bound to the working copy itself: its inode and birth time. A Ticket made again, or a Ticket Number that comes
+      // back, has another, so it never inherits a cache. A session that cannot be sure of it gets an empty cache.
+      if (!ticket) {
+        scratch = true;
+        scratchWhy = "the working directory is not a Ticket's working copy";
+      } else {
+        const listing = await listWorkingCopies({
+          docker,
+          project: spec.project,
+          owner: deps.owner,
+          dataVolume: deps.dataVolume,
+          instance,
+          helperImage: deps.helperImage,
+          name: deps.name('list'),
+        });
+        if ('why' in listing) {
+          scratch = true;
+          scratchWhy = listing.why;
+        } else {
+          const found = listing.copies.get(ticket);
+          if (!found) {
+            scratch = true;
+            scratchWhy =
+              found === undefined
+                ? `the working copy of ${ticket} was not found`
+                : `the working copy of ${ticket} reports no birth time, so it cannot be told from another one`;
+          } else {
+            identity = found;
+            await pruneRuntimeCaches({
+              docker,
+              log,
+              owner: deps.owner,
+              dataVolume: deps.dataVolume,
+              instance,
+              helperImage: deps.helperImage,
+              name: deps.name,
+              skip: held,
+              only: { project: spec.project, copies: listing.copies },
+            }).catch(() => undefined);
+          }
+        }
+      }
+      if (scratch) log(`${name}: no image cache of ${ticket ?? spec.project} is used: ${scratchWhy}`);
+    }
+
     // A scratch volume is named after the sidecar's own random name, so no session ever mounts another's.
     if (scratch || held.has(cacheVolume)) {
       scratch = true;
+      scratchWhy ??= 'the cache is in use';
       cacheVolume = `${cacheVolume}-scratch-${name.slice(-12)}`;
     } else held.add(cacheVolume);
     const volumeLabels = () => [
@@ -1066,9 +1332,48 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
       `${OWNER_LABEL}=${deps.owner}`,
       '--label',
       `${RUNTIME_VOLUME_LABEL}=${scratch ? 'scratch' : 'cache'}`,
+      ...(scratch
+        ? []
+        : [
+            '--label',
+            `${CACHE_PROJECT_LABEL}=${spec.project}`,
+            '--label',
+            `${CACHE_TICKET_LABEL}=${ticket}`,
+            '--label',
+            `${CACHE_IDENTITY_LABEL}=${identity}`,
+          ]),
     ];
     let volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
     madeVolume = true;
+    if (!scratch && volume.code === 0) {
+      // `volume create` of a name that exists changes nothing, labels included: the volume must say it is of this working copy.
+      const said = await docker.exec([
+        'volume',
+        'inspect',
+        '--format',
+        `{{index .Labels "${CACHE_IDENTITY_LABEL}"}}`,
+        cacheVolume,
+      ]);
+      if (said.code !== 0 || said.stdout.trim() !== identity) {
+        const dropped = said.code === 0 ? await docker.exec(['volume', 'rm', cacheVolume]) : said;
+        if (dropped.code === 0) {
+          log(
+            `${name}: the image cache ${cacheVolume} was of another working copy, so it was removed and starts again empty`,
+          );
+          volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
+        } else {
+          // Never used as it is.
+          log(
+            `${name}: the image cache ${cacheVolume} is not used, this session starts with an empty one: it is of another working copy and could not be removed: ${firstLine(dropped.stderr)}`,
+          );
+          held.delete(cacheVolume);
+          scratch = true;
+          scratchWhy = 'the cache of another working copy could not be removed';
+          cacheVolume = `${cacheVolume}-scratch-${name.slice(-12)}`;
+          volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
+        }
+      }
+    }
     if (!scratch && volume.code === 0) {
       // Between sessions, with no session of this runner holding the volume (`held`): a volume over the cap is dropped.
       const dropped = await enforceCacheCap({
@@ -1108,6 +1413,7 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
         );
         held.delete(cacheVolume);
         scratch = true;
+        scratchWhy = 'the cache could not be cleared';
         cacheVolume = `${cacheVolume}-scratch-${name.slice(-12)}`;
         volume = await docker.exec(['volume', 'create', ...volumeLabels(), cacheVolume]);
         if (volume.code !== 0) return fail(firstLine(volume.stderr) || 'docker volume create failed');
@@ -1290,7 +1596,7 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
     }
 
     log(
-      `${name}: container runtime (${settings.mode}, API ${version}) for ${spec.project} on ${net.network}, ${scratch ? `scratch (${input.dataRoot === 'scratch' ? 'a review or command' : 'the cache is in use'})` : 'cache'} volume ${cacheVolume}`,
+      `${name}: container runtime (${settings.mode}, API ${version}) for ${spec.project} on ${net.network}, ${scratch ? `scratch (${scratchWhy})` : `cache of ${ticket}`} volume ${cacheVolume}`,
     );
     return {
       prepared: {
@@ -1303,7 +1609,20 @@ export function createContainerRuntime(deps: ContainerRuntimeDeps) {
     };
   }
 
-  return { prepare, checkWorkingDirectory };
+  /** Removes the caches no Ticket can use (see `pruneRuntimeCaches`), for every Project: at the runner's start. */
+  const pruneCaches = () =>
+    pruneRuntimeCaches({
+      docker,
+      log,
+      owner: deps.owner,
+      dataVolume: deps.dataVolume,
+      instance: deps.instance(),
+      helperImage: deps.helperImage,
+      name: deps.name,
+      skip: held,
+    });
+
+  return { prepare, checkWorkingDirectory, pruneCaches };
 }
 
 /** Removes the scratch volumes a runner of this owner left behind, and the cache volumes no sidecar uses are kept. */

@@ -1104,6 +1104,10 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       // After the containers: a network with a member cannot be removed.
       await removeLeftoverEgressNetworks(docker, options.dataVolume);
       await removeLeftoverRuntimeVolumes(docker, options.dataVolume);
+      // The caches of Tickets whose working copy is gone, and the earlier per-Project ones (DAIL-2251); one that is in use is kept.
+      await containerRuntime
+        .pruneCaches()
+        .catch((error: unknown) => log(`the image caches were not checked: ${String(error)}`));
       // No build is under way before the runner listens, so every candidate tag is one a stopped build left behind.
       const images = await removeLeftoverCandidates(docker, options.dataVolume);
       const baseImages = await removeLeftoverBaseCandidates(docker, AGENT_BASE_IMAGE);

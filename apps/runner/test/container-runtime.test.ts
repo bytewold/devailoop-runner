@@ -23,7 +23,13 @@ import {
   apiVersionAtLeast,
   bridgeRunArgs,
   cacheClearHelperArgs,
+  CACHE_IDENTITY_LABEL,
+  WORKING_COPIES_SCRIPT,
   cacheVolumeName,
+  parseWorkingCopies,
+  pruneRuntimeCaches,
+  ticketOfWorkingDirectory,
+  workingCopiesHelperArgs,
   parseSize,
   PORT_RANGE_SCRIPT,
   STOP_FORWARDER_SCRIPT,
@@ -154,6 +160,15 @@ describe('the bridge', () => {
   });
 });
 
+/** What a fake Docker answers for the working-copy listing and the cache volume's identity label: the working copy DM-1, with identity `12:1700000000.5`. */
+const IDENTITY = '12:1700000000.5';
+const workingCopyAnswer = (args: string[], listing = 'DM-1\x0012\x001700000000.5\x00') => {
+  if (args[0] === 'run' && args.includes(WORKING_COPIES_SCRIPT)) return { code: 0, stdout: listing, stderr: '' };
+  if (args[0] === 'volume' && args[1] === 'inspect' && args.includes(`{{index .Labels "${CACHE_IDENTITY_LABEL}"}}`))
+    return { code: 0, stdout: `${IDENTITY}\n`, stderr: '' };
+  return undefined;
+};
+
 describe('the operator opt-in', () => {
   it('is off until the sidecar image is named', () => {
     expect(containerRuntimeSettings({})).toHaveProperty('off');
@@ -187,7 +202,7 @@ describe('the sidecar', () => {
       settings,
       dataVolume: 'vol',
       cwd,
-      cacheVolume: cacheVolumeName('vol', 'DM'),
+      cacheVolume: cacheVolumeName('vol', 'DM-1'),
       proxyEnv: { HTTPS_PROXY: 'http://172.20.0.2:3128' },
     });
 
@@ -641,6 +656,8 @@ describe('preparing a runtime', () => {
     const docker = {
       exec: async (args: string[]) => {
         calls.push(args);
+        const known = workingCopyAnswer(args);
+        if (known) return known;
         const volumeInspect = args[0] === 'volume' && args[1] === 'inspect';
         return {
           code: 0,
@@ -721,6 +738,8 @@ describe('preparing a runtime', () => {
     const docker = {
       exec: async (args: string[]) => {
         calls.push(args);
+        const known = workingCopyAnswer(args);
+        if (known) return known;
         const du = args[0] === 'run' && args.includes('du');
         const rm = args[0] === 'volume' && args[1] === 'rm';
         if (rm && rmFails) return { code: 1, stdout: '', stderr: 'volume is in use\n' };
@@ -750,7 +769,7 @@ describe('preparing a runtime', () => {
       sleep: async () => undefined,
     });
     const made = await runtime.prepare({ spec, dataRoot: 'project-cache', net, isStopped: () => false });
-    return { made, calls, lines, cache: cacheVolumeName('vol', 'DM') };
+    return { made, calls, lines, cache: cacheVolumeName('vol', 'DM-1') };
   };
 
   it('drops a cache volume over the disk cap before the sidecar starts, and logs it', async () => {
@@ -806,7 +825,7 @@ describe('preparing a runtime', () => {
     const volumes = calls
       .filter((c) => c[0] === 'volume' && c[1] === 'create' && !c.includes('type=tmpfs'))
       .map((c) => c.at(-1));
-    expect(volumes[0]).toBe(cacheVolumeName('vol', 'DM'));
+    expect(volumes[0]).toBe(cacheVolumeName('vol', 'DM-1'));
     expect(volumes[1]).toContain('-scratch-');
     await second.prepared.release();
     expect(calls.some((c) => c[0] === 'volume' && c[1] === 'rm' && c.includes(volumes[1]!))).toBe(true);
@@ -822,10 +841,10 @@ describe('preparing a runtime', () => {
       .filter((c) => c[0] === 'volume' && c[1] === 'create' && !c.includes('type=tmpfs'))
       .map((c) => c.at(-1)!);
     expect(volumes[0]).toMatch(/-scratch-/);
-    expect(volumes[0]).not.toBe(cacheVolumeName('vol', 'DM'));
-    expect(volumes[1]).toBe(cacheVolumeName('vol', 'DM'));
+    expect(volumes[0]).not.toBe(cacheVolumeName('vol', 'DM-1'));
+    expect(volumes[1]).toBe(cacheVolumeName('vol', 'DM-1'));
     const sidecars = calls.filter((c) => c[0] === 'run' && c.includes('--network-alias'));
-    expect(JSON.stringify(sidecars[0])).not.toContain(`source=${cacheVolumeName('vol', 'DM')},`);
+    expect(JSON.stringify(sidecars[0])).not.toContain(`source=${cacheVolumeName('vol', 'DM-1')},`);
     expect(sidecars[0]!.join(' ')).toContain(`source=${volumes[0]},`);
     await review.prepared.release();
     expect(calls.some((c) => c[0] === 'volume' && c[1] === 'rm' && c.includes(volumes[0]!))).toBe(true);
@@ -915,6 +934,8 @@ describe('preparing a runtime', () => {
           calls.push(args);
           const given = override(args);
           if (given) return { stdout: '', stderr: '', ...given };
+          const known = workingCopyAnswer(args);
+          if (known) return known;
           const volumeInspect = args[0] === 'volume' && args[1] === 'inspect';
           return {
             code: 0,
@@ -947,7 +968,7 @@ describe('preparing a runtime', () => {
     };
     const isClear = (c: string[]) => c[0] === 'run' && c.includes(CLEAR_CACHE_SCRIPT);
     const isSidecar = (c: string[]) => c[0] === 'run' && c.includes('--network-alias');
-    const cache = cacheVolumeName('vol', 'DM');
+    const cache = cacheVolumeName('vol', 'DM-1');
     const mounted = (c: string[]) => c.filter((a) => a.startsWith('type=volume,source=')).map((a) => a.split(',')[1]);
 
     it('clears the cache before the sidecar starts on it, and again after the sidecar is removed', async () => {
@@ -1026,7 +1047,7 @@ describe('preparing a runtime', () => {
     });
 
     it('does not use the cache when the runner has no image to clear it with', async () => {
-      const { runtime, calls, lines } = build(undefined, 2); // the size check asks first, the clear second
+      const { runtime, calls, lines } = build(undefined, 3); // the listing asks first, the size check second, the clear third
       const made = await prepare(runtime);
       if (!('prepared' in made)) throw new Error(made.problem);
       expect(calls.some(isClear)).toBe(false);
@@ -1034,6 +1055,113 @@ describe('preparing a runtime', () => {
       expect(mounted(calls.find(isSidecar)!)[0]).toContain('-scratch-');
       expect(lines.some((l) => l.includes('own image'))).toBe(true);
       await made.prepared.release();
+    });
+
+    describe('a cache for each Ticket (DAIL-2251)', () => {
+      const created = (calls: string[][]) => calls.filter((c) => c[0] === 'volume' && c[1] === 'create');
+      const sidecarOf = (calls: string[][]) => mounted(calls.find(isSidecar)!)[0];
+
+      it('names the cache for the Ticket of the working copy, and labels it with the Ticket and the working copy', async () => {
+        const { runtime, calls } = build();
+        const made = await prepare(runtime);
+        if (!('prepared' in made)) throw new Error(made.problem);
+        expect(cache).not.toBe(cacheVolumeName('vol', 'DM-2'));
+        expect(sidecarOf(calls)).toBe(`source=${cache}`);
+        const args = created(calls)
+          .find((c) => c.at(-1) === cache)!
+          .join(' ');
+        expect(args).toContain('devailoop.runtime-project=DM');
+        expect(args).toContain('devailoop.runtime-ticket=DM-1');
+        expect(args).toContain(`${CACHE_IDENTITY_LABEL}=${IDENTITY}`);
+        await made.prepared.release();
+      });
+
+      it('gives a Ticket that is not DM-1 a cache of its own, and the same one every time', async () => {
+        const other = { ...spec, cwd: '/data/projects/DM/working-copies/DM-2' };
+        const { runtime, calls } = build((c) =>
+          c[0] === 'run' && c.includes(WORKING_COPIES_SCRIPT)
+            ? { code: 0, stdout: 'DM-1\x0012\x001700000000.5\x00DM-2\x0013\x001700000001.5\x00' }
+            : c[0] === 'volume' && c[1] === 'inspect' && c.includes(`{{index .Labels "${CACHE_IDENTITY_LABEL}"}}`)
+              ? { code: 0, stdout: c.at(-1)!.endsWith('dm-2') ? '13:1700000001.5\n' : `${IDENTITY}\n` }
+              : undefined,
+        );
+        const first = await runtime.prepare({ spec: other, dataRoot: 'project-cache', net, isStopped: () => false });
+        if (!('prepared' in first)) throw new Error(first.problem);
+        expect(sidecarOf(calls)).toBe(`source=${cacheVolumeName('vol', 'DM-2')}`);
+        await first.prepared.release();
+        const again = await runtime.prepare({ spec: other, dataRoot: 'project-cache', net, isStopped: () => false });
+        if (!('prepared' in again)) throw new Error(again.problem);
+        const sidecars = calls.filter(isSidecar).map((c) => mounted(c)[0]);
+        expect(sidecars).toEqual(Array(2).fill(`source=${cacheVolumeName('vol', 'DM-2')}`));
+        expect(
+          calls.some((c) => c[0] === 'volume' && c[1] === 'rm' && c.at(-1) === cacheVolumeName('vol', 'DM-2')),
+        ).toBe(false);
+        await again.prepared.release();
+      });
+
+      it('gives a writable session whose directory is not a Ticket working copy an empty volume, and says why', async () => {
+        const { runtime, calls, lines } = build();
+        const made = await runtime.prepare({
+          spec: { ...spec, cwd: '/data/projects/DM/working-copies/DM-1/sub' },
+          dataRoot: 'project-cache',
+          net,
+          isStopped: () => false,
+        });
+        if (!('prepared' in made)) throw new Error(made.problem);
+        expect(sidecarOf(calls)).toContain('-scratch-');
+        expect(lines.some((l) => l.includes("not a Ticket's working copy"))).toBe(true);
+        await made.prepared.release();
+      });
+
+      it.each([
+        [
+          'the listing fails',
+          (c: string[]) => (c.includes(WORKING_COPIES_SCRIPT) ? { code: 1, stderr: 'x\n' } : undefined),
+        ],
+        [
+          'the birth time is not reported',
+          (c: string[]) => (c.includes(WORKING_COPIES_SCRIPT) ? { code: 0, stdout: 'DM-1\x0012\x000\x00' } : undefined),
+        ],
+        [
+          'the working copy is not in the list',
+          (c: string[]) => (c.includes(WORKING_COPIES_SCRIPT) ? { code: 0, stdout: '' } : undefined),
+        ],
+      ])('gives the session an empty volume when %s', async (_why, override) => {
+        const { runtime, calls } = build(override);
+        const made = await prepare(runtime);
+        if (!('prepared' in made)) throw new Error(made.problem);
+        expect(sidecarOf(calls)).toContain('-scratch-');
+        expect(calls.some(isClear)).toBe(false);
+        await made.prepared.release();
+      });
+
+      const otherIdentity = (c: string[]) =>
+        c[0] === 'volume' && c[1] === 'inspect' && c.includes(`{{index .Labels "${CACHE_IDENTITY_LABEL}"}}`)
+          ? { code: 0, stdout: '99:1600000000.1\n' }
+          : undefined;
+
+      it('removes a cache of another working copy and starts it again empty', async () => {
+        const { runtime, calls, lines } = build(otherIdentity);
+        const made = await prepare(runtime);
+        if (!('prepared' in made)) throw new Error(made.problem);
+        expect(calls.filter(dropsCache)).toHaveLength(1);
+        expect(created(calls).filter((c) => c.at(-1) === cache)).toHaveLength(2);
+        expect(sidecarOf(calls)).toBe(`source=${cache}`);
+        expect(lines.some((l) => l.includes('another working copy'))).toBe(true);
+        await made.prepared.release();
+      });
+
+      it('never uses a cache of another working copy that cannot be removed', async () => {
+        const { runtime, calls } = build((c) =>
+          dropsCache(c) ? { code: 1, stderr: 'volume is in use\n' } : otherIdentity(c),
+        );
+        const made = await prepare(runtime);
+        if (!('prepared' in made)) throw new Error(made.problem);
+        expect(sidecarOf(calls)).toContain('-scratch-');
+        expect(mounted(calls.find(isSidecar)!).join()).not.toContain(`source=${cache},`);
+        expect(calls.some(isClear)).toBe(false);
+        await made.prepared.release();
+      });
     });
 
     it('does not clear, or use, a cache that a container of another session still uses', async () => {
@@ -1348,5 +1476,128 @@ describe('the bounded port forward', () => {
     expect(made.prepared.portForwardUnavailable).toBe("dockerd's port range is 32768-60999, not 40000-40099");
     expect(calls.some((c) => c.join(' ').includes('port-forwarder'))).toBe(false);
     await made.prepared.release();
+  });
+});
+
+describe('the working copies listing (DAIL-2251)', () => {
+  it('finds the Ticket of a working directory of the Project, and nothing else', () => {
+    expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/DM-12')).toBe('DM-12');
+    expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/DM-12/sub')).toBeNull();
+    expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/OTHER-1')).toBeNull();
+    expect(ticketOfWorkingDirectory('DM', '/data/chat-without-working-copy')).toBeNull();
+  });
+
+  it('reads NUL-separated records and ignores names that are not of the Project', () => {
+    const copies = parseWorkingCopies('DM', 'DM-1\x0012\x001700000000.5\x00DM-2\x003\x000\x00evil\n\x005\x006\x00');
+    expect([...copies!]).toEqual([
+      ['DM-1', '12:1700000000.5'],
+      ['DM-2', null],
+    ]);
+    expect(parseWorkingCopies('DM', '')!.size).toBe(0);
+    expect(parseWorkingCopies('DM', 'DM-1\x0012\x00')).toBeNull();
+  });
+
+  it('runs the helper with no network, no capability and the Project directory read-only', () => {
+    const args = workingCopiesHelperArgs({
+      name: 'n',
+      image: 'i',
+      dataVolume: 'vol',
+      project: 'DM',
+      owner: 'vol',
+    }).join(' ');
+    expect(args).toContain('--network none --user node --cap-drop ALL');
+    expect(args).toContain('source=vol,target=/data/projects/DM,volume-subpath=projects/DM,volume-nocopy,readonly');
+  });
+
+  const root = mkdtempSync(join(tmpdir(), 'wcl-'));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it('lists the real folders of working-copies, with a link or a file left out, and fails with no such folder', () => {
+    mkdirSync(join(root, 'working-copies', 'DM-1'), { recursive: true });
+    mkdirSync(join(root, 'working-copies', 'DM-2'));
+    symlinkSync(join(root, 'working-copies', 'DM-1'), join(root, 'working-copies', 'DM-3'));
+    writeFileSync(join(root, 'working-copies', 'DM-4'), '');
+    const ran = spawnSync('sh', ['-c', WORKING_COPIES_SCRIPT, 'sh', root], { encoding: 'utf8' });
+    expect(ran.status).toBe(0);
+    const copies = parseWorkingCopies('DM', ran.stdout)!;
+    expect([...copies.keys()].sort()).toEqual(['DM-1', 'DM-2']);
+    // The identity is really read: without a birth time no build Run would ever have a cache. (GNU stat, the image's, gives a fraction;
+    // the stat of Ubuntu 26.04 gives whole seconds.)
+    for (const identity of copies.values()) expect(identity).toMatch(/^[1-9][0-9]*:[1-9][0-9]*(\.[0-9]+)?$/);
+    expect(new Set(copies.values()).size).toBe(2);
+    const none = spawnSync('sh', ['-c', WORKING_COPIES_SCRIPT, 'sh', join(root, 'nothing')], { encoding: 'utf8' });
+    expect(none.status).not.toBe(0);
+  });
+});
+
+describe('removing the caches no Ticket can use (DAIL-2251)', () => {
+  const run = async (input: {
+    volumes: Record<string, { project?: string; ticket?: string; identity?: string }>;
+    listing?: string | null;
+    skip?: string[];
+    rmFails?: boolean;
+  }) => {
+    const calls: string[][] = [];
+    const docker = {
+      exec: async (args: string[]) => {
+        calls.push(args);
+        if (args[0] === 'volume' && args[1] === 'ls')
+          return { code: 0, stdout: Object.keys(input.volumes).join('\n'), stderr: '' };
+        if (args[0] === 'volume' && args[1] === 'inspect')
+          return {
+            code: 0,
+            stdout: Object.entries(input.volumes)
+              .map(([n, v]) => [n, v.project ?? '', v.ticket ?? '', v.identity ?? ''].join('\t'))
+              .join('\n'),
+            stderr: '',
+          };
+        if (args[0] === 'run')
+          return input.listing === null
+            ? { code: 1, stdout: '', stderr: 'no folder\n' }
+            : { code: 0, stdout: input.listing ?? 'DM-1\x0012\x001700000000.5\x00', stderr: '' };
+        if (args[0] === 'volume' && args[1] === 'rm' && input.rmFails) return { code: 1, stdout: '', stderr: 'in use' };
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    } as unknown as Docker;
+    const removed = await pruneRuntimeCaches({
+      docker,
+      log: () => undefined,
+      owner: 'vol',
+      dataVolume: 'vol',
+      helperImage: async () => 'img',
+      name: (k) => k,
+      skip: new Set(input.skip ?? []),
+    });
+    const rm = calls.filter((c) => c[0] === 'volume' && c[1] === 'rm');
+    return { removed, rm, calls };
+  };
+  const live = { project: 'DM', ticket: 'DM-1', identity: '12:1700000000.5' };
+
+  it('keeps the cache of a working copy that is still there, and removes the rest, without --force', async () => {
+    const { rm } = await run({
+      volumes: {
+        keep: live,
+        gone: { ...live, ticket: 'DM-2', identity: '1:1' },
+        again: { ...live, identity: '99:5' },
+        legacy: {},
+      },
+    });
+    expect(rm.map((c) => c.at(-1)).sort()).toEqual(['again', 'gone', 'legacy']);
+    expect(rm.some((c) => c.includes('--force'))).toBe(false);
+  });
+
+  it('leaves a volume this runner holds', async () => {
+    const { rm } = await run({ volumes: { held: { ...live, ticket: 'DM-2' }, legacy: {} }, skip: ['held', 'legacy'] });
+    expect(rm).toEqual([]);
+  });
+
+  it('removes no Ticket cache of a Project whose working copies cannot be listed', async () => {
+    const { rm } = await run({ volumes: { gone: { ...live, ticket: 'DM-2' } }, listing: null });
+    expect(rm).toEqual([]);
+  });
+
+  it('does not count a volume it could not remove', async () => {
+    const { removed } = await run({ volumes: { legacy: {} }, rmFails: true });
+    expect(removed).toBe(0);
   });
 });

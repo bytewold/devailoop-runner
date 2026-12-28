@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git bubblewrap socat ripgrep ca-certificates procps curl \
  && rm -rf /var/lib/apt/lists/* \
@@ -462,12 +462,15 @@ if (check?.state === 'refused') check.kept = manifest.version;
 const script = setup ? 'setup-github.js' : 'main.js';
 const childEnv = { ...env };
 if (!setup) delete childEnv.DEVAILOOP_ENROLMENT_TOKEN;
+// The worker writes a marker that it can drain when the host stops, only when this entrypoint forwards SIGHUP to it (below). A marker an earlier
+// worker left on the volume must not outlive it: a bundle that does not write one (an older bundle after a rollback) would leave a stale claim.
+rmSync(join(dataDir, 'drain-capable'), { force: true });
 const child = spawn('node', [join(bundlesDir, sha, 'dist', script), ...process.argv.slice(setup ? 3 : 2)], {
   stdio: 'inherit',
   // The worker holds its credential by now: the enrolment token, which only enrols, stays with the entrypoint.
-  env: { ...childEnv, DEVAILOOP_BUNDLE_SHA256: sha, DEVAILOOP_VERSION: manifest.version, ...(check ? { DEVAILOOP_BUNDLE_CHECK: JSON.stringify(check) } : {}) },
+  env: { ...childEnv, DEVAILOOP_BUNDLE_SHA256: sha, DEVAILOOP_ENTRYPOINT_SIGNALS: 'SIGHUP', DEVAILOOP_VERSION: manifest.version, ...(check ? { DEVAILOOP_BUNDLE_CHECK: JSON.stringify(check) } : {}) },
 });
-for (const signal of ['SIGTERM', 'SIGINT', 'SIGUSR2']) process.on(signal, () => child.kill(signal));
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGUSR2', 'SIGHUP']) process.on(signal, () => child.kill(signal));
 child.on('exit', (code, signal) => {
   if (exporting) rmSync(bundlesDir, { recursive: true, force: true });
   process.exit(code ?? (signal ? 1 : 0));

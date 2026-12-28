@@ -364,7 +364,7 @@ describe.skipIf(!enabled)(`the container runtime in real Docker (${mode})`, () =
     await removeLeftoverMirror(realDocker, owner, { networks: true });
     await realDocker.exec(['volume', 'rm', '--force', mirrorNames(owner).volume]);
     for (const project of ['SHOP', 'OTHER'])
-      await realDocker.exec(['volume', 'rm', '--force', cacheVolumeName(owner, project)]);
+      await realDocker.exec(['volume', 'rm', '--force', cacheVolumeName(owner, `${project}-1`)]);
     await realDocker.exec(['volume', 'rm', '--force', dataVolume]);
   }, 120_000);
 
@@ -716,8 +716,8 @@ echo "marker=$(${marker})"`);
       await until('the scratch volumes to go', async () => (await leftovers()).scratch.length === 0, {
         diagnostics: containerDiagnostics,
       });
-      expect(await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP')}`)).toContain(
-        cacheVolumeName(owner, 'SHOP'),
+      expect(await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP-1')}`)).toContain(
+        cacheVolumeName(owner, 'SHOP-1'),
       );
     }, 900_000);
 
@@ -761,10 +761,10 @@ echo "marker=$(${marker})"`);
             },
             { session: c.session, diagnostics: containerDiagnostics },
           );
-          expect(await docker('volume', 'ls', '--quiet')).toContain(cacheVolumeName(owner, 'SHOP'));
-          expect(volumes.some((v) => v.startsWith(`${cacheVolumeName(owner, 'SHOP')}-scratch-`))).toBe(true);
+          expect(await docker('volume', 'ls', '--quiet')).toContain(cacheVolumeName(owner, 'SHOP-1'));
+          expect(volumes.some((v) => v.startsWith(`${cacheVolumeName(owner, 'SHOP-1')}-scratch-`))).toBe(true);
           // Another Project's cache is its own volume.
-          expect(cacheVolumeName(owner, 'OTHER')).not.toBe(cacheVolumeName(owner, 'SHOP'));
+          expect(cacheVolumeName(owner, 'OTHER-1')).not.toBe(cacheVolumeName(owner, 'SHOP-1'));
         } finally {
           a.handle.remove();
           c?.handle.remove();
@@ -775,9 +775,9 @@ echo "marker=$(${marker})"`);
         await until('the scratch volume to go', async () => (await leftovers()).scratch.length === 0, {
           diagnostics: containerDiagnostics,
         });
-        expect(await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP')}`)).toContain(
-          cacheVolumeName(owner, 'SHOP'),
-        );
+        expect(
+          await docker('volume', 'ls', '--quiet', '--filter', `name=${cacheVolumeName(owner, 'SHOP-1')}`),
+        ).toContain(cacheVolumeName(owner, 'SHOP-1'));
       },
       ISOLATION_TEST_MS,
     );
@@ -888,7 +888,7 @@ docker image inspect alpine:3.20 >/dev/null 2>&1 && echo image=kept || echo imag
 
   describe('the disk cap of the cache volume', () => {
     it('drops a cache volume over the cap before the next session, and keeps one under it', async () => {
-      const cache = cacheVolumeName(owner, 'OTHER');
+      const cache = cacheVolumeName(owner, 'OTHER-1');
       const lines: string[] = [];
       const first = runner.start('docker pull alpine:3.20 >/dev/null && echo pull=ok', { project: 'OTHER' });
       expect(await first.done, first.stderr()).toEqual({ exit: 0 });

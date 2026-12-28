@@ -1,9 +1,13 @@
-// Reads one JSON document on stdin, { variants: [{ html }], timeoutMs }, and writes one JSON line on stdout for
+// Reads one JSON document on stdin, { variants: [{ html, width? }], timeoutMs }, and writes one JSON line on stdout for
 // each variant: { index, png } (base64) or { index, error }. Runs in a container with no network, so the page
 // can fetch nothing, and with JavaScript off, so the HTML is only laid out, never run.
 import { chromium } from 'playwright-core';
 
 const VIEWPORT = { width: 1280, height: 800 };
+// A variant may ask for a narrower or wider page (a phone is about 390); anything else is the default.
+const MIN_WIDTH = 320;
+const widthOf = (variant) =>
+  Number.isInteger(variant.width) ? Math.min(Math.max(variant.width, MIN_WIDTH), VIEWPORT.width) : VIEWPORT.width;
 // One very tall page must not fill the output or the time of the others.
 const MAX_HEIGHT = 4000;
 
@@ -38,7 +42,12 @@ const browser = await chromium.launch({ chromiumSandbox: true, args: ['--disable
 });
 try {
   for (const [index, variant] of variants.entries()) {
-    const context = await browser.newContext({ viewport: VIEWPORT, javaScriptEnabled: false, offline: true });
+    const width = widthOf(variant);
+    const context = await browser.newContext({
+      viewport: { width, height: VIEWPORT.height },
+      javaScriptEnabled: false,
+      offline: true,
+    });
     try {
       const png = await within(timeoutMs, async () => {
         const page = await context.newPage();
@@ -49,7 +58,7 @@ try {
           .boundingBox({ timeout: 2000 })
           .catch(() => null);
         const height = Math.min(Math.max(Math.ceil(box?.height ?? VIEWPORT.height), VIEWPORT.height), MAX_HEIGHT);
-        const clip = { x: 0, y: 0, width: VIEWPORT.width, height };
+        const clip = { x: 0, y: 0, width, height };
         return (await page.screenshot({ type: 'png', fullPage: true, clip, timeout: timeoutMs })).toString('base64');
       });
       process.stdout.write(`${JSON.stringify({ index, png })}\n`);

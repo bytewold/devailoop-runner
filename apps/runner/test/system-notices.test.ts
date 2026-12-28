@@ -257,6 +257,8 @@ describe('the committed texts and the Dockerfiles', () => {
         '!screenshot/shoot.mjs',
         '!screenshot/licences',
         '!screenshot/retry.mjs',
+        '!screenshot/chromium.mjs',
+        '!screenshot/chromium-pins.json',
         '!screenshot/package.json',
         '!screenshot/package-lock.json',
       ]);

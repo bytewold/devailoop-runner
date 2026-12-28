@@ -1,0 +1,11 @@
+{
+  "playwrightCore": "1.66.1",
+  "chromiumVersion": "161.0.8219.4",
+  "ffmpegRevision": "1013",
+  "pins": {
+    "builds/cft/161.0.8219.4/linux64/chrome-headless-shell-linux64.zip": "5a72bbd73f9031eaca95a604d8e0c2a88286bf35109f2036928ca28c0152a430",
+    "builds/cft/161.0.8219.4/linux-arm64/chrome-headless-shell-linux-arm64.zip": "92677b97e77ff53aea4b4711b03521179adb880d199b90ba0b838e17273ec5e9",
+    "builds/ffmpeg/1013/ffmpeg-linux.zip": "ee986434d158f74fb5d9c5ff1092026ceedb63f324fe90b5be89460926b7b679",
+    "builds/ffmpeg/1013/ffmpeg-linux-arm64.zip": "457360e803a7d8d5f8f7f5ecf562b2d338f6b4f7f86339d0c31938a451e8878b"
+  }
+}

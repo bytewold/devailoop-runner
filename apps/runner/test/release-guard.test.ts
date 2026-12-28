@@ -186,3 +186,38 @@ describe.skipIf(!existsSync(imagesFile))('the guard script, run as a tag or by-h
     expect(run('workflow_dispatch', 'refs/heads/main', mainSha).status).toBe(0);
   });
 });
+
+// Least privilege: the token a job holds can push packages or mint an OIDC token only where the job says so.
+describe.skipIf(!existsSync(imagesFile))('images.yml grants permissions per job', () => {
+  const workflow = load(imagesFile) as {
+    permissions?: Record<string, string>;
+    jobs: Record<string, { permissions?: Record<string, string> }>;
+  };
+  const jobs = workflow.jobs;
+
+  it('grants only contents: read to the whole workflow', () => {
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+  });
+
+  it.each([
+    ['server-image', { contents: 'read', packages: 'write', actions: 'read' }],
+    ['server', { contents: 'read', packages: 'write', 'id-token': 'write' }],
+    ['runner', { contents: 'read', packages: 'write', 'id-token': 'write' }],
+    ['screenshot', { contents: 'read', packages: 'write', 'id-token': 'write' }],
+    ['licensing', { contents: 'read', 'id-token': 'write' }],
+    ['cleanup', { contents: 'read', packages: 'write' }],
+  ])('gives %s what it pushes, signs or reads, and no more', (name, expected) => {
+    expect(jobs[name]?.permissions).toEqual(expected);
+  });
+
+  it('lets the guard read the code and the runs of ci and parity, for its gate', () => {
+    expect(jobs['guard']?.permissions).toEqual({ contents: 'read', actions: 'read' });
+  });
+
+  it.each(['parity', 'container-runtime', 'server-prebuilt', 'sign-worker', 'sigstore-root', 'distribution'])(
+    'lets %s only read the code',
+    (name) => {
+      expect(jobs[name]?.permissions).toEqual({ contents: 'read' });
+    },
+  );
+});

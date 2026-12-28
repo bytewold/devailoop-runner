@@ -208,7 +208,7 @@ describe.skipIf(!enabled)(`the container runtime under the real srt sandbox (${m
     await removeLeftoverContainers(realDocker, owner);
     await removeLeftoverEgressNetworks(realDocker, owner);
     await removeLeftoverRuntimeVolumes(realDocker, owner);
-    await realDocker.exec(['volume', 'rm', '--force', cacheVolumeName(owner, 'SHOP')]);
+    await realDocker.exec(['volume', 'rm', '--force', cacheVolumeName(owner, 'SHOP-1')]);
     await realDocker.exec(['volume', 'rm', '--force', dataVolume]);
     await realDocker.exec(['image', 'rm', '--force', testImage]);
   }, 120_000);

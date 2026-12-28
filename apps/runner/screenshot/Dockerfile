@@ -19,10 +19,15 @@ WORKDIR /app
 # playwright-core comes from screenshot/package.json and its lockfile (npm ci), so that Dependabot proposes its updates.
 # The Chromium download is retried with waits (screenshot/retry.mjs, mounted, not in the image): playwright-core retries
 # a reset connection 5 times in a row without any wait, so a short outage of its CDN failed the release (DAIL-2392).
+# The zip is checked against a pinned sha256 (screenshot/chromium.mjs, chromium-pins.json; both mounted, not in the image),
+# because playwright-core checks only its size: chromium.mjs serves it to the installer on 127.0.0.1 only when it matches,
+# and a mismatch fails the build with no retry (DAIL-2423). A playwright-core bump needs new pins (the "Licences" workflow).
 COPY screenshot/package.json screenshot/package-lock.json /app/
 RUN --mount=type=bind,source=screenshot/retry.mjs,target=/retry.mjs \
+    --mount=type=bind,source=screenshot/chromium.mjs,target=/chromium.mjs \
+    --mount=type=bind,source=screenshot/chromium-pins.json,target=/chromium-pins.json \
     npm ci --no-audit --no-fund \
- && node /retry.mjs npx playwright-core install --with-deps --only-shell chromium \
+ && node /chromium.mjs serve /chromium-pins.json -- node /retry.mjs npx playwright-core install --with-deps --only-shell chromium \
  && rm -rf /var/lib/apt/lists/* /root/.npm
 COPY --chmod=644 screenshot/shoot.mjs /app/shoot.mjs
 # The notices of what is not an npm package: Node.js, the Debian packages (with those `--with-deps` added), playwright-core and
