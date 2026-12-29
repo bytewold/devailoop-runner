@@ -6,8 +6,9 @@
 # Every validation holds for the requests the policy does not concern too (it starts with `!variables.x ||`), so each
 # can be read alone.
 variables:
+  # A request without a subresource has no `subResource` key at all, and reading it then is an error, which refuses the pod.
   - name: isPod
-    expression: "request.resource.resource == 'pods' && request.subResource == ''"
+    expression: "request.resource.resource == 'pods' && (!has(request.subResource) || request.subResource == '')"
   - name: isPodCreate
     expression: "variables.isPod && request.operation == 'CREATE'"
   - name: isSecret

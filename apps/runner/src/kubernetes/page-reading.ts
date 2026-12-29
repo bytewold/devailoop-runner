@@ -20,7 +20,7 @@ const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
 
 export interface KubernetesPageReadingDeps {
   api: Pick<KubeApi, 'createPod' | 'deletePod' | 'createSecret' | 'deleteSecret' | 'logs' | 'podStatus'>;
-  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode'>;
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'workerNode' | 'networkWait'>;
   log: (line: string) => void;
   instance: () => string | undefined;
   /** The runner's own image, which the proxy and the self-test run in; null when it is not known. */

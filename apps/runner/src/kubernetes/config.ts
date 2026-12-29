@@ -27,6 +27,16 @@ const NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace'
 /** The name of a Kubernetes object: lowercase letters, digits, `-` and `.`. */
 const OBJECT_NAME = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
 
+/** The cloud metadata service, which no pod may reach. */
+export const METADATA_TARGET = '169.254.169.254:80';
+
+/** The Kubernetes API's address as `host:port`, as the cluster gives it to the runner's pod. */
+export function apiServerTarget(env: Record<string, string | undefined>): string | undefined {
+  const host = env.KUBERNETES_SERVICE_HOST?.trim();
+  if (!host) return undefined;
+  return `${host.includes(':') ? `[${host}]` : host}:${env.KUBERNETES_SERVICE_PORT?.trim() || 443}`;
+}
+
 /** Reads the Kubernetes settings from the runner's environment, or says which variable is wrong or missing. */
 export function kubernetesConfig(
   env: Record<string, string | undefined>,
@@ -98,6 +108,14 @@ export function kubernetesConfig(
   const runnerService = value('DEVAILOOP_RUNNER_SERVICE');
   if (runnerService !== undefined && !/^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]+$/.test(runnerService))
     return { problem: `DEVAILOOP_RUNNER_SERVICE is "${runnerService}". It must be host:port of the runner's Service.` };
+  // What a pod waits to be cut off from before it runs anything. Not the runner or BuildKit: their own ingress policies refuse a
+  // pod that is not yet under any policy, so they would look closed too soon. The API has none, and always answers.
+  const apiTarget = apiServerTarget(env);
+  const waitImage = value('DEVAILOOP_EGRESS_PROXY_IMAGE') ?? value('DEVAILOOP_RUNNER_IMAGE');
+  const networkWait =
+    networkPolicy === 'on' && apiTarget && waitImage
+      ? { image: waitImage, targets: [apiTarget, METADATA_TARGET] }
+      : undefined;
   return {
     config: {
       pods: {
@@ -110,6 +128,7 @@ export function kubernetesConfig(
         ...(podName && podUid ? { ownerPod: { name: podName, uid: podUid } } : {}),
         seccompProfile: value('DEVAILOOP_AGENT_SECCOMP_PROFILE') ?? DEFAULT_SECCOMP_PROFILE,
         limits,
+        ...(networkWait ? { networkWait } : {}),
       },
       registry: {
         host: registryHost,

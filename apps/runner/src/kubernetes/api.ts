@@ -75,6 +75,26 @@ export interface KubeApi {
 
 const notFound = (error: unknown) => (error as { code?: number }).code === 404;
 
+/** The API server's own message in the answer that refused a request; empty when it sent none. */
+function refusalMessage(body: unknown): string {
+  const text = typeof body === 'string' ? body : '';
+  try {
+    const parsed = (typeof body === 'string' ? JSON.parse(body) : body) as { message?: string } | null;
+    return parsed?.message || text;
+  } catch {
+    // Not JSON: the text itself is the message.
+    return text;
+  }
+}
+
+/** Why a call to the API failed, in one line: its refusal, or what kept it from being reached. */
+export function apiFailure(error: unknown): string {
+  const { code, body, message, cause } = error as { code?: unknown; body?: unknown; message?: string; cause?: unknown };
+  const oneLine = (text: string) => text.trim().replace(/\s*\n\s*/g, ' ');
+  if (typeof code === 'number') return oneLine(`the Kubernetes API answered ${code}: ${refusalMessage(body)}`);
+  return oneLine(`${message ?? String(error)}${cause instanceof Error ? `: ${cause.message}` : ''}`);
+}
+
 function statusOf(pod: V1Pod): PodStatus {
   const container: V1ContainerStatus | undefined = pod.status?.containerStatuses?.find(
     (status) => status.name === CONTAINER_NAME,
@@ -207,14 +227,7 @@ export function createKubeApi(namespace: string, config: KubeConfig = defaultCon
       } catch (error) {
         const { code, body: raw } = error as { code?: number; body?: unknown };
         if (code !== 403 && code !== 422) throw error;
-        let message = typeof raw === 'string' ? raw : '';
-        try {
-          const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as { message?: string } | null;
-          if (parsed?.message) message = parsed.message;
-        } catch {
-          // Not JSON: the text itself is the message.
-        }
-        return { accepted: false, message: message || (error as Error).message };
+        return { accepted: false, message: refusalMessage(raw) || (error as Error).message };
       }
     },
     async attach(pod, io, onClose) {

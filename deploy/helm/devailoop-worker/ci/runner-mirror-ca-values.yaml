@@ -1,0 +1,45 @@
+# The runner with a company's certificate authority for the mirrors (runner.mirrorCa), for the helm workflow to render.
+# The certificate is made up: its key was thrown away when it was made.
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  anthropicApiKey: sk-ant-example
+runner:
+  enabled: true
+  image:
+    tag: "0.8.0"
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  registry:
+    host: registry.example.com
+    username: ci
+    password: secret
+    pullSecret: registry-pull
+  resourceQuota:
+    enabled: true
+  mirrorCa: |
+    -----BEGIN CERTIFICATE-----
+    MIIDQzCCAiugAwIBAgIUP5SkO/8CROioOsoX+r0J93WB6sMwDQYJKoZIhvcNAQEL
+    BQAwMTEvMC0GA1UEAwwmRXhhbXBsZSBjb21wYW55IHJvb3QgKGNoYXJ0IHRlc3Qg
+    b25seSkwHhcNMjYxMjI5MDYwMDU2WhcNMzYxMjI2MDYwMDU2WjAxMS8wLQYDVQQD
+    DCZFeGFtcGxlIGNvbXBhbnkgcm9vdCAoY2hhcnQgdGVzdCBvbmx5KTCCASIwDQYJ
+    KoZIhvcNAQEBBQADggEPADCCAQoCggEBAKqUKqYQnbxKZCRvlQRfokWqt5SHV4WG
+    SlRJU4DPO+55jtcPEyenRO3gl6BlA8yX84CdufqT5pgiuvNeJAKQPc9hu0AWxBHf
+    8YwiDx3hZvPkVoTnusNGhlFDLa9jRN2+k/oJLKxY+C7jiLrtdgcucqpWJQV3Ztv4
+    8k1db7ROVL2Fmkr3Y93IxvCBHgCmeVEYshuB9NLJpAXAAiK2BAzLPSsmBfmq/DFr
+    Oz9oJ7kw8j7k2kb1IZIsBekW374nDV29p9yHdvwWNdByMscgWBku5P5lahr3QMav
+    OwFcwBbUPS7sZvc2K/VlhDinGwxnuOBSol770ukVrKnpvYXkFvQv0wcCAwEAAaNT
+    MFEwHQYDVR0OBBYEFDTR3NtaFVdbR9Sn7A9vWIdI48FzMB8GA1UdIwQYMBaAFDTR
+    3NtaFVdbR9Sn7A9vWIdI48FzMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL
+    BQADggEBAGGw0YEQ2zxgWfH8aLIASP4z0Y33Wak0sY/UAYwM1OwuYbtLPbih4Jo2
+    lCewTrHCL2zTrP2e5cVYr/4kqmpfCwmFHu4SH4vN8zxV81yZSrhhXEBlgXaFmnCA
+    ebbAyf8avuhh5D43uMUtpc979GjfXmgW825Rb96kO5nPpFl1RLiHh/7yqoNYdo9O
+    /kcN+fKaPuO+jHMEAz5jcdmgURkhPxuoryIkRGHGa/qRNVyX1L0BomAXXWnyz2Np
+    TaiJ1LgkArBKLaxsZfEWHlMKsoT4P+Q4dk3moqNvXdj7WGkOEThv7D/W0c/Zrosg
+    +xqjwvlQt7LcV9VsPD+CP+IHkIXiTDw=
+    -----END CERTIFICATE-----
+  extraEnv:
+    - name: DEVAILOOP_NODE_IMAGE_MIRROR
+      value: registry.example.com/library/node

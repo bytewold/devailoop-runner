@@ -15,6 +15,8 @@ import {
   dockerVersionProblem,
   localLlmCheckArgs,
   localLlmCheckProblem,
+  urlCheckArgs,
+  urlCheckProblem,
   commandSandboxSettings,
   sandboxCheckArgs,
   sandboxCheckSettings,
@@ -440,6 +442,7 @@ describe('what a container may take from the host', () => {
       seccomp: 'unconfined' as const,
       apparmor: 'unconfined',
       buildkitImage: 'x/y:1',
+      npmRegistry: 'https://registry.npmjs.org',
       buildMemory: '16g',
     };
     for (const [kind, args] of Object.entries(runs(limits))) {
@@ -467,6 +470,7 @@ describe('what a container may take from the host', () => {
         seccomp: 'devailoop',
         apparmor: 'unconfined',
         buildkitImage: DEFAULT_BUILDKIT_IMAGE,
+        npmRegistry: 'https://registry.npmjs.org',
       },
     });
     expect(
@@ -477,6 +481,7 @@ describe('what a container may take from the host', () => {
         DEVAILOOP_AGENT_SECCOMP: 'unconfined',
         DEVAILOOP_AGENT_APPARMOR: 'docker-default',
         DEVAILOOP_BUILDKIT_IMAGE: 'registry.example/buildkit:1',
+        DEVAILOOP_NPM_REGISTRY: ' https://npm.example.com/repository/npm/ ',
       }),
     ).toEqual({
       settings: {
@@ -488,6 +493,7 @@ describe('what a container may take from the host', () => {
         seccomp: 'unconfined',
         apparmor: 'docker-default',
         buildkitImage: 'registry.example/buildkit:1',
+        npmRegistry: 'https://npm.example.com/repository/npm',
       },
     });
     // Unset and empty (what compose passes when it is not set) both leave the defaults: 3g, and 8g for the builder.
@@ -511,6 +517,13 @@ describe('what a container may take from the host', () => {
     expect(agentContainerSettings({ DEVAILOOP_BUILDKIT_IMAGE: '--privileged x' })).toEqual({
       problem: expect.stringContaining('DEVAILOOP_BUILDKIT_IMAGE'),
     });
+    expect(agentContainerSettings({ DEVAILOOP_NPM_REGISTRY: 'http://npm.example.com' })).toEqual({
+      problem: expect.stringContaining('DEVAILOOP_NPM_REGISTRY'),
+    });
+    // A refused address may hold a password, which the runner's log must not repeat.
+    expect(
+      JSON.stringify(agentContainerSettings({ DEVAILOOP_NPM_REGISTRY: 'https://u:hunter2@npm.example.com' })),
+    ).not.toContain('hunter2');
   });
 });
 
@@ -744,5 +757,30 @@ describe('the Agent user is given by number', () => {
   it('has the sandbox check assert the uid and a closed core_pattern', () => {
     expect(SANDBOX_CHECK_SCRIPT).toContain('"$(id -u)" = 1001');
     expect(SANDBOX_CHECK_SCRIPT).toContain('/proc/sys/kernel/core_pattern');
+  });
+});
+
+describe('the test of a URL', () => {
+  const check = { url: 'https://example.org/path', allowedDomains: ['example.org'] };
+
+  it('runs under srt with the allowlist, in a container with no data volume, the URL as an argument', () => {
+    const args = urlCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v', ...check });
+    expect(args).not.toContain('--mount');
+    expect(args).not.toContain('--volume');
+    expect(args.filter((arg) => arg === '--env')).toHaveLength(1);
+    expect(args.join(' ')).toContain('--user 1001:1001');
+    expect(args.at(-1)).toBe(check.url);
+    expect(JSON.parse(args.at(-2)!)).toEqual({
+      network: { allowedDomains: ['example.org'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    });
+    expect(args[args.indexOf('-c') + 1]).not.toContain('example.org');
+  });
+
+  it('is refused for a URL or a list that is not plain', () => {
+    expect(urlCheckProblem(check)).toBeNull();
+    expect(urlCheckProblem({ ...check, url: 'file:///etc/passwd' })).toMatch(/http or https/);
+    expect(urlCheckProblem({ ...check, allowedDomains: ['a b'] })).toMatch(/allowed domains/);
+    expect(urlCheckProblem({ ...check, allowedDomains: 'example.org' })).toMatch(/allowed domains/);
   });
 });

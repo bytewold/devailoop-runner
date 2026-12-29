@@ -9,7 +9,9 @@ import {
   homeDenyWrite,
   claudeConfigOf,
   projectDirOf,
+  URL_CHECK_SCRIPT,
 } from '@devailoop/runner-shared';
+import { DEFAULT_NPM_REGISTRY, mirrorSettings, type BaseSources } from './mirrors';
 import { type EngineProfile, profileOf } from './engines';
 import {
   CHAT_DIR,
@@ -18,9 +20,10 @@ import {
   commandListsProblem,
   cwdProblem,
   localLlmCheckProblem,
+  urlCheckProblem,
 } from './request-checks';
 
-export { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem };
+export { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem, urlCheckProblem };
 import { CONTAINER_RUNTIME_SOCKET_DIR, OLLAMA_PS_MARKER, containerRuntimeSandboxNetwork } from './protocol';
 
 /** Every container the runner starts carries this label, so leftovers can be found and removed. */
@@ -53,7 +56,7 @@ export const SANDBOX_TMPDIR = '/var/lib/devailoop-sandbox';
  * runner's own environment when it starts (see `agentContainerSettings`), never by a request, so
  * the worker cannot widen it.
  */
-export interface AgentContainerSettings {
+export interface AgentContainerSettings extends BaseSources {
   /** Memory, and with it swap, in Docker's size format (`3g`). A process that passes it is killed. */
   memory: string;
   /** The same for the Environment builder: 8g, unless `DEVAILOOP_AGENT_MEMORY` is set, which it then follows. */
@@ -91,6 +94,7 @@ export const DEFAULT_CONTAINER_SETTINGS: AgentContainerSettings = {
   seccomp: 'devailoop',
   apparmor: 'unconfined',
   buildkitImage: DEFAULT_BUILDKIT_IMAGE,
+  npmRegistry: DEFAULT_NPM_REGISTRY,
 };
 
 /** The seccomp profile shipped with the runner: Docker's default plus the calls bubblewrap needs. */
@@ -151,6 +155,9 @@ export function agentContainerSettings(
       };
     settings.buildkitImage = buildkit;
   }
+  const mirrors = mirrorSettings(value);
+  if ('problem' in mirrors) return mirrors;
+  Object.assign(settings, mirrors.sources);
   return { settings };
 }
 
@@ -427,6 +434,10 @@ function srtSettings(
 /** The settings of the sandbox check's command: the same shape as a session's, with no network and no paths. */
 export const sandboxCheckSettings = (): string => srtSettings([], { denyRead: [], allowWrite: [], denyWrite: [] });
 
+/** The settings of the test of a URL: a command's network rules, and no path it may write. */
+export const urlCheckSettings = (allowedDomains: string[]): string =>
+  srtSettings(allowedDomains, { denyRead: [], allowWrite: [], denyWrite: [] });
+
 /**
  * The `docker run` for a Project's command (its Test command, or a git command): `srt` runs the script in the
  * Project's image with a session's mounts and sandbox settings, and no variable of the worker's,
@@ -574,11 +585,17 @@ export const BASE_CONTEXT_NAME = 'devailoop-agent-base';
 
 /**
  * The `docker buildx build` for a Project's Environment, run in the runner's own builder (see
- * builder.ts) so its container's limits apply. The Dockerfile comes on stdin and there is no
- * build context, so it cannot read a file of the host's; nothing it says can add a secret, a
- * mount of the host's or a privilege, because none is offered here. `--load` puts the image in
- * Docker's image store, where sessions find it. The builder's container cannot see Docker's
- * images, so devailoop-agent-base is given as a named context from an OCI layout (`base`).
+ * builder.ts) so its container's limits apply. The Dockerfile comes on stdin and the build
+ * context is an empty directory (`contextDir`), so it cannot read a file of the host's; nothing it
+ * says can add a secret, a mount of the host's or a privilege, because none is offered here.
+ * `--load` puts the image in Docker's image store, where sessions find it. The builder's container
+ * cannot see Docker's images, so devailoop-agent-base is given as a named context from an OCI
+ * layout (`base`).
+ *
+ * The context must not be `-`, however much shorter that is: buildx then reads stdin that begins
+ * like a tar header as an archive, and builds the Dockerfile inside it, which nothing has checked
+ * (environmentProblem read the outer text). Such a header can be plain text. With `--file -`,
+ * stdin is always the Dockerfile itself.
  */
 export function buildImageArgs(input: {
   builder: string;
@@ -587,6 +604,7 @@ export function buildImageArgs(input: {
   projectId: number;
   owner: string;
   instance?: string;
+  contextDir: string;
 }): string[] {
   return [
     'buildx',
@@ -604,7 +622,9 @@ export function buildImageArgs(input: {
     ...instanceLabel(input.instance),
     '--tag',
     input.tag,
+    '--file',
     '-',
+    input.contextDir,
   ];
 }
 
@@ -672,6 +692,33 @@ export function localLlmCheckArgs(input: {
     'sh',
     url,
     body,
+  ];
+}
+
+/** The `docker run` that requests a URL as a session's command would: its network, the Agent's image and `srt`, and nothing of the data volume. */
+export function urlCheckArgs(input: {
+  limits?: AgentContainerSettings;
+  name: string;
+  image: string;
+  owner: string;
+  instance?: string;
+  url: string;
+  allowedDomains: string[];
+}): string[] {
+  return [
+    'run',
+    '--rm',
+    '--name',
+    input.name,
+    ...fixedOptions(input.owner, input.instance, input.limits),
+    '--entrypoint',
+    'sh',
+    input.image,
+    '-c',
+    URL_CHECK_SCRIPT,
+    'sh',
+    urlCheckSettings(input.allowedDomains),
+    input.url,
   ];
 }
 

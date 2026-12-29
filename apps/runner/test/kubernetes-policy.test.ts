@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { evaluate } from '@marcbachmann/cel-js';
 import type { V1Pod, V1Secret } from '@kubernetes/client-node';
 import { parse } from 'yaml';
 import { describe, expect, it } from 'vitest';
@@ -12,6 +11,7 @@ import {
   engineContainerPod,
   envSecret,
   localLlmCheckPod,
+  urlCheckPod,
   bridgeParts,
   runtimePod,
   sandboxCheckPod,
@@ -19,12 +19,7 @@ import {
   screenshotPod,
   sessionPod,
 } from '../src/kubernetes/pod-spec';
-
-const chart = join(__dirname, '../../../deploy/helm/devailoop-worker');
-const rules = parse(readFileSync(join(chart, 'files/runner-policy.yaml'), 'utf8')) as {
-  variables: { name: string; expression: string }[];
-  validations: { expression: string; message: string }[];
-};
+import { type Admission, chart, refusalsOf } from './admission';
 
 /** What templates/runner-policy.yaml adds to the rules of the file: the values of the release. */
 const release = { claim: 'data-w-0', pullSecret: 'registry-pull', sessionAccount: 'w-runner-session' };
@@ -44,35 +39,7 @@ const settings: PodSettings = {
 type Json = Record<string, unknown>;
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-interface Admission {
-  operation: 'CREATE' | 'UPDATE' | 'DELETE' | 'CONNECT';
-  resource: 'pods' | 'secrets';
-  subResource?: string;
-  name: string;
-  object?: unknown;
-  user?: string;
-}
-
-/** The messages of the validations the request fails, as the policy's binding (Deny) would give them; empty when it is admitted. */
-function refusals(admission: Admission): string[] {
-  const context: Json = {
-    object: admission.object ?? null,
-    oldObject: null,
-    request: {
-      operation: admission.operation,
-      name: admission.name,
-      resource: { resource: admission.resource },
-      subResource: admission.subResource ?? '',
-      userInfo: { username: admission.user ?? RUNNER },
-    },
-  };
-  const variables: Json = { ...release };
-  for (const variable of rules.variables)
-    variables[variable.name] = evaluate(variable.expression, { ...context, variables });
-  return rules.validations
-    .filter((validation) => evaluate(validation.expression, { ...context, variables }) !== true)
-    .map((validation) => validation.message);
-}
+const refusals = (admission: Admission) => refusalsOf({ ...release, runner: RUNNER }, admission);
 
 const create = (pod: V1Pod) =>
   refusals({ operation: 'CREATE', resource: 'pods', name: pod.metadata!.name!, object: plain(pod) });
@@ -111,8 +78,17 @@ const session = sessionPod(settings, {
   hasEnv: true,
 });
 
-const everyPod: Record<string, V1Pod> = {
-  'a session': session,
+/** Every kind of pod the runner makes, with its settings. */
+const podsOf = (settings: PodSettings): Record<string, V1Pod> => ({
+  'a session': sessionPod(settings, {
+    name: 'devailoop-session-0123456789ab',
+    project: 'SHOP',
+    image,
+    instance: 'inst',
+    cwd,
+    args: ['-p'],
+    hasEnv: true,
+  }),
   'a session with a container runtime': sessionPod(settings, {
     name: 'devailoop-session-0123456789ab',
     project: 'SHOP',
@@ -175,6 +151,12 @@ const everyPod: Record<string, V1Pod> = {
     port: 11434,
     model: 'm',
   }),
+  'the test of a URL': urlCheckPod(settings, {
+    name: 'devailoop-check-0123456789ab',
+    image,
+    url: 'https://registry.npmjs.org/',
+    allowedDomains: ['registry.npmjs.org'],
+  }),
   'a screenshot pod': screenshotPod(settings, { name: 'devailoop-screenshot-0123456789ab', image }),
   'an egress proxy': egressPod(settings, {
     name: 'devailoop-proxy-0123456789ab',
@@ -203,6 +185,12 @@ const everyPod: Record<string, V1Pod> = {
     env: { DEVAILOOP_EGRESS_FORBIDDEN: 'runner:7070' },
   }),
   'the egress probe': egressPod(settings, { name: 'devailoop-probe-0123456789ab', image, role: 'probe', env: {} }),
+});
+const everyPod = podsOf(settings);
+
+const networkWait = {
+  image: 'registry.example.com/devailoop-runner:1',
+  targets: ['10.96.0.1:443', '169.254.169.254:80'],
 };
 
 describe('the admission policy of the runner (deploy/helm/devailoop-worker/files/runner-policy.yaml)', () => {
@@ -211,6 +199,33 @@ describe('the admission policy of the runner (deploy/helm/devailoop-worker/files
       it(what, () => {
         expect(create(pod)).toEqual([]);
       });
+
+    // A network plugin may apply a pod's policy only after its program has started (kind's does), so none may start before it.
+    for (const [what, pod] of Object.entries(podsOf({ ...settings, networkWait })))
+      it(`${what}, waiting for its NetworkPolicy before anything else runs`, () => {
+        const [first, ...rest] = pod.spec!.initContainers!;
+        expect(first).toMatchObject({
+          name: 'network-wait',
+          image: networkWait.image,
+          command: ['node', '/app/dist/network-wait.js'],
+          env: [{ name: 'DEVAILOOP_WAIT_CLOSED', value: '10.96.0.1:443,169.254.169.254:80' }],
+        });
+        expect(first).not.toHaveProperty('volumeMounts');
+        expect(first).not.toHaveProperty('restartPolicy');
+        expect(rest).toEqual(everyPod[what]!.spec!.initContainers ?? []);
+        expect(create(pod)).toEqual([]);
+      });
+
+    it('a create request with no subResource key, as the API server sends it, and one with an empty key', () => {
+      const request = {
+        operation: 'CREATE' as const,
+        resource: 'pods' as const,
+        name: session.metadata!.name!,
+        object: plain(session),
+      };
+      expect(refusals(request)).toEqual([]);
+      expect(refusals({ ...request, subResource: '' })).toEqual([]);
+    });
 
     it('the probe pod is refused by the volume rule alone, and is the sandbox check pod otherwise', () => {
       const name = 'devailoop-check-0123456789ab';

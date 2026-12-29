@@ -15,20 +15,24 @@ import {
   RECIPE_LABEL,
   SDK_VERSION_LABEL,
   agentBaseDockerfile,
+  mirrorReport,
   agentBaseRecipe,
   type EnsureBaseImageInput,
 } from './agent-base';
+import { PUBLIC_SOURCES, registryTrust, withCaFolder, type BaseSources, type RegistryTrust } from './mirrors';
 import type { BuildContext } from './backend';
 import { BASE_CONTEXT_NAME, ENVIRONMENT_LABEL, INSTANCE_LABEL, OWNER_LABEL } from './docker-args';
 import { createImageRecord, type ImageRecord } from './image-record';
 import type { BuildImageReply, EnsureBaseImageReply, PruneImagesReply, SandboxCheckReply } from './protocol';
-import type { Manifest, RegistryClient } from './registry';
+import { type Manifest, type RegistryClient, registryFailure } from './registry';
 import { SCREENSHOT_REPOSITORY, screenshotCopyTag, splitScreenshotImage } from './screenshot';
 
 /** The tag devailoop-agent-base is used by: the image the runner's last good build of it made. */
 export const CURRENT_BASE_TAG = 'current';
 
 const isCandidateTag = (tag: string) => tag.startsWith('candidate-');
+/** How long removing leftover candidates may take: the runner does not listen until it ends. */
+const LEFTOVER_TIME_LIMIT_MS = 30_000;
 const ENVIRONMENT_REPOSITORY = /^devailoop-env-([1-9][0-9]*)$/;
 /** The label of the registry copy of the screenshot image: the digest at ghcr.io that was verified and copied. */
 export const SCREENSHOT_SOURCE_LABEL = 'devailoop.screenshot.source';
@@ -148,7 +152,10 @@ export interface KubernetesImagesOptions {
   /** What the builder pod may take, only to say so when a build runs out of it. */
   memoryLimit: string;
   buildTimeLimitMs?: number;
+  leftoverTimeLimitMs?: number;
   agentBaseDir?: string;
+  /** The mirrors the agent-base build downloads from; the public sources when not given. */
+  sources?: BaseSources;
   /**
    * Runs `buildctl` with `env` as its environment; its credentials (DOCKER_CONFIG) are the runner's, never a session pod's.
    * `env.DOCKER_CONFIG` is a private, writable copy of the runner's.
@@ -165,6 +172,8 @@ export interface KubernetesImagesOptions {
   /** The digests the runner built or verified; sessions run only these. In memory only when absent. */
   record?: ImageRecord;
   log?: (line: string) => void;
+  /** For what an operator should look at; `log` when absent. */
+  warn?: (line: string) => void;
 }
 
 /** The parts of a ContainerBackend that deal with images, for a backend that builds with BuildKit and keeps them in a registry. */
@@ -180,7 +189,10 @@ export interface KubernetesImages {
   /** The digest of the agent-base in use, or null. */
   baseImageId(): Promise<string | null>;
   pruneEnvironmentImages(keep: Record<string, string[]>): Promise<PruneImagesReply>;
-  /** Tags of builds that a stopped runner left; only when no build can be under way. */
+  /**
+   * Tags of builds that a stopped runner left; only when no build can be under way. It is housekeeping: a registry that
+   * fails, or takes too long, is warned about, and what is left stays for a later start.
+   */
   removeLeftoverCandidates(): Promise<number>;
   /** The instances other than `instance` that have images under this registry path (by their instance label). */
   otherInstances(instance: string): Promise<string[]>;
@@ -199,6 +211,7 @@ export interface KubernetesImages {
 export function createKubernetesImages(options: KubernetesImagesOptions): KubernetesImages {
   const { registry } = options;
   const log = options.log ?? (() => {});
+  const warn = options.warn ?? log;
   const record = options.record ?? createImageRecord();
   /** The image is the runner's: made by its owner, as the image's labels say (an image with no owner label is not). */
   const isOwn = (labels: Record<string, string>) => labels[OWNER_LABEL] === options.owner;
@@ -288,11 +301,18 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     return dir;
   }
 
-  /** Runs one build with `buildctl`, streaming its log; killed on the time limit or when the worker goes away. */
-  async function runBuild(args: string[], { say, signal }: BuildContext) {
+  /**
+   * Runs one build with `buildctl`, streaming its log; killed on the time limit or when the worker goes away. `trust`
+   * is the authority buildctl needs to fetch the tokens of the registry the node image comes from.
+   */
+  async function runBuild(args: string[], { say, signal }: BuildContext, trust: RegistryTrust | null) {
     const configDir = await privateDockerConfig(say);
     try {
-      return await runBuildIn(args, { say, signal }, { ...process.env, DOCKER_CONFIG: configDir });
+      return await withCaFolder(
+        trust,
+        (caEnv) => runBuildIn(args, { say, signal }, { ...process.env, DOCKER_CONFIG: configDir, ...caEnv }),
+        process.env.SSL_CERT_DIR,
+      );
     } finally {
       await rm(configDir, { recursive: true, force: true });
     }
@@ -356,6 +376,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     labels: Record<string, string>,
     base: string | undefined,
     context: BuildContext,
+    trust: RegistryTrust | null = null,
   ): Promise<{ manifest: Manifest; candidate: string } | BuildImageReply | null> {
     const refused = await claimBuildKit(owner, context.say);
     if (refused) return { built: false, reason: refused };
@@ -382,6 +403,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
           metadataFile,
         }),
         context,
+        trust,
       );
       if (built.gone) return null;
       if (built.code !== 0) return failure(built, context.say);
@@ -423,8 +445,8 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     return `The image built, but the Agent's sandbox cannot work in it. ${check.reason}`;
   }
 
-  async function ownLabels(repository: string, manifest: Manifest) {
-    return registry.labels(repository, manifest).catch(() => ({}) as Record<string, string>);
+  async function ownLabels(repository: string, manifest: Manifest, signal?: AbortSignal) {
+    return registry.labels(repository, manifest, signal).catch(() => ({}) as Record<string, string>);
   }
 
   // The copies of the screenshot image under way, by tag. They belong to the runner, not to the request that began one.
@@ -546,7 +568,8 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       exclusive(async () => {
         const { say, signal } = context;
         const dir = options.agentBaseDir ?? AGENT_BASE_CONTEXT;
-        const dockerfile = agentBaseDockerfile(input);
+        const sources = options.sources ?? PUBLIC_SOURCES;
+        const dockerfile = agentBaseDockerfile(input, sources);
         const recipe = agentBaseRecipe(dockerfile, dir);
         if (signal.aborted) return null;
         // Read now, every time: the image may have been removed or replaced since the last request.
@@ -558,6 +581,7 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
         }
 
         say(`Building ${AGENT_BASE_IMAGE} with Claude Code ${input.sdkVersion}...\n`);
+        const failed = (reason: string) => ({ built: false, reason: `${reason}${mirrorReport(sources)}` }) as const;
         const made = await build(
           'agent-base',
           dockerfile,
@@ -566,11 +590,12 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
           { [SDK_VERSION_LABEL]: input.sdkVersion, [RECIPE_LABEL]: recipe },
           undefined,
           context,
+          registryTrust(sources),
         );
         if (made === null) return null;
-        if (!('manifest' in made)) return made.built ? { built: false, reason: 'no image was made' } : made;
+        if (!('manifest' in made)) return failed(made.built ? 'no image was made' : made.reason);
         const problem = await sandboxProblem(AGENT_BASE_IMAGE, made.manifest, say);
-        if (problem) return { built: false, reason: problem };
+        if (problem) return failed(problem);
         await registry.tag(baseRepository, `recipe-${recipe.slice(0, 12)}`, made.manifest);
         await registry.tag(baseRepository, CURRENT_BASE_TAG, made.manifest);
         record.set(baseRepository, CURRENT_BASE_TAG, made.manifest.digest);
@@ -707,24 +732,43 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     async removeLeftoverCandidates() {
       let removed = 0;
       const prefix = repositoryOf('');
-      for (const repository of (await registry.repositories()) ?? []) {
-        if (!repository.startsWith(prefix)) continue;
-        const name = repository.slice(prefix.length);
-        if (name !== AGENT_BASE_IMAGE && name !== SCREENSHOT_REPOSITORY && !ENVIRONMENT_REPOSITORY.test(name)) continue;
-        const tags = await registry.tags(repository);
-        const digests = new Map<string, string[]>();
-        for (const tag of tags) {
-          const manifest = await registry.manifest(repository, tag);
-          if (manifest) digests.set(manifest.digest, [...(digests.get(manifest.digest) ?? []), tag]);
+      // Aborting the requests, not only the wait: nothing may still be deleting once builds can start.
+      const limit = new AbortController();
+      const limitMs = options.leftoverTimeLimitMs ?? LEFTOVER_TIME_LIMIT_MS;
+      const timer = setTimeout(() => limit.abort(), limitMs);
+      const { signal } = limit;
+      try {
+        for (const repository of (await registry.repositories(signal)) ?? []) {
+          if (!repository.startsWith(prefix)) continue;
+          const name = repository.slice(prefix.length);
+          if (name !== AGENT_BASE_IMAGE && name !== SCREENSHOT_REPOSITORY && !ENVIRONMENT_REPOSITORY.test(name))
+            continue;
+          const tags = await registry.tags(repository, signal);
+          // Spares a manifest request for every tag, which counts against the time limit.
+          if (!tags.some(isCandidateTag)) continue;
+          const digests = new Map<string, string[]>();
+          for (const tag of tags) {
+            const manifest = await registry.manifest(repository, tag, signal);
+            if (manifest) digests.set(manifest.digest, [...(digests.get(manifest.digest) ?? []), tag]);
+          }
+          for (const [digest, named] of digests) {
+            // A digest a real tag names is that tag's image; deleting it would delete that too.
+            if (!named.every(isCandidateTag)) continue;
+            // Another owner's candidate may be a build under way in a registry path that is shared.
+            const manifest = await registry.manifest(repository, named[0]!, signal);
+            if (!manifest || !isOwn(await ownLabels(repository, manifest, signal))) continue;
+            if ((await registry.remove(repository, digest, signal)) === 'removed') removed++;
+          }
         }
-        for (const [digest, named] of digests) {
-          // A digest a real tag names is that tag's image; deleting it would delete that too.
-          if (!named.every(isCandidateTag)) continue;
-          // Another owner's candidate may be a build under way in a registry path that is shared.
-          const manifest = await registry.manifest(repository, named[0]!);
-          if (!manifest || !isOwn(await ownLabels(repository, manifest))) continue;
-          if ((await registry.remove(repository, digest)) === 'removed') removed++;
-        }
+        // `ownLabels` reads a request that was given up as an image with no labels.
+        signal.throwIfAborted();
+      } catch (error) {
+        const why = signal.aborted ? `it did not answer within ${limitMs / 1000} seconds` : registryFailure(error);
+        warn(
+          `leftover build images could not be removed from the registry ${options.host}: ${why}. The runner goes on; a later start removes them`,
+        );
+      } finally {
+        clearTimeout(timer);
       }
       return removed;
     },

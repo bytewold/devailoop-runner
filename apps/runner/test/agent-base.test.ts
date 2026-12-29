@@ -1,4 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { type AddressInfo, type Server, connect } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -8,6 +10,8 @@ import {
   agentBaseRecipe,
   ensureBaseImageProblem,
 } from '../src/agent-base';
+import { type BaseSources, DEFAULT_NPM_REGISTRY, npmRegistryAddress } from '../src/mirrors';
+import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import { ensureBaseImageInContainer } from '../src/client';
 import { baseBuilderName } from '../src/builder';
 import { removeLeftoverBaseCandidates } from '../src/images';
@@ -58,6 +62,40 @@ describe('the ensure-base-image request', () => {
   });
 });
 
+describe('the npm mirror address', () => {
+  it.each([
+    ['https://npm.example.com', 'https://npm.example.com'],
+    ['https://npm.example.com/', 'https://npm.example.com'],
+    ['https://proxy.corp:8443/repository/npm//', 'https://proxy.corp:8443/repository/npm'],
+    [
+      'https://pkgs.example.com/_packaging/feed@Local/npm/registry',
+      'https://pkgs.example.com/_packaging/feed@Local/npm/registry',
+    ],
+    ['https://[fd00::5]:4873/npm%2Dproxy', 'https://[fd00::5]:4873/npm%2Dproxy'],
+  ])('takes %s', (given, used) => {
+    expect(npmRegistryAddress(given)).toBe(used);
+  });
+
+  it.each([
+    'http://npm.example.com',
+    'npm.example.com',
+    'https://',
+    'https:///npm',
+    'https://user:secret@npm.example.com',
+    'https://npm.example.com/?token=secret',
+    'https://npm.example.com/#x',
+    'https://npm.example.com:99999',
+    "https://npm.example.com/';rm -rf /;'",
+    'https://npm.example.com/a b',
+    'https://npm.example.com/$HOME',
+    'https://npm.example.com/a\\',
+    'https://npm.example.com/\nRUN evil',
+    `https://npm.example.com/${'a'.repeat(300)}`,
+  ])('refuses %j', (given) => {
+    expect(npmRegistryAddress(given)).toBeNull();
+  });
+});
+
 describe('the generated agent-base Dockerfile', () => {
   const dockerfile = agentBaseDockerfile(VALID);
 
@@ -89,6 +127,25 @@ describe('the generated agent-base Dockerfile', () => {
     expect(dockerfile).toMatch(/USER agent\nCMD \["claude", "--version"\]\n$/);
   });
 
+  it('takes every npm package from a mirror when one is named, and checks it against the same integrity', () => {
+    const mirror = 'https://npm.example.com:8443/repository/npm';
+    const mirrored = agentBaseDockerfile(VALID, { npmRegistry: mirror });
+    expect(mirrored).not.toContain('registry.npmjs.org');
+    expect(mirrored).toContain(
+      `url='${mirror}/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.296.tgz'; integrity='${X64}'`,
+    );
+    expect(mirrored).toContain(`url='${mirror}/@anthropic-ai/claude-agent-sdk-linux-arm64/`);
+    expect(mirrored).toContain(
+      `npm ci --ignore-scripts --prefix /usr/local/lib/devailoop-tools --registry='${mirror}'`,
+    );
+    expect(mirrored).toContain('createHash("sha512")');
+  });
+
+  it('is the same without a mirror as with the public registry named, so no image is built again', () => {
+    expect(agentBaseDockerfile(VALID, { npmRegistry: DEFAULT_NPM_REGISTRY })).toBe(dockerfile);
+    expect(dockerfile).not.toContain('--registry');
+  });
+
   it('changes its recipe with the version, an integrity or the launcher, and not otherwise', () => {
     const recipe = agentBaseRecipe(dockerfile);
     expect(agentBaseRecipe(agentBaseDockerfile(VALID))).toBe(recipe);
@@ -111,16 +168,18 @@ type Answer = { code: number; stdout?: string; stderr?: string };
 function fakeDocker(
   input: { buildCode?: number; hangFirstBuild?: boolean; answer?: (args: string[]) => Answer | undefined } = {},
 ) {
-  const spawned: { args: string[]; child: ChildProcess }[] = [];
+  /** `ca` is what the build's SSL_CERT_DIR held as the build started. */
+  const spawned: { args: string[]; env: Record<string, string>; ca: string | null; child: ChildProcess }[] = [];
   const execs: string[][] = [];
   const docker: Docker = {
-    spawn(args) {
+    spawn(args, env) {
       const child = spawn(
         process.execPath,
         ['-e', builder(input.buildCode ?? 0, input.hangFirstBuild === true && spawned.length === 0)],
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
-      spawned.push({ args, child });
+      const dir = env.SSL_CERT_DIR;
+      spawned.push({ args, env, ca: dir ? readFileSync(join(dir, 'ca.pem'), 'utf8') : null, child });
       return child;
     },
     async exec(args) {
@@ -135,9 +194,15 @@ function fakeDocker(
 let server: Server | undefined;
 afterEach(() => server?.close());
 
-async function listen(docker: Docker, log: (line: string) => void = () => {}): Promise<string> {
+async function listen(
+  docker: Docker,
+  log: (line: string) => void = () => {},
+  npmRegistry: string = DEFAULT_NPM_REGISTRY,
+  mirrors: Partial<BaseSources> = {},
+): Promise<string> {
   server = createRunner({
     docker,
+    limits: { ...DEFAULT_CONTAINER_SETTINGS, npmRegistry, ...mirrors },
     image: 'devailoop-agent-base',
     dataVolume: 'devailoop_worker-data',
     log,
@@ -227,6 +292,33 @@ describe('the runner ensuring devailoop-agent-base', () => {
     expect(execs).toContainEqual(['image', 'rm', candidate]);
     // Never by force.
     expect(execs.flat()).not.toContain('--force');
+  });
+
+  it('builds from the npm mirror it was started with', async () => {
+    const mirror = 'https://npm.example.com/repository/npm';
+    const { docker, spawned } = fakeDocker({
+      answer: (args) => (isLabelRead(args) ? { code: 0, stdout: `${recipeNow()}\n` } : undefined),
+    });
+    // An image built from the public registry does not count: the recipe names where it comes from.
+    const reply = await ensureBaseImageInContainer(await listen(docker, undefined, mirror), VALID, () => {});
+    expect(reply).toMatchObject({ built: true, skipped: false });
+    expect(spawned[0]!.args).toContain(
+      `${RECIPE_LABEL}=${agentBaseRecipe(agentBaseDockerfile(VALID, { npmRegistry: mirror }))}`,
+    );
+  });
+
+  it('says where it fetched from when a build from mirrors fails', async () => {
+    const mirror = 'https://npm.example.com';
+    const { docker } = fakeDocker({
+      buildCode: 1,
+      answer: (args) => (isLabelRead(args) ? { code: 0, stdout: 'an-older-recipe\n' } : undefined),
+    });
+    const reply = await ensureBaseImageInContainer(await listen(docker, undefined, mirror), VALID, () => {});
+    expect(reply).toMatchObject({ built: false });
+    const reason = 'reason' in reply ? reply.reason : '';
+    expect(reason).toMatch(/^docker build failed \(exit code 1\)/);
+    expect(reason).toContain(`- npm packages: ${mirror} (DEVAILOOP_NPM_REGISTRY)`);
+    expect(reason).toContain('built before stays in use');
   });
 
   it('logs when the previous base cannot be removed', async () => {
@@ -343,5 +435,60 @@ describe('candidates left by a base build that was cut off', () => {
     const { docker, execs } = fakeDocker({ answer: () => ({ code: 1 }) });
     expect(await removeLeftoverBaseCandidates(docker, 'devailoop-agent-base')).toBe(0);
     expect(execs.some((a) => a[1] === 'rm')).toBe(false);
+  });
+});
+
+describe("the trust of a mirror's authority on Docker", () => {
+  const mirrors = {
+    nodeImageMirror: 'mirror.example.com:5000/library/node',
+    mirrorCa: { pem: 'the company root\n', certificates: [] },
+  };
+  /** A runner whose buildx knows no builder, so it is made; what each `buildx create` was given is read as it runs. */
+  async function build(settings: Partial<BaseSources>) {
+    const configs: { file: string; toml: string; ca: string }[] = [];
+    const fake = fakeDocker({
+      answer: (args) => {
+        if (isLabelRead(args)) return { code: 0, stdout: 'an-older-recipe\n' };
+        if (args[0] === 'buildx' && args[1] === 'inspect' && args[2] !== '--bootstrap') return { code: 1 };
+        // What the made builder's container holds is builder.test.ts's: here it cannot be told.
+        if (args[0] === 'container') return { code: 1 };
+        const flag = args.indexOf('--buildkitd-config');
+        if (flag >= 0) {
+          const file = args[flag + 1]!;
+          const toml = readFileSync(file, 'utf8');
+          configs.push({ file, toml, ca: readFileSync(/ca=\["([^"]+)"\]/.exec(toml)![1]!, 'utf8') });
+        }
+        return undefined;
+      },
+    });
+    const address = await listen(fake.docker, () => {}, DEFAULT_NPM_REGISTRY, settings);
+    await ensureBaseImageInContainer(address, VALID, () => {});
+    return { ...fake, configs, created: fake.execs.filter((args) => args[1] === 'create') };
+  }
+
+  it("gives the base's builder the authority for the node mirror's registry, and its build the folder of it", async () => {
+    const t = await build(mirrors);
+    expect(t.created).toHaveLength(1);
+    expect(t.configs).toHaveLength(1);
+    expect(t.configs[0]!.toml).toMatch(/^\[registry\."mirror\.example\.com:5000"\]\n {2}ca=\["[^"]+ca\.pem"\]\n$/);
+    expect(t.configs[0]!.ca).toBe('the company root\n');
+    expect(t.created[0]![t.created[0]!.lastIndexOf('--driver-opt') + 1]).toMatch(
+      /^env\.DEVAILOOP_BUILDKITD_TRUST=[0-9a-f]{64}$/,
+    );
+    expect(Object.keys(t.spawned[0]!.env)).toEqual(['SSL_CERT_DIR']);
+    expect(t.spawned[0]!.ca).toBe('the company root\n');
+    // Neither outlives its use.
+    expect(existsSync(t.configs[0]!.file)).toBe(false);
+    expect(existsSync(t.spawned[0]!.env.SSL_CERT_DIR!)).toBe(false);
+  });
+
+  it.each([
+    ['only the authority', { mirrorCa: mirrors.mirrorCa }],
+    ['only the node mirror', { nodeImageMirror: mirrors.nodeImageMirror }],
+  ])('gives neither with %s set', async (_name, settings) => {
+    const t = await build(settings);
+    expect(t.created).toHaveLength(1);
+    expect(t.created[0]).not.toContain('--buildkitd-config');
+    expect(t.spawned[0]!.env).toEqual({});
   });
 });

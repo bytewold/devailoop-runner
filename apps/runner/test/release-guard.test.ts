@@ -210,14 +210,15 @@ describe.skipIf(!existsSync(imagesFile))('images.yml grants permissions per job'
     expect(jobs[name]?.permissions).toEqual(expected);
   });
 
-  it('lets the guard read the code and the runs of ci and parity, for its gate', () => {
-    expect(jobs['guard']?.permissions).toEqual({ contents: 'read', actions: 'read' });
+  it('lets the guard read the code, earlier runs for its gate, and a release candidate', () => {
+    expect(jobs['guard']?.permissions).toEqual({ contents: 'read', actions: 'read', packages: 'read' });
   });
 
-  it.each(['parity', 'container-runtime', 'server-prebuilt', 'sign-worker', 'sigstore-root', 'distribution'])(
-    'lets %s only read the code',
-    (name) => {
-      expect(jobs[name]?.permissions).toEqual({ contents: 'read' });
-    },
-  );
+  it.each(['parity', 'container-runtime'])('lets %s only read the code and the packages', (name) => {
+    expect(jobs[name]?.permissions).toEqual({ contents: 'read', packages: 'read' });
+  });
+
+  it.each(['server-prebuilt', 'sign-worker', 'sigstore-root', 'distribution'])('lets %s only read the code', (name) => {
+    expect(jobs[name]?.permissions).toEqual({ contents: 'read' });
+  });
 });

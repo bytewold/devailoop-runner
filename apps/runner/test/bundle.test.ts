@@ -21,7 +21,7 @@ describe('the bundled runner', () => {
     expect(
       dist.filter(
         (name) =>
-          !/^(compose-update|egress-probe|egress-proxy|main|mirror-front|port-forwarder|runtime-gate|swap)\.js$|^chunk-.+\.js$/.test(
+          !/^(compose-update|egress-probe|egress-proxy|main|mirror-front|network-wait|port-forwarder|runtime-gate|swap)\.js$|^chunk-.+\.js$/.test(
             name,
           ),
       ),

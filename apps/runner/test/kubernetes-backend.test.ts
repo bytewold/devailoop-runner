@@ -152,6 +152,65 @@ const spec = {
   readOnly: false,
 };
 
+describe('a pod whose network the plugin does not close in time', () => {
+  /** A cluster where the wait for the NetworkPolicy ends as given and the pod's own container never starts. */
+  function waiting(init: Omit<NonNullable<PodStatus['init']>[number], 'name' | 'restarts'>) {
+    const cluster = fakeApi();
+    const made: V1Pod[] = [];
+    const base = cluster.api.createPod;
+    cluster.api.createPod = async (pod) => {
+      made.push(pod);
+      await base(pod);
+      cluster.status.set(pod.metadata!.name!, {
+        started: false,
+        waiting: { reason: 'PodInitializing', message: '' },
+        init: [{ name: 'network-wait', restarts: 0, ...init }],
+      });
+    };
+    const backend = backendOf(cluster, undefined, {
+      settings: { ...settings, networkWait: { image: 'runner:1', targets: ['10.96.0.1:443'] } },
+      egressProxyImage: 'runner:1',
+    });
+    return { cluster, made, backend };
+  }
+  const open = { terminated: { exitCode: 3, message: 'reached 10.96.0.1:443\n' } };
+
+  it('runs nothing of a session, says what it still reached, and removes the pod', async () => {
+    const { cluster, made, backend } = waiting(open);
+    const run = recorder();
+    backend.runSession(spec, run.events);
+    expect(await run.done).toEqual({
+      error: expect.stringContaining(
+        "Network check failed: the cluster's network plugin did not close the pod's network within 30 seconds: it still connected to 10.96.0.1:443.",
+      ),
+    });
+    expect(made[0]!.spec!.initContainers![0]!.name).toBe('network-wait');
+    expect(cluster.attached.size).toBe(0);
+    await vi.waitFor(() => expect(cluster.pods.size + cluster.secrets.size).toBe(0));
+  });
+
+  it('reports the network probe’s own wait as what a session pod reaches', async () => {
+    const { backend } = waiting(open);
+    expect(await backend.networkProbe(['runner:7070'])).toEqual({ reached: ['10.96.0.1:443'] });
+  });
+
+  it('says the check could not run when the wait itself failed', async () => {
+    const { backend } = waiting({ terminated: { exitCode: 1, message: 'Cannot find module\n  at x' } });
+    expect(await backend.networkProbe(['runner:7070'])).toEqual({
+      problem: "the check of the pod's network failed (exit 1: Cannot find module)",
+    });
+  });
+
+  it('says why at once when the wait cannot start', async () => {
+    const { backend } = waiting({
+      waiting: { reason: 'CreateContainerError', message: 'cannot load seccomp profile' },
+    });
+    expect(await backend.networkProbe(['runner:7070'])).toEqual({
+      problem: 'the pod could not start: CreateContainerError: cannot load seccomp profile',
+    });
+  });
+});
+
 describe('the Kubernetes backend', () => {
   it('says it is the Kubernetes backend', () => {
     expect(backendOf(fakeApi()).kind).toBe('kubernetes');
@@ -607,6 +666,24 @@ describe('the Kubernetes backend', () => {
       detail: expect.stringContaining('Failed to connect'),
     });
     expect(cluster.pods.size).toBe(0);
+  });
+
+  it('tests a URL in a pod with nothing mounted, and says when the pod could not run it', async () => {
+    const cluster = failingCheck(0, 'DEVAILOOP-URL-CHECK 56 000 403 0.01\nX-Proxy-Error: blocked-by-allowlist\n');
+    let volumes: unknown = 'no pod';
+    const create = cluster.api.createPod;
+    cluster.api.createPod = async (pod) => {
+      volumes = pod.spec!.volumes ?? [];
+      await create(pod);
+    };
+    const check = { url: 'https://example.org/', allowedDomains: [] };
+    expect(await backendOf(cluster).checkUrl(check)).toEqual({ kind: 'blocked-list' });
+    expect(volumes).toEqual([]);
+    expect(cluster.pods.size).toBe(0);
+    cluster.api.createPod = async () => {
+      throw new Error('refused by the cluster');
+    };
+    expect(await backendOf(cluster).checkUrl(check)).toEqual({ kind: 'not-run', reason: 'runner' });
   });
 
   describe('binding to an instance', () => {

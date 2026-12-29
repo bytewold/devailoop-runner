@@ -29,5 +29,5 @@ WARNING: runner.admissionPolicy.enabled is false. The runner cannot read Secrets
 WARNING: runner.networkPolicy.enabled is false. Nothing keeps session pods from the runner (7070) and BuildKit (1234), which have no authentication, so a session that gets out of its sandbox can ask the runner for a pod over any Project's data or run builds with the registry login; the runner does not check the network (DEVAILOOP_NETWORK_POLICY=off) and warns in its log at every start. See docs/kubernetes-worker.md, "Network policies".
 {{- else if .Values.runner.enabled }}
 
-The runner checks at start, and every 15 minutes, that a pod with a session pod's labels cannot connect to the runner, BuildKit, the Kubernetes API or the metadata service, and stops when it can. That needs a network plugin that enforces NetworkPolicy; on one that does not (kind's default), set runner.networkPolicy.enabled=false.
+The runner checks at start, and every 15 minutes, that a pod with a session pod's labels cannot connect to the runner, BuildKit, the Kubernetes API or the metadata service, and stops when it can. That needs a network plugin that enforces NetworkPolicy (kind's default does, from kind 0.24); on one that does not, set runner.networkPolicy.enabled=false. Every pod the runner makes first waits, for up to 30 seconds, until the plugin has applied its policy.
 {{- end }}

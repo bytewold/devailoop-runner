@@ -3,8 +3,10 @@ import { fileURLToPath } from 'node:url';
 import { AGENT_BASE_IMAGE, createLogger } from '@devailoop/runner-shared';
 import { retiredAgentImageWarning } from './agent-image';
 import { findDataVolume } from './data-volume';
+import { nodeImage } from './agent-base';
 import { agentContainerSettings, dockerVersionProblem } from './docker-args';
 import { LISTEN_EVERYWHERE_WARNING, listenAddress, listenOn } from './listen';
+import { DEFAULT_NPM_REGISTRY, mirrorCaNotes } from './mirrors';
 import { createKubernetesRunner } from './kubernetes/start';
 import { realCosign, signingRepositoryOf } from './self-update';
 import { baseBuilderName, createDockerBackend, createRunner, realDocker } from './docker-backend';
@@ -25,6 +27,18 @@ if ('problem' in listening) refuse(listening.problem);
 const container = agentContainerSettings(process.env);
 if ('problem' in container) refuse(container.problem);
 const limits = container.settings;
+if (limits.npmRegistry !== DEFAULT_NPM_REGISTRY)
+  log.info(`${AGENT_BASE_IMAGE} is built with npm packages from ${limits.npmRegistry}`);
+// The whole reference: the mirror must hold that exact image.
+if (limits.nodeImageMirror) log.info(`${AGENT_BASE_IMAGE} is built on the node image ${nodeImage(limits)}`);
+if (limits.debianMirror)
+  log.info(
+    `${AGENT_BASE_IMAGE} is built with Debian packages from ${limits.debianMirror.main} and security updates from ${limits.debianMirror.security}`,
+  );
+for (const note of limits.mirrorCa ? mirrorCaNotes(limits.mirrorCa) : []) {
+  if (note.warn) log.warn(note.text);
+  else log.info(note.text);
+}
 const image = AGENT_BASE_IMAGE;
 const retired = retiredAgentImageWarning(process.env.DEVAILOOP_AGENT_IMAGE);
 if (retired) log.warn(retired);

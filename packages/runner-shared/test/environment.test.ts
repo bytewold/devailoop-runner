@@ -45,6 +45,64 @@ describe("an Environment's Dockerfile", () => {
     expect(environmentProblem(`${godot}\nRUN true \\\n  && true\n  from ubuntu`)).toMatch(/only one FROM/);
   });
 
+  // Each of these is a second stage, on ubuntu, to BuildKit's parser (checked against v0.35.2).
+  it.each([
+    ['split over two lines', 'FR\\\nOM ubuntu'],
+    ['split with an empty line between, which BuildKit skips', 'FR\\\n\nOM ubuntu'],
+    ['split with a space and a tab after the backslash', 'FR\\ \t\r\nOM ubuntu'],
+    ['split over lines with more than one carriage return', 'FR\\\r\r\nOM ubuntu'],
+    ['after three backslashes, which do not continue', 'RUN echo \\\\\\\nFROM ubuntu'],
+    ['after a backslash and a form feed, which do not continue', 'RUN echo \\\f\nFROM ubuntu'],
+    ['after a backslash and a no-break space, which do not continue', 'RUN echo \\\u00a0\nFROM ubuntu'],
+    ['behind a U+0085, which BuildKit trims', '\u0085FROM ubuntu'],
+    ['after a line that only looks like a comment, behind a U+FEFF', 'RUN echo \\\n\ufeff# x\nFROM ubuntu'],
+    ['after a heredoc that ends in a line like a comment', 'RUN <<#E\nx \\\n#E\nFROM ubuntu'],
+    ['after a heredoc that ends in a backslash', "RUN <<'E\\'\nE\\\nFROM ubuntu"],
+    ['split, after a heredoc', 'RUN <<#E\nx \\\n#E\nFR\\\nOM ubuntu'],
+    ['after a backslash alone on a line', '\\\nFROM ubuntu'],
+    ['behind an em space, which BuildKit trims', '\u2003FROM ubuntu'],
+    ['followed by a tab', 'FROM\tubuntu'],
+    ['split after its third letter', 'FRO\\\nM ubuntu'],
+  ])('refuses a second FROM %s', (_name, rest) => {
+    expect(environmentProblem(`${godot}\n${rest}`)).toMatch(/only one FROM/);
+  });
+
+  it.each([
+    ['a first FROM split over two lines', 'FR\\\nOM devailoop-agent-base\nRUN true'],
+    ['"from" in a continued instruction', `${godot}\nRUN echo taken \\\n  from here`],
+    ['"from" after an empty line in a continued instruction', `${godot}\nRUN echo taken \\\n\n  from here`],
+    ['a heredoc', `${godot}\nRUN <<EOF\necho from here\nEOF`],
+  ])('accepts %s', (_name, dockerfile) => {
+    expect(environmentProblem(dockerfile)).toBeNull();
+  });
+
+  it('refuses a line starting with "from" after a "<", which may have opened a heredoc, and says why', () => {
+    const problem = environmentProblem(`${godot}\nRUN cat < a \\\n  from b`);
+    expect(problem).toMatch(/only one FROM/);
+    expect(problem).toMatch(/After a "<", no line may start with "from"/);
+  });
+
+  it('does not speak of a "<" when none comes before the second FROM', () => {
+    const problem = environmentProblem(`${godot}\n# a < b\nFROM ubuntu\nRUN cat < a`);
+    expect(problem).toMatch(/only one FROM/);
+    expect(problem).not.toMatch(/After a "<"/);
+  });
+
+  it('judges a long hostile Dockerfile quickly', () => {
+    const chain = `${godot}\nRUN <\n${'F\\\n'.repeat(5)}${'\\\n'.repeat(30_000)}`;
+    const returns = `${godot}\n${'\r'.repeat(60_000)}x`;
+    const started = performance.now();
+    expect(environmentProblem(chain)).toBeNull();
+    expect(environmentProblem(returns)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+
+  it('refuses a directive hidden behind a U+0085, which BuildKit trims', () => {
+    expect(environmentProblem(`#\u0085syntax=attacker/frontend\n${godot}`)).toMatch(/parser directive/);
+    expect(environmentProblem(`#\u0085escape=\`\n${godot}\nFR\`\nOM ubuntu`)).toMatch(/parser directive/);
+    expect(environmentProblem(`\u0085# syntax=attacker/frontend\n${godot}`)).toMatch(/parser directive/);
+  });
+
   it('refuses a parser directive, such as a BuildKit frontend of its own choosing', () => {
     expect(environmentProblem(`# syntax=docker/dockerfile:1\n${godot}`)).toMatch(/parser directive/);
     expect(environmentProblem(`#escape=\`\n${godot}`)).toMatch(/parser directive/);

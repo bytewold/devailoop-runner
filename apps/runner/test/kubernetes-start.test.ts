@@ -1,6 +1,8 @@
 import type { V1Pod } from '@kubernetes/client-node';
+import { type AddressInfo, createServer } from 'node:net';
 import type { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { bindInstanceInContainer, helloInContainer, runCommandInContainer } from '../src/client';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import type { KubeApi } from '../src/kubernetes/api';
 import { createKubernetesRunner } from '../src/kubernetes/start';
@@ -52,11 +54,15 @@ describe('starting the Kubernetes runner under the admission policy', () => {
     expect(fake.calls).toEqual([]);
   });
 
-  it('starts when the policy refuses the probe', async () => {
-    const fake = fakeApi({ accepted: false, message: "ValidatingAdmissionPolicy 'w-runner-w' denied request: x" });
+  it('starts when the policy refuses the probe and admits the pod the runner makes', async () => {
+    const fake = fakeApi({ accepted: true });
+    fake.dryRunCreatePod.mockResolvedValueOnce({
+      accepted: false,
+      message: "ValidatingAdmissionPolicy 'w-runner-w' denied request: x",
+    });
     const found = await start({ DEVAILOOP_ADMISSION_POLICY: 'w-runner-w' }, fake);
     expect(found).toHaveProperty('server');
-    expect(fake.dryRunCreatePod).toHaveBeenCalledTimes(1);
+    expect(fake.dryRunCreatePod).toHaveBeenCalledTimes(2);
     expect(fake.calls).toContain('listPods');
   });
 
@@ -86,19 +92,21 @@ describe('starting the Kubernetes runner with the network check', () => {
   function probingApi(first: string) {
     const state = { output: first };
     const created: V1Pod[] = [];
+    const dryRun = vi.fn(async (_pod: V1Pod) => ({ accepted: true as const }));
     const ended = { started: true, terminated: { exitCode: 0, signal: null, oomKilled: false } };
     const api = new Proxy(
       {},
       {
         get: (_target, name: string) => {
           if (name === 'createPod') return async (pod: V1Pod) => void created.push(pod);
+          if (name === 'dryRunCreatePod') return dryRun;
           if (name === 'podStatus') return async () => ended;
           if (name === 'logs') return async (_pod: string, out: Writable) => void out.write(Buffer.from(state.output));
           return async () => (name.startsWith('list') ? [] : undefined);
         },
       },
     ) as unknown as KubeApi;
-    return { api, created, state };
+    return { api, created, state, dryRun };
   }
   const networkEnv = {
     DEVAILOOP_NETWORK_POLICY: 'on',
@@ -123,10 +131,21 @@ describe('starting the Kubernetes runner with the network check', () => {
     expect(await verify(found)).toMatch(/network policy is not enforced.*connected to w-runner:7070/);
     const pod = fake.created[0]!;
     expect(pod.metadata!.labels).toMatchObject({ 'devailoop.session': '1' });
+    // Waited for as a session's pod waits: on the addresses that no ingress policy closes.
+    expect(pod.spec!.initContainers).toMatchObject([
+      { name: 'network-wait', env: [{ value: '10.96.0.1:443,169.254.169.254:80' }] },
+    ]);
     expect(pod.spec!.containers[0]!.env).toContainEqual({
       name: 'DEVAILOOP_EGRESS_FORBIDDEN',
       value: 'w-runner:7070,buildkitd:1234,10.96.0.1:443,10.1.2.3:7070,169.254.169.254:80',
     });
+  });
+
+  it('makes pods that wait for nothing when the network policy is off', async () => {
+    const fake = probingApi('{"failures":[]}\n');
+    const found = await startWith(fake, { DEVAILOOP_NETWORK_POLICY: 'off', DEVAILOOP_ADMISSION_POLICY: 'w-runner-w' });
+    expect(found).toHaveProperty('problem');
+    expect(fake.dryRun.mock.calls[0]![0].spec!.initContainers).toBeUndefined();
   });
 
   it('starts when nothing is reached', async () => {
@@ -178,4 +197,165 @@ describe('starting the Kubernetes runner with the network check', () => {
     await vi.waitFor(() => expect(fake.created.length).toBeGreaterThan(before + 2));
     expect(lost).not.toHaveBeenCalled();
   });
+});
+
+describe('a container runtime on the Kubernetes runner', () => {
+  const runtimeEnv = { DEVAILOOP_RUNNER_IMAGE: 'runner:1', DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'dind-rootless:1' };
+  beforeEach(() => {
+    vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
+    vi.stubEnv('DEVAILOOP_CONTAINER_RUNTIME_IMAGE', runtimeEnv.DEVAILOOP_CONTAINER_RUNTIME_IMAGE);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it('is refused at once, with no pod made, even when the operator names its image', async () => {
+    const fake = fakeApi({ accepted: true });
+    const found = await start(runtimeEnv, fake);
+    if (!('server' in found)) throw new Error(found.problem);
+    await new Promise<void>((resolve) => found.server.listen(0, '127.0.0.1', resolve));
+    const address = `127.0.0.1:${(found.server.address() as AddressInfo).port}`;
+    try {
+      expect(await helloInContainer(address)).toMatchObject({ backend: 'kubernetes', containerRuntimeMode: 'none' });
+      await bindInstanceInContainer(address, 'instance-1');
+      const result = await runCommandInContainer(
+        address,
+        {
+          project: 'APP',
+          cwd: '/data/projects/APP/working-copies/APP-1',
+          script: 'docker version',
+          allowedDomains: [],
+          denyRead: [],
+          timeoutMs: 5_000,
+          pageReading: { sites: ['example.com'] },
+          containerRuntime: { kind: 'docker-api' },
+        },
+        () => {},
+      );
+      expect(result).toEqual({
+        kind: 'failed',
+        code: 'container-runtime-unavailable',
+        reason: expect.stringContaining('The container runtime is not available: Kubernetes workers cannot run one'),
+      });
+      expect(fake.calls).not.toContain('createPod');
+      expect(fake.calls).not.toContain('createSecret');
+    } finally {
+      found.server.close();
+    }
+  });
+});
+
+describe('starting the Kubernetes runner when the registry cannot be used', () => {
+  const warnings: string[] = [];
+  beforeEach(() => {
+    warnings.length = 0;
+    vi.spyOn(console, 'warn').mockImplementation((line: string) => void warnings.push(line));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** The warnings about the clean-up of the registry; the start logs others, about settings these tests leave unset. */
+  const registryWarnings = () => warnings.filter((line) => line.includes('leftover build images'));
+  const notFound = () =>
+    new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND registry.example.com') });
+
+  it('starts, with one warning that names the registry and the cause, when its name is not found', async () => {
+    vi.stubGlobal('fetch', async () => Promise.reject(notFound()));
+    expect(await start({}, fakeApi({ accepted: true }))).toHaveProperty('server');
+    expect(registryWarnings()).toEqual([
+      expect.stringMatching(/registry\.example\.com: getaddrinfo ENOTFOUND registry\.example\.com\./),
+    ]);
+  });
+
+  it('starts when the connection to the registry is refused', async () => {
+    // A port that was free a moment ago: nothing listens on it.
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const registry = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    await new Promise((resolve) => server.close(resolve));
+    const found = await start(
+      { DEVAILOOP_REGISTRY: registry, DEVAILOOP_REGISTRY_INSECURE: 'true' },
+      fakeApi({ accepted: true }),
+    );
+    expect(found).toHaveProperty('server');
+    expect(registryWarnings()).toEqual([expect.stringContaining(`${registry}: connect ECONNREFUSED`)]);
+  });
+
+  it.each([
+    ['its repositories', '/_catalog'],
+    ['the tags of a repository', '/tags/list'],
+    ['a manifest', '/manifests/'],
+  ])('starts when the registry answers 500 for %s, and logs no login or token', async (_what, broken) => {
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url.startsWith('https://auth.example.com/')) return Response.json({ token: 'the-token' });
+      const headers = init?.headers as Record<string, string> | undefined;
+      if (headers?.authorization !== 'Bearer the-token')
+        return new Response('', {
+          status: 401,
+          headers: { 'www-authenticate': 'Bearer realm="https://auth.example.com/token"' },
+        });
+      if (url.includes(broken)) return new Response('', { status: 500 });
+      if (url.includes('/_catalog')) return Response.json({ repositories: ['devailoop-env-3'] });
+      return Response.json({ tags: ['candidate-1'] });
+    });
+    expect(await start({}, fakeApi({ accepted: true }))).toHaveProperty('server');
+    expect(registryWarnings()).toEqual([expect.stringMatching(/registry\.example\.com: the registry answered 500 /)]);
+    for (const secret of ['pusher', 'secret', 'the-token', Buffer.from('pusher:secret').toString('base64')])
+      expect(warnings.join('\n')).not.toContain(secret);
+  });
+
+  it('does not repeat an answer it cannot read, which may hold a token', async () => {
+    vi.stubGlobal('fetch', async () => new Response('the-token is not JSON'));
+    expect(await start({}, fakeApi({ accepted: true }))).toHaveProperty('server');
+    expect(registryWarnings()).toEqual([expect.stringContaining('registry.example.com: ')]);
+    expect(warnings.join('\n')).not.toContain('the-token');
+  });
+
+  it('starts after 30 seconds when the registry never answers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const asked = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(init.signal!.reason as Error)),
+        ),
+    );
+    vi.stubGlobal('fetch', asked);
+    let found: Awaited<ReturnType<typeof start>> | undefined;
+    void start({}, fakeApi({ accepted: true })).then((done) => void (found = done));
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(asked).toHaveBeenCalled();
+    expect(found).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(found).toHaveProperty('server');
+    expect(registryWarnings()).toEqual([
+      expect.stringContaining('registry.example.com: it did not answer within 30 seconds.'),
+    ]);
+  });
+
+  it.each(['listPods', 'deletePod', 'deleteSecret'] as const)(
+    'does not start, and says why, when %s of an earlier session is refused',
+    async (call) => {
+      const refusal = Object.assign(new Error('HTTP-Code: 403\nMessage: Unknown API Status Code!\nHeaders: {}'), {
+        code: 403,
+        body: JSON.stringify({ message: 'pods is forbidden: the runner may not do that' }),
+      });
+      const api = new Proxy(
+        {},
+        {
+          get: (_target, name: string) => async () => {
+            if (name === call) throw refusal;
+            return name === 'listPods' ? [{ name: 'devailoop-session-1', images: [] }] : undefined;
+          },
+        },
+      ) as unknown as KubeApi;
+      expect(await createKubernetesRunner(env, DEFAULT_CONTAINER_SETTINGS, () => api)).toEqual({
+        problem:
+          'the pods and Secrets of earlier sessions could not be removed: the Kubernetes API answered 403: pods is forbidden: the runner may not do that',
+      });
+    },
+  );
 });

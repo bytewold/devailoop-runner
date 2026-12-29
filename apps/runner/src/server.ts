@@ -11,7 +11,14 @@ import {
 import { type EnsureBaseImageInput, ensureBaseImageProblem } from './agent-base';
 import { PULLING_LOG, screenshotProblem } from './screenshot';
 import type { ContainerBackend, EngineContainer, RunEvents } from './backend';
-import { CHAT_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem } from './request-checks';
+import {
+  CHAT_DIR,
+  allowedEnv,
+  commandListsProblem,
+  cwdProblem,
+  localLlmCheckProblem,
+  urlCheckProblem,
+} from './request-checks';
 import { type EngineProfile, profileOf } from './engines';
 import { keepListProblem } from './images';
 import { containerRuntimeProblem, containerRuntimeSettings } from './container-runtime';
@@ -616,7 +623,8 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           request.kind === 'command' ||
           request.kind === 'engine-container' ||
           request.kind === 'build-image' ||
-          request.kind === 'check-local-llm';
+          request.kind === 'check-local-llm' ||
+          request.kind === 'check-url';
         if (makes) {
           // What the worker sends while the instance is looked at is held, then handed to whatever serves the request.
           const held: [number, Buffer][] = [];
@@ -652,6 +660,8 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
                 updates: updater.updates(),
                 backend: backend.kind,
                 containerRuntimeMode: (() => {
+                  // A Kubernetes runner gives no runtime, whatever is set (see `NO_CONTAINER_RUNTIME`).
+                  if (backend.kind === 'kubernetes') return 'none';
                   const found = containerRuntimeSettings(process.env);
                   return 'settings' in found ? found.settings.mode : 'none';
                 })(),
@@ -677,6 +687,12 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
             if (problem) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: problem })));
             backend
               .checkLocalLlm(request)
+              .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
+          } else if (request.kind === 'check-url') {
+            const problem = urlCheckProblem(request);
+            if (problem) return void socket.end(encodeFrame(Frame.error, JSON.stringify({ message: problem })));
+            backend
+              .checkUrl(request)
               .then((reply) => socket.end(encodeFrame(Frame.reply, JSON.stringify(reply))), failed);
           } else if (request.kind === 'build-image') {
             serveBuild(socket, request).catch(failed);

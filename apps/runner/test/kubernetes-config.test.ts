@@ -40,6 +40,23 @@ describe('the Kubernetes backend’s settings', () => {
     });
   });
 
+  it('have pods wait for their NetworkPolicy only where it is on, on the API and the metadata service', () => {
+    const cluster = {
+      DEVAILOOP_NETWORK_POLICY: 'on',
+      DEVAILOOP_RUNNER_IMAGE: 'runner:1',
+      KUBERNETES_SERVICE_HOST: 'fd00:10:96::1',
+      DEVAILOOP_RUNNER_SERVICE: 'w-runner:7070',
+    };
+    const wait = (change: Record<string, string>) => {
+      const found = kubernetesConfig({ ...env, ...cluster, ...change }, DEFAULT_CONTAINER_SETTINGS);
+      return 'config' in found ? found.config.pods.networkWait : found;
+    };
+    expect(wait({})).toEqual({ image: 'runner:1', targets: ['[fd00:10:96::1]:443', '169.254.169.254:80'] });
+    expect(wait({ DEVAILOOP_EGRESS_PROXY_IMAGE: 'mirror/runner:1' })).toMatchObject({ image: 'mirror/runner:1' });
+    expect(wait({ DEVAILOOP_NETWORK_POLICY: 'off' })).toBeUndefined();
+    expect(wait({ DEVAILOOP_NETWORK_POLICY: '' })).toBeUndefined();
+  });
+
   it('take the namespace from the pod’s own when not given', () => {
     const { DEVAILOOP_NAMESPACE: _unused, ...rest } = env;
     expect(kubernetesConfig(rest, DEFAULT_CONTAINER_SETTINGS, () => 'in-pod')).toMatchObject({

@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { type AddressInfo, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -14,9 +15,11 @@ import {
 } from '../src/kubernetes-images';
 import { createHash } from 'node:crypto';
 import { createImageRecord } from '../src/image-record';
-import { createRegistryClient, digestOf, type Manifest, type RegistryClient } from '../src/registry';
+import { createRegistryClient, digestOf, type Manifest, registryFailure, type RegistryClient } from '../src/registry';
 
 const integrity = { 'linux-x64': `sha512-${'A'.repeat(86)}==`, 'linux-arm64': `sha512-${'B'.repeat(86)}==` };
+import { PUBLIC_SOURCES } from '../src/mirrors';
+
 const sdk = { sdkVersion: '1.2.3', integrity };
 
 /** A registry in memory: manifests by repository and tag, each with the labels of its image. */
@@ -84,6 +87,8 @@ function fakeBuildctl(
   };
   /** The DOCKER_CONFIG directory each build was given, and the config.json in it as buildctl would have read it. */
   const configs: { dir: string | undefined; json: string | null; writable: boolean }[] = [];
+  /** The SSL_CERT_DIR each build was given, and the authority its first folder held as the build started. */
+  const trusted: { dirs: string | undefined; ca: string | null }[] = [];
   const run = (args: string[], env: NodeJS.ProcessEnv = {}) => {
     if (args[2] !== 'build') {
       upkeep.commands.push(args[2]!);
@@ -99,6 +104,11 @@ function fakeBuildctl(
       return quick as unknown as ChildProcess;
     }
     calls.push(args);
+    const dir = env.SSL_CERT_DIR?.split(':')[0];
+    trusted.push({
+      dirs: env.SSL_CERT_DIR,
+      ca: dir && existsSync(join(dir, 'ca.pem')) ? readFileSync(join(dir, 'ca.pem'), 'utf8') : null,
+    });
     const file = join(env.DOCKER_CONFIG ?? '/nonexistent', 'config.json');
     configs.push({
       dir: env.DOCKER_CONFIG,
@@ -137,7 +147,7 @@ function fakeBuildctl(
     });
     return child as unknown as ChildProcess;
   };
-  return { run, calls, configs, upkeep };
+  return { run, calls, configs, trusted, upkeep };
 }
 
 const environmentHash = (dockerfile: string) =>
@@ -291,6 +301,29 @@ describe('images in a registry', () => {
     return { reg, buildctl, images, said, context, checked, logs };
   };
 
+  it('gives the build of agent-base alone the authority for the tokens of the node mirror', async () => {
+    vi.stubEnv('SSL_CERT_DIR', '');
+    const sources = {
+      ...PUBLIC_SOURCES,
+      nodeImageMirror: 'mirror.example.com/library/node',
+      mirrorCa: { pem: 'the company root\n', certificates: [] },
+    };
+    const t = setup(undefined, undefined, { sources });
+    await t.images.ensureAgentBase(sdk, t.context);
+    await t.images.buildEnvironmentImage({ projectId: 3, dockerfile: 'FROM devailoop-agent-base\n' }, t.context);
+    expect(t.buildctl.trusted).toEqual([
+      { dirs: expect.stringContaining('devailoop-mirror-ca-'), ca: 'the company root\n' },
+      { dirs: '', ca: null },
+    ]);
+    expect(existsSync(t.buildctl.trusted[0]!.dirs!)).toBe(false);
+
+    // A folder the runner already reads stays.
+    vi.stubEnv('SSL_CERT_DIR', '/etc/own-certs');
+    await t.images.ensureAgentBase({ ...sdk, sdkVersion: '1.2.4' }, t.context);
+    expect(t.buildctl.trusted[2]!.dirs).toMatch(/certs:\/etc\/own-certs$/);
+    vi.unstubAllEnvs();
+  });
+
   it('builds agent-base once for a recipe, and again for a new SDK version', async () => {
     const t = setup();
     const first = await t.images.ensureAgentBase(sdk, t.context);
@@ -309,6 +342,22 @@ describe('images in a registry', () => {
     expect(await t.images.baseImageId()).not.toBe(digest);
     const recipe = agentBaseRecipe(agentBaseDockerfile(sdk), agentBaseDir);
     expect(recipe).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('builds agent-base again, from the mirror, when an npm mirror is named', async () => {
+    const reg = fakeRegistry();
+    await setup(reg).images.ensureAgentBase(sdk, setup(reg).context);
+    const mirrored = setup(reg, undefined, { sources: { npmRegistry: 'https://npm.example.com' } });
+    expect(await mirrored.images.ensureAgentBase(sdk, mirrored.context)).toMatchObject({ skipped: false });
+    expect(mirrored.buildctl.calls).toHaveLength(1);
+  });
+
+  it('says where it fetched from when a build of agent-base from mirrors fails', async () => {
+    const mirrored = setup(fakeRegistry(), { code: 1 }, { sources: { npmRegistry: 'https://npm.example.com' } });
+    expect(await mirrored.images.ensureAgentBase(sdk, mirrored.context)).toEqual({
+      built: false,
+      reason: expect.stringMatching(/^buildctl build failed[^]*- npm packages: https:\/\/npm\.example\.com /),
+    });
   });
 
   it('builds an Environment on the digest of agent-base, checks it and tags it by its Dockerfile', async () => {
@@ -909,4 +958,75 @@ describe("reading what `buildctl du --format '{{json .}}'` prints", () => {
       expect(buildctlDuRecords(text)).toBeNull();
     },
   );
+});
+
+describe('removing leftover candidates from a registry that fails', () => {
+  function sweeping(registry: RegistryClient, host: string, leftoverTimeLimitMs?: number) {
+    const warnings: string[] = [];
+    const images = createKubernetesImages({
+      registry,
+      host,
+      path: '',
+      buildkitAddress: 'tcp://b:1234',
+      owner: 'owner-1',
+      memoryLimit: '8g',
+      checkSandbox: async () => ({ available: true }),
+      imagesInUse: async () => [],
+      leftoverTimeLimitMs,
+      warn: (line) => void warnings.push(line),
+    });
+    return { images, warnings };
+  }
+
+  it('gives up on one that accepts the connection and never answers', async () => {
+    const sockets: Socket[] = [];
+    const server = createServer((socket) => void sockets.push(socket));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const t = sweeping(createRegistryClient({ host, insecure: true }), host, 200);
+      expect(await t.images.removeLeftoverCandidates()).toBe(0);
+      expect(sockets.length).toBeGreaterThan(0);
+      expect(t.warnings).toEqual([expect.stringContaining(`${host}: it did not answer within 0.2 seconds.`)]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    }
+  });
+
+  it('counts what it removed before the registry failed', async () => {
+    const reg = fakeRegistry();
+    reg.put('devailoop-env-3', 'candidate-1', { 'devailoop.owner': 'owner-1' });
+    reg.put('devailoop-env-3', 'candidate-2', { 'devailoop.owner': 'owner-1' });
+    let deletes = 0;
+    const t = sweeping(
+      {
+        ...reg.client,
+        remove: async () => {
+          if (++deletes > 1) throw new TypeError('fetch failed', { cause: new Error('socket hang up') });
+          return 'removed';
+        },
+      },
+      'reg:5000',
+    );
+    expect(await t.images.removeLeftoverCandidates()).toBe(1);
+    expect(t.warnings).toEqual([expect.stringContaining('reg:5000: socket hang up.')]);
+  });
+
+  it('asks for no manifest of a repository that has no candidate', async () => {
+    const reg = fakeRegistry();
+    reg.put('devailoop-env-3', 'aaaaaaaaaaaa', { 'devailoop.owner': 'owner-1' });
+    const manifest = vi.spyOn(reg.client, 'manifest');
+    const t = sweeping(reg.client, 'reg:5000');
+    expect(await t.images.removeLeftoverCandidates()).toBe(0);
+    expect(manifest).not.toHaveBeenCalled();
+    expect(t.warnings).toEqual([]);
+  });
+
+  it('names the failure of each address a name has', () => {
+    const errors = [new Error('connect ECONNREFUSED ::1:5000'), new Error('connect ECONNREFUSED 127.0.0.1:5000')];
+    expect(registryFailure(new TypeError('fetch failed', { cause: new AggregateError(errors) }))).toBe(
+      'connect ECONNREFUSED ::1:5000, connect ECONNREFUSED 127.0.0.1:5000',
+    );
+  });
 });

@@ -139,10 +139,11 @@ export interface PageReadingRefusal {
  * Version 10 adds the bounded port forward on Docker runners: when dockerd's published-port range is 40000-40099 (checked), the session's
  * variables gain `DEVAILOOP_RUNTIME_PORTS`, `TESTCONTAINERS_HOST_OVERRIDE` and `BASH_ENV`, and a `port-forward-unavailable` notice says why when it is not.
  * The worker's minimum is unchanged: it sends nothing new, and an older runner simply has no forward.
+ * Version 11 adds `check-url`. The worker's minimum is unchanged: it offers the test of a URL only with a runner that reports 11 or later.
  * Protocol 2 had `engine-command`, one container for each command of the new engine; it was removed when the
  * worker began to need protocol 3 (DAIL-1626), and the version was not changed: a worker checks only a minimum.
  */
-export const RUNNER_PROTOCOL_VERSION = 10;
+export const RUNNER_PROTOCOL_VERSION = 11;
 
 /**
  * What the runner's refusal of a request it does not know starts with. The worker's client takes it, as the
@@ -278,6 +279,11 @@ export type RunnerRequest =
    * (same network path), given as the session would reach it: loopback is already host.docker.internal.
    */
   | { kind: 'check-local-llm'; host: string; port: number; model: string }
+  /**
+   * Protocol 11. Request one URL under `srt` with these allowed domains, in the Agent's image as a command of a session
+   * runs, but with no mount, no credential and no Project. The reply is a `UrlCheckOutcome` of `@devailoop/runner-shared`.
+   */
+  | { kind: 'check-url'; url: string; allowedDomains: string[] }
   /**
    * Protocol 4. Update the runner to the image `<its own repository>@<digest>`, whose version is `version`:
    * checks the image's signature, pulls it by digest and has a helper container replace the runner. The

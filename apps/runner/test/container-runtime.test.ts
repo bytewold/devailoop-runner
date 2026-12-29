@@ -70,8 +70,8 @@ const cwd = '/data/projects/DM/working-copies/DM-1';
 const net = { network: 'n1', proxy: '172.20.0.2:3128' };
 
 describe('the container runtime request', () => {
-  it('is protocol 10 and has only the docker-api kind', () => {
-    expect(RUNNER_PROTOCOL_VERSION).toBe(10);
+  it('came before protocol 11 and has only the docker-api kind', () => {
+    expect(RUNNER_PROTOCOL_VERSION).toBe(11);
     expect(containerRuntimeProblem({ kind: 'docker-api' })).toBeNull();
     expect(containerRuntimeProblem({ kind: 'docker-api', minApiVersion: '1.43' })).toBeNull();
     expect(containerRuntimeProblem({ kind: 'dagger' })).toMatch(/only kind/);

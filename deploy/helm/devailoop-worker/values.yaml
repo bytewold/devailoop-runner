@@ -197,8 +197,8 @@ runner:
   # tag, so a default older than 0.8.0 is refused): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
   image:
     repository: ghcr.io/bytewold/devailoop-runner
-    tag: "0.9.2"
-    digest: sha256:d27c134b5d802cc8fc1918d6aef822d45083d3b80e3b7b58251115c1e4d358ca
+    tag: "0.10.0"
+    digest: sha256:dc5dac5404694c5fcd027a278b6bc45b71a07b2326aa763cb07836991abd65ae
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.
@@ -231,6 +231,11 @@ runner:
     apparmor: ""
   # For a Local LLM: what a pod reaches (a Service name, or the address of the node the model runs on).
   localLlmHost: ""
+  # Your company's certificate authority, as PEM text, when the mirrors the agent base is built from are signed by it:
+  # --set-file runner.mirrorCa=ca.pem. The runner builds it into devailoop-agent-base and BuildKit trusts it for every
+  # registry it reaches; a change restarts both. The mirrors themselves (DEVAILOOP_NODE_IMAGE_MIRROR and the others) go
+  # in extraEnv (docs/agent-containers.md, "Building from mirrors"). Never a private key.
+  mirrorCa: ""
   extraEnv: []
   resources:
     requests:

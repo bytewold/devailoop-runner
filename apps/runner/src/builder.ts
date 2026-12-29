@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentContainerSettings } from './docker-args';
 import { baseImageId } from './images';
+import type { RegistryTrust } from './mirrors';
 import { MEMORY_EVENTS_COMMAND, oomKillCount } from './out-of-memory';
 import type { Docker } from './docker-cli';
 
@@ -17,6 +18,37 @@ const PREPARE_TIMEOUT_MS = 10 * 60 * 1000;
 
 /** The cache one builder keeps, in MB: 2000 kept, no free-space rule, at most 10000 (the same form as the chart's BuildKit). */
 const BUILDKITD_FLAGS = '--oci-worker-gc-keepstorage 2000,0,10000';
+
+/**
+ * The variable of a builder's container that holds a hash of the registry trust it was made with, so that a builder
+ * made with another authority, or for another registry, can be told from one that is as the settings are now.
+ */
+const TRUST_VARIABLE = 'DEVAILOOP_BUILDKITD_TRUST';
+
+const trustHash = (trust: RegistryTrust | null) =>
+  trust
+    ? createHash('sha256')
+        .update(JSON.stringify([trust.registry, trust.ca]))
+        .digest('hex')
+    : '';
+
+/**
+ * Makes the builder with a BuildKit configuration that trusts `trust.ca` for that one registry. buildx reads both
+ * files while it makes the builder and copies them into its container, so they are removed straight afterwards.
+ */
+async function withTrustArgs<T>(trust: RegistryTrust | null, work: (args: string[]) => Promise<T>): Promise<T> {
+  if (!trust) return work([]);
+  const dir = await mkdtemp(join(tmpdir(), 'devailoop-buildkitd-'));
+  try {
+    const ca = join(dir, 'ca.pem');
+    const config = join(dir, 'buildkitd.toml');
+    await writeFile(ca, trust.ca);
+    await writeFile(config, `[registry.${JSON.stringify(trust.registry)}]\n  ca=[${JSON.stringify(ca)}]\n`);
+    return await work(['--driver-opt', `env.${TRUST_VARIABLE}=${trustHash(trust)}`, '--buildkitd-config', config]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
 
@@ -90,17 +122,23 @@ export async function builderRanOutOfMemory(docker: Docker, name: string, before
   }
 }
 
-/** The image the builder's container was made from, or null when it cannot be told. */
-async function builderImage(docker: Docker, name: string): Promise<string | null> {
+/** The image the builder's container was made from, and the hash of its registry trust; null when it cannot be told. */
+async function builderMade(docker: Docker, name: string): Promise<{ image: string; trust: string } | null> {
   try {
     const inspected = await docker.exec([
       'container',
       'inspect',
       '--format',
-      '{{.Config.Image}}',
+      '{{.Config.Image}} {{json .Config.Env}}',
       builderContainer(name),
     ]);
-    return inspected.code === 0 && inspected.stdout.trim() ? inspected.stdout.trim() : null;
+    const found = inspected.stdout.trim();
+    if (inspected.code !== 0 || !found) return null;
+    const space = found.indexOf(' ');
+    if (space < 0) return { image: found, trust: '' };
+    const env = (JSON.parse(found.slice(space + 1)) as string[] | null) ?? [];
+    const variable = env.find((entry) => entry.startsWith(`${TRUST_VARIABLE}=`));
+    return { image: found.slice(0, space), trust: variable?.slice(TRUST_VARIABLE.length + 1) ?? '' };
   } catch {
     return null;
   }
@@ -114,30 +152,35 @@ const hubName = (image: string) => image.replace(/^(docker\.io\/)?(library\/)?/,
  * Makes sure the builder exists, runs, and has the container limits as they are now, so a builder
  * that was removed, stopped or made under other limits is put right before a build and never
  * builds unlimited. The `docker-container` driver has no process limit of its own, so every limit
- * is set with `docker update` on its container. Returns why it cannot, or null.
+ * is set with `docker update` on its container. `trust` is given for the builder of devailoop-agent-base alone,
+ * which pulls the node image from a mirror: no Project's builder gets it. Returns why it cannot, or null.
  */
 export async function ensureBuilder(
   docker: Docker,
   name: string,
   limits: AgentContainerSettings,
   log: (line: string) => void = () => {},
+  trust: RegistryTrust | null = null,
 ) {
   const needs = `It needs ${limits.buildkitImage}, which is pulled from a registry (DEVAILOOP_BUILDKIT_IMAGE names another).`;
   const create = async () => {
-    const created = await docker.exec([
-      'buildx',
-      'create',
-      '--name',
-      name,
-      '--driver',
-      'docker-container',
-      '--driver-opt',
-      `image=${limits.buildkitImage}`,
-      // Replaces buildx's default flags, which allow the network.host entitlement; nothing is allowed here. BuildKit
-      // prunes the builder's cache to this size while it runs.
-      '--buildkitd-flags',
-      BUILDKITD_FLAGS,
-    ]);
+    const created = await withTrustArgs(trust, (trustArgs) =>
+      docker.exec([
+        'buildx',
+        'create',
+        '--name',
+        name,
+        '--driver',
+        'docker-container',
+        '--driver-opt',
+        `image=${limits.buildkitImage}`,
+        // Replaces buildx's default flags, which allow the network.host entitlement; nothing is allowed here. BuildKit
+        // prunes the builder's cache to this size while it runs.
+        '--buildkitd-flags',
+        BUILDKITD_FLAGS,
+        ...trustArgs,
+      ]),
+    );
     return created.code === 0 ? null : `The builder ${name} could not be made: ${errorLine(created.stderr)}. ${needs}`;
   };
   const start = async () => {
@@ -155,13 +198,20 @@ export async function ensureBuilder(
   const problem = await start();
   if (problem) return problem;
 
-  // A builder keeps the image it was made with, so one made before the image was pinned, or under another
-  // DEVAILOOP_BUILDKIT_IMAGE, is made again, keeping its build cache. Nothing builds on it yet: this runs before a build.
-  const ran = await builderImage(docker, name);
-  if (ran !== null && !sameImage(ran, limits.buildkitImage)) {
-    log(
-      `The builder ${name} ran ${ran}, not ${limits.buildkitImage}, so it is made again with ${limits.buildkitImage} (its build cache is kept).`,
-    );
+  // A builder keeps the image and the configuration it was made with, so one made before the image was pinned, under
+  // another DEVAILOOP_BUILDKIT_IMAGE, or with another registry trust than the settings give now, is made again, keeping
+  // its build cache. Nothing builds on it yet: this runs before a build.
+  const made = await builderMade(docker, name);
+  const outdated =
+    made === null
+      ? null
+      : !sameImage(made.image, limits.buildkitImage)
+        ? `The builder ${name} ran ${made.image}, not ${limits.buildkitImage}, so it is made again with ${limits.buildkitImage}`
+        : made.trust !== trustHash(trust)
+          ? `What the builder ${name} trusts for the node image's registry has changed (DEVAILOOP_NODE_IMAGE_MIRROR, DEVAILOOP_MIRROR_CA), so it is made again`
+          : null;
+  if (outdated) {
+    log(`${outdated} (its build cache is kept).`);
     const removed = await docker.exec(['buildx', 'rm', '--keep-state', name]);
     if (removed.code !== 0)
       return `The builder ${name} could not be replaced: ${errorLine(removed.stderr)}. Remove it with "docker buildx rm ${name}".`;

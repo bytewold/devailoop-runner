@@ -7,6 +7,7 @@ export * from './log';
 export * from './compose-revision';
 export * from './update-reasons';
 export * from './sites';
+export * from './url-check';
 
 /** A Project Code is 2 to 10 capital letters or digits, starting with a letter. */
 export const PROJECT_CODE_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;

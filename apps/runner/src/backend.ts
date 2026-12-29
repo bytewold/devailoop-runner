@@ -1,3 +1,4 @@
+import type { UrlCheckOutcome } from '@devailoop/runner-shared';
 import type { EnsureBaseImageInput } from './agent-base';
 import type {
   BuildImageReply,
@@ -152,6 +153,8 @@ export interface ContainerBackend {
   checkSandbox(): Promise<SandboxCheckReply>;
   /** Asks a Local LLM for one token from a container like a session's. */
   checkLocalLlm(request: { host: string; port: number; model: string }): Promise<LocalLlmCheckReply>;
+  /** Requests one URL under `srt` from a container like a command's, with no mount and no credential. */
+  checkUrl(request: { url: string; allowedDomains: string[] }): Promise<UrlCheckOutcome>;
   /** Build a Project's Environment image. `refused` when this backend may not build here. Null when the worker went away. */
   buildEnvironmentImage(
     input: { projectId: number; dockerfile: string },

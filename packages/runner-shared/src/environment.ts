@@ -16,25 +16,69 @@ export const MAX_BUILD_LOG_CHARS = 256 * 1024;
 export const ENVIRONMENT_BUILD_STATES = ['queued', 'building', 'succeeded', 'failed'] as const;
 export type EnvironmentBuildState = (typeof ENVIRONMENT_BUILD_STATES)[number];
 
-/** The Dockerfile's instructions, one per entry, with continued lines joined and comments left out. */
-function instructions(dockerfile: string): string[] {
-  const found: string[] = [];
-  let current = '';
-  for (const raw of dockerfile.split(/\r?\n/)) {
-    const line = raw.trim();
-    // A comment inside a continued instruction is skipped, as Docker does.
-    if (line.startsWith('#') || (line === '' && current === '')) continue;
-    // A backslash continues the line only when it is not itself escaped by another before it.
-    const continued = /(?<!\\)(?:\\\\)*\\$/.test(line);
-    current += `${current ? ' ' : ''}${continued ? line.slice(0, -1).trim() : line}`;
-    if (!continued) {
-      if (current) found.push(current);
-      current = '';
-    }
-  }
-  if (current) found.push(current);
-  return found;
+/*
+ * The check below reads a Dockerfile as BuildKit's parser does (frontend/dockerfile/parser): wherever the two read it
+ * differently, a second FROM or a parser directive can be hidden from the check.
+ */
+
+/** What BuildKit trims from the start of a line (Go's unicode.IsSpace). trim() takes U+FEFF too, and leaves U+0085. */
+const SPACE = '[\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
+const LEADING_SPACE = new RegExp(`^${SPACE}+`);
+const BLANK_OR_COMMENT = new RegExp(`^${SPACE}*(?:#|$)`);
+/** A line ending in one backslash, then at most spaces and tabs, is continued. After two backslashes or more it is not. */
+const CONTINUATION = /(^|[^\\])\\[ \t]*$/;
+
+/** The lines as BuildKit splits them: at each "\n", with the "\r"s before it dropped, and without a byte-order mark. */
+function linesOf(dockerfile: string): string[] {
+  // The lookbehind tries each run of "\r" once, so that a long one cannot make the check slow.
+  return dockerfile
+    .replace(/^\uFEFF/, '')
+    .split('\n')
+    .map((line) => line.replace(/(?<!\r)\r+$/, ''));
 }
+
+/** A line that is part of an instruction, without the backslash that continues it. */
+type Line = { text: string; continued: boolean };
+
+/** The lines instructions are made of: BuildKit skips comments and blank lines, also inside a continued instruction. */
+function instructionLines(dockerfile: string): Line[] {
+  return linesOf(dockerfile)
+    .filter((line) => !BLANK_OR_COMMENT.test(line))
+    .map((line) => ({ text: line.replace(CONTINUATION, '$1'), continued: CONTINUATION.test(line) }));
+}
+
+/** The instruction that starts at `lines[start]`, read to its end or until it holds `enough` characters. */
+function instructionAt(lines: Line[], start: number, enough = Infinity): string {
+  let text = '';
+  for (let index = start; index < lines.length && text.length < enough; index++) {
+    const line = lines[index]!;
+    // Nothing goes between continued lines, so a word split over two lines is one word.
+    text += text ? line.text : line.text.replace(LEADING_SPACE, '');
+    if (!line.continued) break;
+  }
+  return text;
+}
+
+/**
+ * The lines an instruction may start on. Before the first "<" these are exactly where BuildKit starts one. A "<" may
+ * open a heredoc, after whose end BuildKit starts afresh, whatever the lines before seem to continue, so from there on
+ * every line counts: more than BuildKit reads, to be safe, rather than working out where each heredoc ends.
+ */
+function instructionStarts(lines: Line[]): number[] {
+  const starts: number[] = [];
+  let within = false;
+  let heredoc = false;
+  lines.forEach(({ text, continued }, index) => {
+    const blank = text.replace(LEADING_SPACE, '') === '';
+    if (!blank && (heredoc || !within)) starts.push(index);
+    within = continued && (within || !blank);
+    heredoc ||= text.includes('<');
+  });
+  return starts;
+}
+
+const OWN_FROM = new RegExp(`^FROM[\\t\\v\\f\\r ]+${AGENT_BASE_IMAGE}(:latest)?${SPACE}*$`, 'i');
+const ANY_FROM = /^FROM(?:[\t\v\f\r ]|$)/i;
 
 /**
  * Why an Environment's Dockerfile is refused, or null if it may be built. It must build on
@@ -49,25 +93,30 @@ export function environmentProblem(dockerfile: string): string | null {
   // so a directive may follow them. Refuse the "#!" line, and any "key=value" comment line before
   // the first instruction (more than BuildKit reads as directives, to be safe).
   let leading = true;
-  for (const raw of dockerfile.replace(/^﻿/, '').split(/\r?\n/)) {
-    const line = raw.trim();
+  const directive = new RegExp(`^#${SPACE}*[a-z]+\\s*=`, 'i');
+  for (const raw of linesOf(dockerfile)) {
+    const line = raw.replace(LEADING_SPACE, '');
     if (line === '') continue;
     if (!line.startsWith('#')) break;
     if (leading && line.startsWith('#!')) {
       return 'The Environment may not start with a "#!" line. Remove that line.';
     }
     leading = false;
-    if (/^#\s*[a-z]+\s*=/i.test(line)) {
+    if (directive.test(line)) {
       return 'The Environment may not have a parser directive such as "# syntax=". Remove that line.';
     }
   }
-  const all = instructions(dockerfile);
-  const first = all[0];
-  if (!first || !new RegExp(`^FROM\\s+${AGENT_BASE_IMAGE}(:latest)?$`, 'i').test(first)) {
+  const lines = instructionLines(dockerfile);
+  const [first, ...others] = instructionStarts(lines);
+  if (first === undefined || !OWN_FROM.test(instructionAt(lines, first))) {
     return `The Environment must start with "FROM ${AGENT_BASE_IMAGE}", so the Agent's image keeps what the Agent needs.`;
   }
-  if (all.slice(1).some((instruction) => /^FROM\s/i.test(instruction))) {
-    return `The Environment may have only one FROM, "FROM ${AGENT_BASE_IMAGE}". To take files from another image, use COPY --from=<image>.`;
+  const second = others.find((start) => ANY_FROM.test(instructionAt(lines, start, 'FROM '.length)));
+  if (second !== undefined) {
+    const problem = `The Environment may have only one FROM, "FROM ${AGENT_BASE_IMAGE}". To take files from another image, use COPY --from=<image>.`;
+    // After a "<" the line may be no instruction to BuildKit, so say why it is refused all the same.
+    if (!lines.slice(0, second).some(({ text }) => text.includes('<'))) return problem;
+    return `${problem} After a "<", no line may start with "from", even inside a command or a heredoc: put something before it on that line, or join it to the line above.`;
   }
   return null;
 }

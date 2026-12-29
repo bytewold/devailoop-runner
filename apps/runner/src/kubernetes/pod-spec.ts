@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { V1Container, V1Pod, V1Secret, V1Volume, V1VolumeMount } from '@kubernetes/client-node';
-import { PROJECTS_DIR, PROTECTED_PATHS, agentHomeOf, projectDirOf } from '@devailoop/runner-shared';
+import { PROJECTS_DIR, PROTECTED_PATHS, URL_CHECK_SCRIPT, agentHomeOf, projectDirOf } from '@devailoop/runner-shared';
 import {
   EGRESS_MEMORY_MIB,
   EGRESS_RUNTIME_MEMORY_MIB,
@@ -18,6 +18,7 @@ import {
   type AgentContainerSettings,
   commandSandboxSettings,
   sandboxCheckSettings,
+  urlCheckSettings,
   homePartOf,
   projectParts,
 } from '../docker-args';
@@ -62,6 +63,11 @@ export interface PodSettings {
   /** The seccomp profile's path under the kubelet's seccomp folder, used when the limits say `devailoop`. */
   seccompProfile: string;
   limits: AgentContainerSettings;
+  /**
+   * Set when the chart's NetworkPolicies are on: every pod first waits, in the runner's own image, until none of `targets`
+   * (`host:port`) connects, so that nothing in it runs before the network plugin has applied its policy.
+   */
+  networkWait?: { image: string; targets: string[] };
 }
 
 export const DEFAULT_SECCOMP_PROFILE = 'devailoop/agent.json';
@@ -160,15 +166,11 @@ function podOf(
       enableServiceLinks: false,
       hostUsers: false,
       terminationGracePeriodSeconds: 5,
-      ...(input.chainCheck || input.runtime || emptyParents(input.mounts).length
-        ? {
-            initContainers: [
-              ...(input.chainCheck ? [input.chainCheck] : []),
-              ...(input.runtime?.initContainers ?? []),
-              ...emptyParentInit(input.image, input.mounts),
-            ],
-          }
-        : {}),
+      ...initContainersOf(settings, [
+        ...(input.chainCheck ? [input.chainCheck] : []),
+        ...(input.runtime?.initContainers ?? []),
+        ...emptyParentInit(input.image, input.mounts),
+      ]),
       ...(settings.workerNode ? { nodeSelector: { 'kubernetes.io/hostname': settings.workerNode } } : {}),
       ...(settings.pullSecret ? { imagePullSecrets: [{ name: settings.pullSecret }] } : {}),
       securityContext: {
@@ -234,6 +236,46 @@ function podOf(
         : {}),
     },
   };
+}
+
+/** The name of the init container that waits for the pod's NetworkPolicy; the backend tells its failure from the others by it. */
+export const NETWORK_WAIT_INIT = 'network-wait';
+
+/**
+ * A pod's init containers: the wait for its NetworkPolicy first, where there is one, then its own. The wait runs from the
+ * runner's image, never the Agent's, which the Project chooses, and ends before any other container starts, so no program of
+ * the pod has a connection that was opened while its network was still open.
+ */
+function initContainersOf(
+  settings: Pick<PodSettings, 'networkWait'>,
+  own: V1Container[] = [],
+): { initContainers?: V1Container[] } {
+  const wait = settings.networkWait;
+  const all: V1Container[] = [
+    ...(wait
+      ? [
+          {
+            name: NETWORK_WAIT_INIT,
+            image: wait.image,
+            imagePullPolicy: 'IfNotPresent',
+            command: ['node', '/app/dist/network-wait.js'],
+            env: [{ name: 'DEVAILOOP_WAIT_CLOSED', value: wait.targets.join(',') }],
+            terminationMessagePolicy: 'FallbackToLogsOnError',
+            securityContext: {
+              runAsNonRoot: true,
+              runAsUser: NODE_UID,
+              runAsGroup: NODE_UID,
+              allowPrivilegeEscalation: false,
+              readOnlyRootFilesystem: true,
+              capabilities: { drop: ['ALL'] },
+            },
+            resources: { limits: { memory: '128Mi' }, requests: { cpu: '10m', memory: '32Mi' } },
+          },
+        ]
+      : []),
+    ...own,
+  ];
+  return all.length ? { initContainers: all } : {};
 }
 
 type PodMount = { path: string; subPath: string; readOnly?: boolean; empty?: true };
@@ -370,6 +412,7 @@ export const RUNTIME_API = `127.0.0.1:${CONTAINER_RUNTIME_PORT}`;
  * variable of the worker's or the Project's, and no host path: only the working copy (with each protected path laid over it
  * read-only, as a subPath mount of its own, exactly as a session pod's sidecar had it) and an emptyDir, capped, as its data-root,
  * which is not kept between sessions. Only the rootless mode exists here: a privileged sidecar would give the node away.
+ * Switched off: the daemon cannot start in this pod (`NO_CONTAINER_RUNTIME` in backend.ts).
  */
 export function runtimePod(
   settings: PodSettings,
@@ -430,7 +473,7 @@ export function runtimePod(
         runAsGroup: AGENT_UID,
         seccompProfile: { type: 'RuntimeDefault' },
       },
-      initContainers: [
+      ...initContainersOf(settings, [
         ...(!chat && inProjectDirectory(input.project, input.cwd)
           ? [chainCheckInit(input.runnerImage, input.project, input.cwd)]
           : []),
@@ -489,7 +532,7 @@ export function runtimePod(
             ...overlays,
           ],
         },
-      ],
+      ]),
       containers: [
         {
           name: CONTAINER_NAME,
@@ -791,6 +834,19 @@ export function localLlmCheckPod(
   });
 }
 
+/** The pod that requests a URL as a session's command would, with nothing of the data volume. */
+export function urlCheckPod(
+  settings: PodSettings,
+  input: { name: string; image: string; instance?: string; url: string; allowedDomains: string[] },
+): V1Pod {
+  return podOf(settings, {
+    name: input.name,
+    instance: input.instance,
+    image: input.image,
+    command: ['sh', '-c', URL_CHECK_SCRIPT, 'sh', urlCheckSettings(input.allowedDomains), input.url],
+  });
+}
+
 /** The label of a screenshot pod. It has no session label: it is not a session, so no policy or selector of sessions reaches it. */
 export const SCREENSHOT_LABEL = 'devailoop.screenshot';
 
@@ -809,7 +865,7 @@ export const screenshotSelector = (settings: Pick<PodSettings, 'owner'>) =>
 export function screenshotPod(
   settings: Pick<
     PodSettings,
-    'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode' | 'limits' | 'seccompProfile'
+    'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode' | 'limits' | 'seccompProfile' | 'networkWait'
   >,
   input: { name: string; image: string; instance?: string },
 ): V1Pod {
@@ -839,6 +895,7 @@ export function screenshotPod(
         runAsGroup: AGENT_UID,
         seccompProfile: seccompProfileOf(settings),
       },
+      ...initContainersOf(settings),
       containers: [
         {
           name: CONTAINER_NAME,
@@ -873,7 +930,7 @@ export function screenshotPod(
  * read-only root, no capability and 128Mi of memory, 512Mi for a container runtime's proxy (the counterpart of `egressContainerOptions`). Nothing of the data volume.
  */
 export function egressPod(
-  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode'>,
+  settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode' | 'networkWait'>,
   input: {
     name: string;
     image: string;
@@ -925,6 +982,7 @@ export function egressPod(
         runAsGroup: NODE_UID,
         seccompProfile: { type: 'RuntimeDefault' },
       },
+      ...initContainersOf(settings),
       containers: [
         {
           name: CONTAINER_NAME,

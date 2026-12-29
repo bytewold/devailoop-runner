@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { PassThrough, Readable, Writable } from 'node:stream';
-import { AGENT_BASE_IMAGE, createLogger } from '@devailoop/runner-shared';
+import { AGENT_BASE_IMAGE, createLogger, readUrlCheckOutput } from '@devailoop/runner-shared';
 import {
   type CommandSpec,
   type ContainerBackend,
@@ -31,10 +31,12 @@ import {
   commandPod,
   egressPod,
   CHAIN_CHECK_INIT,
+  NETWORK_WAIT_INIT,
   engineContainerPod,
   engineExecCommand,
   envSecret,
   localLlmCheckPod,
+  urlCheckPod,
   labelValue,
   ownSelector,
   sandboxCheckPod,
@@ -45,6 +47,7 @@ import {
   sessionPod,
 } from './pod-spec';
 import type { V1Pod } from '@kubernetes/client-node';
+import { NETWORK_OPEN_EXIT, NETWORK_WAIT_LIMIT_MS } from '@devailoop/runner-shared/egress';
 
 const runnerLog = createLogger('runner');
 
@@ -74,7 +77,7 @@ export interface KubernetesBackendOptions {
   /** Replaced in tests: how long the sidecar may take before the session is refused. */
   runtimeStartMs?: number;
   /** The operator's container runtime settings, from the runner's environment; sessions that ask for one are refused when off. */
-  containerRuntime?: ReturnType<typeof containerRuntimeSettings>;
+  containerRuntime?: ReturnType<typeof containerRuntimeSettings> | typeof NO_CONTAINER_RUNTIME;
   /** The most page-reading sessions at once; DEVAILOOP_PAGE_READING_SESSIONS, else 8. */
   pageReadingSessions?: number;
   /** Replaced in tests: how long the self-test may take. */
@@ -88,6 +91,17 @@ export interface KubernetesBackend extends ContainerBackend {
   /** Runs a pod with a session pod's labels that tries to connect to each target; the ones it reached, or why it could not run. */
   networkProbe(targets: string[]): Promise<{ reached: string[] } | { problem: string }>;
 }
+
+/**
+ * What `createKubernetesRunner` sets the container runtime to: no session gets one here, whatever the operator set
+ * (DAIL-3395). The rootless daemon of the runtime's pod (`runtimePod`) cannot start: mapping its users takes SETUID and SETGID,
+ * which the pod does not have and the admission policy refuses; the image's sub-id range (from 100000) is not among the pod's
+ * ids; and its network takes /dev/net/tun. The pods and their handling are kept, switched off, until they can run.
+ */
+export const NO_CONTAINER_RUNTIME = {
+  off: 'Kubernetes workers cannot run one, because its rootless Docker daemon cannot start in a pod. Use a Docker worker for this Project (see docs/container-runtime.md)',
+  reason: 'not-supported',
+} as const;
 
 /** How long a session pod with a container runtime may take to get its sidecar going (image pull and the Docker API's wait), before the agent starts. */
 const RUNTIME_START_MS = 3 * 60_000;
@@ -106,6 +120,33 @@ function chainCheckFailure(status: PodStatus): string | null {
       ? firstLine(c.terminated.message)
       : `The working copy was not used: its check failed (exit ${c.terminated.exitCode}).`;
   return null;
+}
+
+/** The pod's wait for its NetworkPolicy failed, so nothing else of it ran; `open` is what it still reached. */
+class NetworkWaitError extends Error {
+  constructor(
+    message: string,
+    readonly open: string[] = [],
+  ) {
+    super(message);
+  }
+}
+
+/** Why the pod's wait for its NetworkPolicy failed, or null while it has not. */
+function networkWaitFailure(status: PodStatus): Error | null {
+  const c = status.init?.find((init) => init.name === NETWORK_WAIT_INIT);
+  if (!c) return null;
+  if (c.waiting && FATAL_WAITING.has(c.waiting.reason))
+    return new Error(`the pod could not start: ${c.waiting.reason}: ${firstLine(c.waiting.message)}`);
+  if (!c.terminated || c.terminated.exitCode === 0) return null;
+  const said = firstLine(c.terminated.message ?? '');
+  const open = c.terminated.exitCode === NETWORK_OPEN_EXIT ? /^reached (.+)$/.exec(said)?.[1]?.split(', ') : undefined;
+  return new NetworkWaitError(
+    open
+      ? `the cluster's network plugin did not close the pod's network within ${NETWORK_WAIT_LIMIT_MS / 1000} seconds: it still connected to ${open.join(', ')}`
+      : `the check of the pod's network failed (exit ${c.terminated.exitCode}${said ? `: ${said}` : ''})`,
+    open,
+  );
 }
 
 /** The sidecar (or the step before it) could not start; the session is refused as having no container runtime, not failed. */
@@ -194,6 +235,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       if (!status) throw new Error('the pod was removed before it started');
       const unchecked = chainCheckFailure(status);
       if (unchecked) throw new ChainRefusedError(unchecked);
+      const open = networkWaitFailure(status);
+      if (open) throw open;
       if (status.started || status.terminated) return status;
       if (runtime) {
         const problem = runtimeStartProblem(status, Date.now() - began > (options.runtimeStartMs ?? RUNTIME_START_MS));
@@ -341,12 +384,16 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
     })().catch((error: Error) =>
       error instanceof ChainRefusedError
         ? fail(error.message)
-        : error instanceof RuntimeStartError
-          ? fail(`The container runtime could not be started: ${error.message}`, {
-              code: 'container-runtime-unavailable',
-              reason: 'failed',
-            })
-          : fail(`the pod ${name} could not be run: ${error.message}`),
+        : error instanceof NetworkWaitError
+          ? fail(
+              `Network check failed: ${error.message}. Nothing was run in the pod; see "Network policies" in docs/kubernetes-worker.md.`,
+            )
+          : error instanceof RuntimeStartError
+            ? fail(`The container runtime could not be started: ${error.message}`, {
+                code: 'container-runtime-unavailable',
+                reason: 'failed',
+              })
+            : fail(`the pod ${name} could not be run: ${error.message}`),
     );
 
     return {
@@ -411,6 +458,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
           if (error instanceof RuntimeStartError) return { problem: error.message, refusal };
           // The check of the working directory says why in its own words, and a link there may mean an escape: not a refusal of the runtime.
           if (error instanceof ChainRefusedError) return { problem: error.message };
+          if (error instanceof NetworkWaitError) return { problem: `Network check failed: ${error.message}` };
           throw error;
         }
       },
@@ -493,7 +541,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
     },
   });
 
-  /** Why a session's container runtime is refused on this runner (the operator's opt-in, DAIL-2151), or null. */
+  /** Why a session's container runtime is refused on this runner, or null. */
   function runtimeRefusal(): { message: string; refusal: ContainerRuntimeRefusal } | null {
     const configured = options.containerRuntime;
     const refuse = (message: string, reason: ContainerRuntimeRefusal['reason']) => ({
@@ -505,10 +553,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
         configured
           ? configured.off
           : 'the operator has not enabled it (DEVAILOOP_CONTAINER_RUNTIME_IMAGE is not set on the runner)',
-        'not-enabled',
+        configured && 'reason' in configured ? configured.reason : 'not-enabled',
       );
     if (configured.settings.mode !== 'rootless')
-      return refuse('Kubernetes workers offer the rootless runtime only, not a privileged one', 'not-supported');
+      return refuse('Kubernetes workers have no privileged runtime', 'not-supported');
     return null;
   }
 
@@ -559,11 +607,11 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
     };
   }
 
-  /** Runs a pod of one of the checks to its end, and returns what it wrote and how it ended. Null when the pod could not run. */
+  /** Runs a pod of one of the checks to its end, and returns what it wrote and how it ended, or why the pod could not run. */
   async function runCheck(
     pod: V1Pod,
     limitMs?: number,
-  ): Promise<{ code: number | null; output: string } | { problem: string }> {
+  ): Promise<{ code: number | null; output: string } | { problem: string; open?: string[] }> {
     const name = pod.metadata?.name ?? '';
     try {
       await api.createPod(pod);
@@ -589,7 +637,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       if (ended === 'late') return { problem: `it took longer than ${Math.round((limitMs ?? 0) / 1000)} seconds` };
       return { code: ended?.exitCode ?? null, output };
     } catch (error) {
-      return { problem: (error as Error).message };
+      const open = error instanceof NetworkWaitError ? error.open : [];
+      return { problem: (error as Error).message, ...(open.length ? { open } : {}) };
     } finally {
       await cleanUp(name, false);
     }
@@ -711,7 +760,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
         }),
         60_000,
       );
-      if ('problem' in result) return result;
+      // A probe pod whose own wait ran out found the same as the probe would: a pod with a session's labels reaching these.
+      if ('problem' in result) return result.open ? { reached: result.open } : result;
       try {
         const failures = (
           JSON.parse(result.output.trim().split('\n').pop() ?? '') as { failures: { check?: string; detail: string }[] }
@@ -910,6 +960,27 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       if ('problem' in result) return { ok: false, kind: 'unreachable', detail: result.problem };
       // The log has both streams; curl says nothing on stderr when it succeeds.
       return localLlmReply({ code: result.code, stdout: result.output, stderr: result.output }, request.model, started);
+    },
+
+    async checkUrl(request) {
+      const reference = await images.reference(AGENT_BASE_IMAGE);
+      if (!reference) return { kind: 'not-run', reason: 'runner' };
+      const result = await runCheck(
+        urlCheckPod(settings, {
+          // The kind of the sandbox check's pod: the chart's admission policy allows no other, and is updated apart from the runner.
+          name: podName('check'),
+          image: reference,
+          instance,
+          url: request.url,
+          allowedDomains: request.allowedDomains,
+        }),
+        90_000,
+      );
+      if ('problem' in result) {
+        log(`the test of a URL could not run in a pod: ${result.problem}`);
+        return { kind: 'not-run', reason: 'runner' };
+      }
+      return readUrlCheckOutput(request.url, result.output);
     },
 
     buildEnvironmentImage: (input, context) => images.buildEnvironmentImage(input, context),

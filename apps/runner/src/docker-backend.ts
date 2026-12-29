@@ -1,4 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   AGENT_BASE_IMAGE,
   ENVIRONMENT_BUILD_TIME_LIMIT_MS,
@@ -6,16 +9,20 @@ import {
   environmentImageTag,
   environmentRepository,
   projectDirOf,
+  type UrlCheckOutcome,
+  readUrlCheckOutput,
 } from '@devailoop/runner-shared';
 import {
   AGENT_BASE_CONTEXT,
   RECIPE_LABEL,
   agentBaseBuildArgs,
   agentBaseDockerfile,
+  mirrorReport,
   agentBaseRecipe,
   candidateBaseTag,
   type EnsureBaseImageInput,
 } from './agent-base';
+import { registryTrust, withCaFolder } from './mirrors';
 import {
   type BuildContext,
   type CommandSpec,
@@ -55,6 +62,7 @@ import {
   engineExecKillArgs,
   execPidFile,
   localLlmCheckArgs,
+  urlCheckArgs,
   sandboxCheckArgs,
   sessionRunArgs,
 } from './docker-args';
@@ -504,9 +512,15 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
   }
 
   /** Runs one `docker buildx build`, with the Dockerfile on stdin and its output as log frames; killed on the time limit or when the worker goes away. */
-  function runDockerBuild(signal: AbortSignal, args: string[], dockerfile: string, say: (text: string) => void) {
+  function runDockerBuild(
+    signal: AbortSignal,
+    args: string[],
+    dockerfile: string,
+    say: (text: string) => void,
+    env: Record<string, string> = {},
+  ) {
     return new Promise<{ code: number | null; timedOut: boolean; gone: boolean }>((resolve) => {
-      const child = docker.spawn(args, {});
+      const child = docker.spawn(args, env);
       let timedOut = false;
       let gone = false;
       const timer = setTimeout(() => {
@@ -873,6 +887,21 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       return localLlmReply({ code, stdout, stderr }, request.model, started);
     },
 
+    async checkUrl(request): Promise<UrlCheckOutcome> {
+      const { stdout, stderr } = await docker.exec(
+        urlCheckArgs({
+          name: containerName('check'),
+          image: options.image,
+          owner: options.dataVolume,
+          instance,
+          url: request.url,
+          allowedDomains: request.allowedDomains,
+          limits,
+        }),
+      );
+      return readUrlCheckOutput(request.url, `${stdout}\n${stderr}`);
+    },
+
     /**
      * Builds a Project's Environment image: to a tag of its own first, which becomes the
      * Project's image only once the sandbox check has passed in it, so a failed build or check
@@ -916,19 +945,27 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         const { base: exportedBase } = prepared;
 
         const killsBefore = await builderOomKills(docker, builder);
-        const built = await runDockerBuild(
-          signal,
-          buildImageArgs({
-            builder,
-            base: exportedBase,
-            tag: candidate,
-            projectId,
-            owner: options.dataVolume,
-            instance,
-          }),
-          dockerfile,
-          say,
-        );
+        // An empty directory for this build alone, as its context: see buildImageArgs for why it is not "-".
+        const contextDir = await mkdtemp(join(tmpdir(), 'devailoop-build-context-'));
+        let built: Awaited<ReturnType<typeof runDockerBuild>>;
+        try {
+          built = await runDockerBuild(
+            signal,
+            buildImageArgs({
+              builder,
+              base: exportedBase,
+              tag: candidate,
+              projectId,
+              owner: options.dataVolume,
+              instance,
+              contextDir,
+            }),
+            dockerfile,
+            say,
+          );
+        } finally {
+          await rm(contextDir, { recursive: true, force: true });
+        }
         if (built.gone) {
           await untagCandidate();
           return null;
@@ -978,10 +1015,12 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     /** Builds devailoop-agent-base from the runner's own recipe unless the image of that name already comes from it. */
     async ensureAgentBase(input: EnsureBaseImageInput, { say, signal }: BuildContext) {
       const contextDir = options.agentBaseDir ?? AGENT_BASE_CONTEXT;
-      const dockerfile = agentBaseDockerfile(input);
+      const dockerfile = agentBaseDockerfile(input, limits);
       const recipe = agentBaseRecipe(dockerfile, contextDir);
       const candidate = candidateBaseTag(randomBytes(6).toString('hex'));
       const untagCandidate = () => docker.exec(['image', 'rm', candidate]);
+
+      const failed = (reason: string) => ({ built: false, reason: `${reason}${mirrorReport(limits)}` }) as const;
 
       // One base build at a time, and never while an Environment build is exporting the base.
       return exclusive(async (): Promise<EnsureBaseImageReply | null> => {
@@ -1000,32 +1039,37 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         say(`Building ${AGENT_BASE_IMAGE} with Claude Code ${input.sdkVersion}...\n`);
         const before = await baseImageId(docker, AGENT_BASE_IMAGE);
         try {
-          const builderProblem = await ensureBuilder(docker, baseBuilder, limits, log);
+          // Only here: the node image is the one thing that comes from the mirror's registry.
+          const trust = registryTrust(limits);
+          const builderProblem = await ensureBuilder(docker, baseBuilder, limits, log, trust);
           if (builderProblem) {
             say(`${builderProblem}\n`);
-            return { built: false, reason: builderProblem };
+            return failed(builderProblem);
           }
           if (signal.aborted) return null;
           const killsBefore = await builderOomKills(docker, baseBuilder);
-          const built = await runDockerBuild(
-            signal,
-            agentBaseBuildArgs({
-              builder: baseBuilder,
-              tag: candidate,
-              sdkVersion: input.sdkVersion,
-              recipe,
-              contextDir,
-            }),
-            dockerfile,
-            say,
+          const built = await withCaFolder(trust, (env) =>
+            runDockerBuild(
+              signal,
+              agentBaseBuildArgs({
+                builder: baseBuilder,
+                tag: candidate,
+                sdkVersion: input.sdkVersion,
+                recipe,
+                contextDir,
+              }),
+              dockerfile,
+              say,
+              env,
+            ),
           );
           if (built.gone) return null;
           if (built.code !== 0) {
             if (!built.timedOut && (await builderRanOutOfMemory(docker, baseBuilder, killsBefore))) {
               say(`${memoryReason}\n`);
-              return { built: false, reason: memoryReason };
+              return failed(memoryReason);
             }
-            return { built: false, reason: failedBuildReason(built) };
+            return failed(failedBuildReason(built));
           }
           say("\nChecking that the Agent's sandbox works in the new image...\n");
           let check: SandboxCheckReply;
@@ -1036,18 +1080,12 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           }
           if (!check.available) {
             say(`The sandbox check failed: ${check.reason}\n`);
-            return {
-              built: false,
-              reason: `The image built, but the Agent's sandbox cannot work in it. ${check.reason}`,
-            };
+            return failed(`The image built, but the Agent's sandbox cannot work in it. ${check.reason}`);
           }
           say('The sandbox check passed.\n');
           const tagged = await docker.exec(['image', 'tag', candidate, AGENT_BASE_IMAGE]);
           if (tagged.code !== 0)
-            return {
-              built: false,
-              reason: `The image could not be tagged ${AGENT_BASE_IMAGE}: ${firstLine(tagged.stderr)}`,
-            };
+            return failed(`The image could not be tagged ${AGENT_BASE_IMAGE}: ${firstLine(tagged.stderr)}`);
           say(`Tagged ${AGENT_BASE_IMAGE}.\n`);
           // The image the name left is of no use any more. Never by force: one a container uses stays.
           const after = await baseImageId(docker, AGENT_BASE_IMAGE);

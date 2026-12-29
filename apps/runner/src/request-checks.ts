@@ -4,6 +4,7 @@ import {
   RELEVANCE_CHECKS_DIR,
   PROJECTS_DIR,
   WORKING_COPIES_DIR,
+  checkUrlProblem,
 } from '@devailoop/runner-shared';
 import { type EngineProfile, profileOf } from './engines';
 
@@ -14,6 +15,19 @@ export const DATA_DIR = '/data';
 
 /** The working directory of a chat that has no working copy. A container gets an empty read-only one of its own, never this directory of the volume, which every Project shares. */
 export const CHAT_DIR = `${DATA_DIR}/${CHAT_WITHOUT_WORKING_COPY_DIR}`;
+
+/** Why the allowed domains of a sandbox are refused, or null. */
+function domainsProblem(allowedDomains: unknown): string | null {
+  if (
+    !Array.isArray(allowedDomains) ||
+    allowedDomains.some(
+      (d) => typeof d !== 'string' || d.length === 0 || d.length > 253 || /[\u0000-\u001f\u007f\s]/.test(d),
+    )
+  ) {
+    return 'the allowed domains must be a list of plain names';
+  }
+  return null;
+}
 
 /**
  * The environment a session may be given. Anything else the worker sends is dropped, so the
@@ -93,14 +107,8 @@ export function commandListsProblem(input: {
       (p) => typeof p === 'string' && p.startsWith('/') && p.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(p),
     );
   if ('denyWrite' in input && !absolute(input.denyWrite)) return 'the denied writes must be a list of absolute paths';
-  if (
-    !Array.isArray(allowedDomains) ||
-    allowedDomains.some(
-      (d) => typeof d !== 'string' || d.length === 0 || d.length > 253 || /[\u0000-\u001f\u007f\s]/.test(d),
-    )
-  ) {
-    return 'the allowed domains must be a list of plain names';
-  }
+  const domains = domainsProblem(allowedDomains);
+  if (domains) return domains;
   if (
     !Array.isArray(denyRead) ||
     denyRead.some(
@@ -110,6 +118,11 @@ export function commandListsProblem(input: {
     return 'the denied reads must be a list of absolute paths';
   }
   return null;
+}
+
+/** Why a test of a URL is refused, or null. */
+export function urlCheckProblem(input: { url: unknown; allowedDomains: unknown }): string | null {
+  return checkUrlProblem(input.url) ?? domainsProblem(input.allowedDomains);
 }
 
 /**

@@ -27,6 +27,8 @@ import {
   type NoticeFrame,
 } from './protocol';
 
+import type { UrlCheckOutcome } from '@devailoop/runner-shared';
+
 export type {
   BuildImageReply,
   EnsureBaseImageReply,
@@ -298,6 +300,17 @@ export function checkLocalLlmInContainer(
   llm: { host: string; port: number; model: string },
 ): Promise<LocalLlmCheckReply> {
   return ask<LocalLlmCheckReply>(address, { kind: 'check-local-llm', ...llm }, 240_000);
+}
+
+/**
+ * Has the runner (protocol 11) request a URL from a container like a command's, under `srt` with these allowed
+ * domains. Throws when the runner could not be asked or refused.
+ */
+export function checkUrlInContainer(
+  address: string,
+  check: { url: string; allowedDomains: string[] },
+): Promise<UrlCheckOutcome> {
+  return ask<UrlCheckOutcome>(address, { kind: 'check-url', ...check }, 180_000);
 }
 
 /**

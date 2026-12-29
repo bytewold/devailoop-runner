@@ -5,6 +5,7 @@ import {
   ContainerProcess,
   bindInstanceInContainer,
   checkLocalLlmInContainer,
+  checkUrlInContainer,
   checkSandboxInContainer,
   runCommandInContainer,
 } from '../src/client';
@@ -515,6 +516,26 @@ describe('leftover containers', () => {
       ['container', 'inspect', '--format', '{{.Id}}\t{{index .Config.Labels "devailoop.owner"}}', 'aaa', 'bbb'],
       ['rm', '--force', 'aaa', 'bbb'],
     ]);
+  });
+});
+
+describe('testing a URL through the runner', () => {
+  const check = { url: 'https://example.org/', allowedDomains: ['example.org'] };
+
+  it('reads what the script in the container found', async () => {
+    const { docker, execs } = fakeDocker(ECHO, {
+      run: { code: 0, stdout: '', stderr: '\nDEVAILOOP-URL-CHECK 0 200 200 0.25\nDEVAILOOP-URL-REDIRECT \n' },
+    });
+    expect(await checkUrlInContainer(await listen(docker), check)).toEqual({ kind: 'answered', status: 200, ms: 250 });
+    expect(execs.find((args) => args[0] === 'run')!.at(-1)).toBe(check.url);
+  });
+
+  it('refuses a URL that is not http or https before any container', async () => {
+    const { docker, execs } = fakeDocker(ECHO);
+    await expect(checkUrlInContainer(await listen(docker), { ...check, url: 'file:///x' })).rejects.toThrow(
+      /http or https/,
+    );
+    expect(execs.some((args) => args[0] === 'run')).toBe(false);
   });
 });
 

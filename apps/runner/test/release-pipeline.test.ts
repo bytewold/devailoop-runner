@@ -1,8 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
@@ -16,7 +17,27 @@ interface Lookup {
   repository: string;
   sha: string;
 }
+type Images = Record<string, { digest: string; imageId: string }>;
+interface CandidateLookup extends Lookup {
+  download: (path: string) => Promise<Buffer>;
+  manifest: (digest: string) => Promise<unknown>;
+  version: string;
+}
+interface Found {
+  found?: boolean;
+  unknown?: boolean;
+  reason?: string;
+  refused?: string;
+  link?: string;
+  expires?: string;
+  images?: Images;
+}
 interface Release {
+  RUNTIME_LEGS: string[];
+  RECORD_DAYS: number;
+  CANDIDATE_PACKAGE: string;
+  findCandidate: (args: CandidateLookup) => Promise<Found>;
+  beforeTagNote: (result: Found, args: { sha: string; version: string; repository: string }) => string;
   CI_JOBS: [string, number][];
   checkVersion: (kind: string, version: string, tags: string[]) => { ok: boolean; tag?: string; message?: string };
   checkRunnerCode: (version: string, files: { core: string; worker: string; release: string }) => string | undefined;
@@ -312,6 +333,427 @@ describe.skipIf(!available)('finding a pass through the API', () => {
   });
 });
 
+const digest = (c: string) => `sha256:${c.repeat(64)}`;
+
+/** A zip as upload-artifact makes one: deflated, with the sizes in the central directory only. */
+function zipOf(name: string, text: string): Buffer {
+  const data = deflateRawSync(Buffer.from(text));
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(8, 6);
+  local.writeUInt16LE(8, 8);
+  local.writeUInt16LE(name.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(8, 10);
+  central.writeUInt32LE(data.length, 20);
+  central.writeUInt16LE(name.length, 28);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(30 + name.length + data.length, 16);
+  return Buffer.concat([local, Buffer.from(name), data, central, Buffer.from(name), end]);
+}
+
+const IMAGES: Images = {
+  amd64: { digest: digest('1'), imageId: digest('2') },
+  arm64: { digest: digest('3'), imageId: digest('4') },
+};
+const legs = (conclusions: Record<string, string> = {}): Job[] =>
+  release.RUNTIME_LEGS.map((name) => ({ name, conclusion: conclusions[name] ?? 'success' }));
+
+/** A record.json that differs from the good one of run 5 in `over`. */
+const recordOf = (over: Record<string, unknown>): string =>
+  JSON.stringify({ version: '1.2.3', commit: SHA, run: '5', attempt: '1', images: IMAGES, ...over });
+
+interface WorldRun {
+  id?: number;
+  attempt?: number;
+  /** The record.json of the run; by default the one that matches the run and IMAGES. */
+  record?: string | undefined;
+  run?: Run;
+  jobs?: Job[];
+  expired?: boolean;
+}
+type World = WorldRun & { sha?: string; version?: string; runs?: WorldRun[]; images?: Images };
+
+/** GitHub and the registry as a passing by-hand run on main leaves them, with what each option changes. */
+function candidateWorld(options: World = {}): CandidateLookup {
+  const sha = options.sha ?? SHA;
+  const version = options.version ?? '1.2.3';
+  const runs = (options.runs ?? [options]).map((r) => {
+    const id = r.id ?? 5;
+    const attempt = r.attempt ?? 1;
+    return {
+      run: {
+        id,
+        run_number: id,
+        run_attempt: attempt,
+        html_url: `https://github.com/run/${id}`,
+        path: '.github/workflows/container-runtime.yml',
+        head_sha: sha,
+        event: 'workflow_dispatch',
+        head_branch: 'main',
+        head_repository: { full_name: REPO },
+        status: 'completed',
+        conclusion: 'success',
+        ...r.run,
+      },
+      jobs: r.jobs ?? legs(),
+      artifacts: [
+        {
+          id,
+          name: `runner-candidate-record-${attempt}`,
+          expired: r.expired ?? false,
+          expires_at: '2030-01-08T10:00:00Z',
+        },
+      ],
+      record:
+        r.record ?? JSON.stringify({ version, commit: sha, run: String(id), attempt: String(attempt), images: IMAGES }),
+    };
+  });
+  const images = options.images ?? IMAGES;
+  const byId = (id: string | undefined) => runs.find((r) => String(r.run.id) === id)!;
+  const list = (key: string, items: unknown[]) => Promise.resolve({ total_count: items.length, [key]: items });
+  return {
+    repository: REPO,
+    sha,
+    version,
+    api: (path) => {
+      if (path.includes('/workflows/container-runtime.yml/runs')) {
+        const all = runs.map((r) => r.run);
+        return list('workflow_runs', all);
+      }
+      const [, id, what] = /runs\/(\d+)\/(jobs|artifacts)/.exec(path) ?? [];
+      return what === 'jobs' ? list('jobs', byId(id).jobs) : list('artifacts', byId(id).artifacts);
+    },
+    download: (path) => Promise.resolve(zipOf('record.json', byId(/artifacts\/(\d+)\/zip/.exec(path)?.[1]).record)),
+    // The registry holds `images`: an index for each, whose linux manifest has the image ID as its config.
+    manifest: (ref) => {
+      for (const [arch, image] of Object.entries(images)) {
+        const manifest = digest(arch === 'amd64' ? 'a' : 'b');
+        if (ref === image.digest) {
+          return Promise.resolve({
+            manifests: [
+              { digest: digest('f'), platform: { os: 'unknown', architecture: 'unknown' } },
+              { digest: manifest, platform: { os: 'linux', architecture: arch } },
+            ],
+          });
+        }
+        if (ref === manifest) return Promise.resolve({ config: { digest: image.imageId } });
+      }
+      return Promise.reject(new Error('the registry answered 404'));
+    },
+  };
+}
+
+describe.skipIf(!available)('the images a by-hand run tested', () => {
+  const find = (options?: World) => release.findCandidate(candidateWorld(options));
+  const firstLeg = () => release.RUNTIME_LEGS[0]!;
+
+  it('are published when all four legs passed and the registry holds them with the recorded IDs', async () => {
+    expect(await find()).toEqual({
+      found: true,
+      link: '[run #5](https://github.com/run/5)',
+      expires: '2030-01-08T10:00:00Z',
+      images: IMAGES,
+    });
+  });
+
+  it.each([
+    ['a missing leg', () => ({ jobs: legs().slice(1) })],
+    ['a failed leg', () => ({ jobs: legs({ [firstLeg()]: 'failure' }) })],
+    ['a skipped leg', () => ({ jobs: legs({ [firstLeg()]: 'skipped' }) })],
+    ['a run on a branch', () => ({ run: { head_branch: 'feature' } })],
+    ['a run of another commit', () => ({ run: { head_sha: 'b'.repeat(40) } })],
+    ['a run that did not succeed', () => ({ run: { conclusion: 'failure' } })],
+    ['a run that was not by hand', () => ({ run: { event: 'push' } })],
+  ] as [string, () => World][])('are not published after %s', async (_name, options) => {
+    expect(await find(options())).toEqual({
+      found: false,
+      reason: `no container-runtime run started by hand on main passed at commit ${SHA.slice(0, 7)}`,
+    });
+  });
+
+  it.each([
+    ['an expired record', { expired: true }],
+    ['a record that is not JSON', { record: 'nothing' }],
+    ['a record of another version', { record: recordOf({ version: '1.2.2' }) }],
+    ['a record of another commit', { record: recordOf({ commit: 'b'.repeat(40) }) }],
+    ['a record of another attempt', { record: recordOf({ attempt: '2' }) }],
+    ['a record of another run', { record: recordOf({ run: '6' }) }],
+    ['a record with no arm64 image', { record: recordOf({ images: { amd64: IMAGES['amd64'] } }) }],
+    ['a digest that is no digest', { record: recordOf({ images: { ...IMAGES, amd64: { digest: 'latest' } } }) }],
+  ] as [string, World][])('are not published with %s', async (_name, options) => {
+    const result = await find(options);
+    expect(result.found).toBe(false);
+    expect(result.reason).toContain('record of the tested images is missing or unreadable');
+  });
+
+  it('are not published when they can no longer be pulled', async () => {
+    const result = await find({ images: {} });
+    expect(result.found).toBe(false);
+    expect(result.reason).toContain('can no longer be pulled');
+  });
+
+  it('refuse the release when the registry holds other IDs than the record', async () => {
+    const result = await find({ images: { ...IMAGES, arm64: { digest: digest('3'), imageId: digest('9') } } });
+    expect(result.found).toBeUndefined();
+    expect(result.refused).toContain(`the arm64 image ${digest('3')}`);
+    expect(result.refused).toContain(digest('9'));
+    expect(result.refused).toContain(digest('4'));
+    expect(result.refused).toContain('artifacts of every by-hand container-runtime run on this commit');
+    expect(result.refused).toContain("that run's is runner-candidate-record-1;");
+  });
+
+  it('are built and tested in the release when GitHub cannot be asked', async () => {
+    const api = () => Promise.reject(new Error('GET /x answered 403'));
+    expect(await release.findCandidate({ ...candidateWorld(), api })).toEqual({
+      found: false,
+      unknown: true,
+      reason: 'GitHub did not say whether the tests had passed (GET /x answered 403)',
+    });
+  });
+
+  it('come from the newest run that has them, never from two runs', async () => {
+    const result = await find({ runs: [{ id: 5 }, { id: 8, expired: true }, { id: 7 }] });
+    expect(result.link).toBe('[run #7](https://github.com/run/7)');
+  });
+
+  // What the messages and docs/ci-cd.md tell a person who wants the release to build its own images.
+  it('are built in the release only when no passing run has a record any more', async () => {
+    const gone = { id: 8, expired: true };
+    expect((await find({ runs: [{ id: 5 }, gone] })).link).toBe('[run #5](https://github.com/run/5)');
+    expect((await find({ runs: [{ id: 5, expired: true }, gone] })).found).toBe(false);
+  });
+
+  it('are those of the record of the latest attempt, after failed jobs were re-run', async () => {
+    expect((await find({ attempt: 3 })).found).toBe(true);
+  });
+
+  it('are described before the tag, with what to do when there are none', async () => {
+    const note = (result: Found) => release.beforeTagNote(result, { sha: SHA, version: '1.2.3', repository: REPO });
+    const passed = note(await find());
+    expect(passed).toContain('**Container runtime tests: passed**');
+    expect(passed).toContain('until 2030-01-08 10:00 UTC');
+    const none = note(await find({ jobs: [] }));
+    expect(none).toContain('no passing run found for aaaaaaa');
+    expect(none).toContain('gh workflow run container-runtime --ref main');
+    expect(none).toContain('1.2.3 is used up');
+    expect(note(await find({ expired: true }))).toContain('no usable run for aaaaaaa**, because');
+  });
+});
+
+// `release.mjs candidate` as the guard runs it, with `fetch` answering from a list of routes: any other URL, or
+// another token, is a 404. The world is the same as the one findCandidate is tested in.
+describe.skipIf(!available)('the candidate command, run against GitHub and ghcr', () => {
+  interface Route {
+    auth: string;
+    body: string;
+  }
+  const api = `https://api.github.com`;
+  const registry = 'https://ghcr.io/v2/bytewold/devailoop-runner-candidate/manifests/';
+  const basic = `Basic ${Buffer.from('someone:run-token').toString('base64')}`;
+  const stub = `
+import { readFileSync } from 'node:fs';
+const routes = JSON.parse(readFileSync(process.env.ROUTES, 'utf8'));
+globalThis.fetch = async (url, init = {}) => {
+  const route = routes[url];
+  if (!route || init.headers?.Authorization !== route.auth) return new Response('', { status: 404 });
+  return new Response(Buffer.from(route.body, 'base64'));
+};`;
+
+  async function routesOf(world: CandidateLookup): Promise<Record<string, Route>> {
+    const routes: Record<string, Route> = {};
+    const add = (url: string, auth: string, body: Buffer | object) => {
+      const bytes = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+      routes[url] = { auth, body: bytes.toString('base64') };
+    };
+    for (const path of [
+      `/repos/${REPO}/actions/workflows/container-runtime.yml/runs?head_sha=${SHA}&event=workflow_dispatch&`,
+      `/repos/${REPO}/actions/runs/5/jobs?filter=latest&`,
+      `/repos/${REPO}/actions/runs/5/artifacts?`,
+    ]) {
+      const url = `${path}per_page=100&page=1`;
+      add(`${api}${url}`, 'Bearer run-token', (await world.api(url)) as object);
+    }
+    const zip = `/repos/${REPO}/actions/artifacts/5/zip`;
+    add(`${api}${zip}`, 'Bearer run-token', await world.download(zip));
+    add('https://ghcr.io/token?service=ghcr.io&scope=repository:bytewold/devailoop-runner-candidate:pull', basic, {
+      token: 'registry-token',
+    });
+    for (const ref of [digest('1'), digest('3'), digest('a'), digest('b')]) {
+      add(`${registry}${ref}`, 'Bearer registry-token', (await world.manifest(ref)) as object);
+    }
+    return routes;
+  }
+
+  function run(routes: Record<string, Route>) {
+    const dir = mkdtempSync(join(tmpdir(), 'release-candidate-'));
+    try {
+      const file = (name: string, text: string) => {
+        writeFileSync(join(dir, name), text);
+        return join(dir, name);
+      };
+      const out = file('output', '');
+      const summary = file('summary', '');
+      const preload = pathToFileURL(file('fetch.mjs', stub)).href;
+      const result = spawnSync('node', ['--import', preload, join(root, 'infra/release.mjs'), 'candidate'], {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          ROUTES: file('routes.json', JSON.stringify(routes)),
+          TAG: 'runner-v1.2.3',
+          GITHUB_SHA: SHA,
+          GITHUB_REPOSITORY: REPO,
+          GITHUB_ACTOR: 'someone',
+          GH_TOKEN: 'run-token',
+          GITHUB_OUTPUT: out,
+          GITHUB_STEP_SUMMARY: summary,
+        },
+      });
+      return {
+        status: result.status,
+        text: result.stdout + result.stderr,
+        output: readFileSync(out, 'utf8').split('\n').filter(Boolean),
+        summary: readFileSync(summary, 'utf8'),
+      };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('writes the outputs the guard job of images.yml reads, for a good record', async () => {
+    const result = run(await routesOf(candidateWorld()));
+    expect(result.status, result.text).toBe(0);
+    expect(result.output).toEqual([
+      'candidate=true',
+      `candidate-amd64=${digest('1')}`,
+      `candidate-id-amd64=${digest('2')}`,
+      `candidate-arm64=${digest('3')}`,
+      `candidate-id-arm64=${digest('4')}`,
+    ]);
+    expect(result.summary).toContain('**Container runtime tests: skipped, already passed.**');
+    const images = parse(read('.github/workflows/images.yml')) as {
+      jobs: { guard: { outputs: Record<string, string> } };
+    };
+    const named = Object.values(images.jobs.guard.outputs).flatMap(
+      (value) => /steps\.candidate\.outputs\.([a-z0-9-]+)/.exec(value)?.[1] ?? [],
+    );
+    expect(named.sort()).toEqual(result.output.map((line) => line.split('=')[0]).sort());
+  });
+
+  it('refuses the release when the record contradicts the registry', async () => {
+    const images = { ...IMAGES, arm64: { digest: digest('3'), imageId: digest('9') } };
+    const result = run(await routesOf(candidateWorld({ images })));
+    expect(result.status).toBe(1);
+    expect(result.output).toEqual([]);
+    expect(result.summary).toContain('### Release refused');
+    expect(result.summary).toContain(digest('9'));
+  });
+
+  it('builds and tests in the release when the registry no longer has an image', async () => {
+    const routes = await routesOf(candidateWorld());
+    delete routes[`${registry}${digest('3')}`];
+    const result = run(routes);
+    expect(result.status, result.text).toBe(0);
+    expect(result.output).toEqual(['candidate=false']);
+    expect(result.summary).toContain('can no longer be pulled (the registry answered 404)');
+  });
+});
+
+// The two scripts that need ghcr and Docker, with stand-ins for both on the PATH.
+const hasJq = spawnSync('jq', ['--version']).status === 0;
+const inStandIn = <T>(commands: Record<string, string>, use: (dir: string, path: string) => T): T => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-stand-in-'));
+  try {
+    for (const [name, script] of Object.entries(commands)) {
+      writeFileSync(join(dir, name), `#!/bin/bash\n${script}\n`);
+      chmodSync(join(dir, name), 0o755);
+    }
+    return use(dir, `${dir}:${process.env['PATH'] ?? ''}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+describe.skipIf(!available || !hasJq)('docker/pull-runner-candidate.sh', () => {
+  // Notes each call with the login's directory, and answers as the registry would.
+  const docker = `echo "$* [$DOCKER_CONFIG]" >> "$LOG"
+case "$*" in
+  "buildx imagetools inspect --raw "*@${digest('1')}) echo '{"manifests":[{"digest":"sha256:m","platform":{"os":"linux","architecture":"arm64"}}]}';;
+  "buildx imagetools inspect --raw "*@sha256:m) echo '{"config":{"digest":"${digest('2')}"}}';;
+  "image inspect "*) echo 1.2.3;;
+esac`;
+  const pull = (id: string, version = '1.2.3') =>
+    inStandIn({ docker }, (dir, path) => {
+      const log = join(dir, 'log');
+      const out = join(dir, 'output');
+      writeFileSync(out, '');
+      const script = join(root, 'docker/pull-runner-candidate.sh');
+      const result = spawnSync('bash', [script, digest('1'), id, 'linux/arm64', 'local:tag', version], {
+        encoding: 'utf8',
+        env: {
+          PATH: path,
+          // The script's mktemp must use the tests' temporary folder: /tmp may not be writable.
+          TMPDIR: tmpdir(),
+          LOG: log,
+          GITHUB_OUTPUT: out,
+          GITHUB_ACTOR: 'someone',
+          GITHUB_REPOSITORY_OWNER: 'Owner',
+          REGISTRY_TOKEN: 'secret-token',
+        },
+      });
+      const calls = readFileSync(log, 'utf8');
+      const config = /\[(.+)\]/.exec(calls)?.[1] ?? '';
+      return {
+        status: result.status,
+        text: result.stdout + result.stderr,
+        calls,
+        config,
+        configLeft: existsSync(config),
+        output: readFileSync(out, 'utf8'),
+      };
+    });
+
+  it('pulls the platform by digest, tags it, and leaves no login behind', () => {
+    const result = pull(digest('2'));
+    expect(result.status, result.text).toBe(0);
+    expect(result.output).toBe(`imageid=${digest('2')}\n`);
+    const image = 'ghcr.io/owner/devailoop-runner-candidate@sha256:m';
+    expect(result.calls).toContain(`pull --quiet --platform linux/arm64 ${image}`);
+    expect(result.calls).toContain(`tag ${image} local:tag`);
+    expect(result.calls).not.toContain('secret-token');
+    expect(result.config).not.toBe('');
+    expect(result.configLeft).toBe(false);
+  });
+
+  it('fails on another image ID or version, and says to re-run all jobs', () => {
+    for (const result of [pull(digest('9')), pull(digest('2'), '1.2.4')]) {
+      expect(result.status).toBe(1);
+      expect(result.text).toContain('Re-run all jobs');
+      expect(result.output).toBe('');
+      expect(result.configLeft).toBe(false);
+    }
+    expect(pull(digest('9')).calls).not.toContain('pull --quiet');
+  });
+});
+
+describe.skipIf(!available || !hasJq)('docker/check-package-private.sh', () => {
+  const check = (curl: string) =>
+    inStandIn({ curl }, (_dir, path) => {
+      const script = join(root, 'docker/check-package-private.sh');
+      return spawnSync('bash', [script, 'owner/devailoop-runner-candidate'], { env: { PATH: path } }).status;
+    });
+
+  it('fails only when the package can be read with no login', () => {
+    expect(check(`echo '{"token":"t"}'`)).toBe(1);
+    expect(check(`echo '{"errors":[]}'`)).toBe(0);
+    expect(check(`[[ "$*" == *tags/list ]] && exit 22; echo '{"token":"t"}'`)).toBe(0);
+    expect(check('exit 7')).toBe(0);
+  });
+});
+
 describe.skipIf(!available)('the plan, run in a repository', () => {
   let dir = '';
   let work = '';
@@ -344,6 +786,95 @@ describe.skipIf(!available)('the plan, run in a repository', () => {
     sha = git(work, 'rev-parse', 'HEAD');
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  const record = (env: Record<string, string> = {}) => {
+    const out = join(dir, 'output');
+    const summary = join(dir, 'summary');
+    const file = join(dir, 'candidate', 'record.json');
+    writeFileSync(out, '');
+    writeFileSync(summary, '');
+    rmSync(file, { force: true });
+    const result = spawnSync('node', [join(root, 'infra/release.mjs'), 'record'], {
+      cwd: work,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env['PATH'] ?? '',
+        HOME: dir,
+        GITHUB_SHA: sha,
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_RUN_ID: '5',
+        GITHUB_RUN_ATTEMPT: '2',
+        GITHUB_OUTPUT: out,
+        GITHUB_STEP_SUMMARY: summary,
+        BUILD_RESULT: 'success',
+        TESTS_RESULT: 'success',
+        DIGEST_AMD64: digest('1'),
+        ID_AMD64: digest('2'),
+        DIGEST_ARM64: digest('3'),
+        ID_ARM64: digest('4'),
+        RECORD: file,
+        ...OFFLINE,
+        ...env,
+      },
+    });
+    return {
+      status: result.status,
+      text: result.stdout + result.stderr,
+      summary: readFileSync(summary, 'utf8'),
+      output: readFileSync(out, 'utf8'),
+      record: existsSync(file) ? readFileSync(file, 'utf8') : undefined,
+    };
+  };
+  const codeVersion = () =>
+    /RECOMMENDED_RUNNER_VERSION = '([^']+)'/.exec(read('packages/core/src/runner-version.ts'))?.[1] ?? '';
+
+  it('writes a record that a release of the same commit and version accepts, and says what to do next', async () => {
+    const result = record();
+    expect(result.status, result.text).toBe(0);
+    expect(result.output).toContain('written=true');
+    expect(result.summary).toContain(`**Runner ${codeVersion()} is ready to release from commit ${sha.slice(0, 7)}.**`);
+    expect(result.summary).toContain(`| linux/arm64 | \`${digest('3')}\` | \`${digest('4')}\` |`);
+    const world = candidateWorld({ sha, record: result.record, attempt: 2, version: codeVersion() });
+    expect(await release.findCandidate(world)).toMatchObject({
+      found: true,
+      images: { amd64: { digest: digest('1'), imageId: digest('2') } },
+    });
+  });
+
+  it('writes no record when a leg or the build failed, and says there is no release candidate', () => {
+    const failures: Record<string, string>[] = [
+      { TESTS_RESULT: 'failure' },
+      { BUILD_RESULT: 'failure', TESTS_RESULT: 'skipped' },
+    ];
+    for (const env of failures) {
+      const result = record(env);
+      expect(result.status, result.text).toBe(0);
+      expect(result.record).toBeUndefined();
+      expect(result.output).not.toContain('written');
+      expect(result.summary).toContain('**No release candidate.** Failed:');
+    }
+  });
+
+  it('writes no record of images that have no digest', () => {
+    const result = record({ ID_ARM64: '' });
+    expect(result.status).toBe(1);
+    expect(result.record).toBeUndefined();
+  });
+
+  it('says that the version is already released, not that it is ready', () => {
+    git(work, 'tag', `runner-v${codeVersion()}`);
+    const result = record();
+    git(work, 'tag', '-d', `runner-v${codeVersion()}`);
+    expect(result.summary).toContain('is already released');
+    expect(result.summary).not.toContain('ready to release');
+  });
+
+  it('tells a runner release before the tag that it cannot say whether the tests passed, and goes on', () => {
+    const result = plan({ VERSION: codeVersion(), KIND: 'runner' });
+    expect(result.status, result.text).toBe(0);
+    expect(result.summary).toContain('**Container runtime tests: unknown.**');
+    expect(result.output).toContain(`tag=runner-v${codeVersion()}`);
+  });
 
   const plan = (env: Record<string, string>) => {
     const out = join(dir, 'output');
@@ -430,6 +961,33 @@ describe.skipIf(!available)('the gate, run as images.yml runs it', () => {
     expect(result.text).toContain('is not a release tag name');
   });
 
+  it('builds and tests in the release when the earlier runs cannot be read', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'release-candidate-'));
+    const out = join(dir, 'output');
+    const summary = join(dir, 'summary');
+    const run = (tag: string) =>
+      spawnSync('node', [join(root, 'infra/release.mjs'), 'candidate'], {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env['PATH'] ?? '',
+          GITHUB_SHA: SHA,
+          GITHUB_REPOSITORY: REPO,
+          GITHUB_OUTPUT: out,
+          GITHUB_STEP_SUMMARY: summary,
+          TAG: tag,
+          ...OFFLINE,
+        },
+      });
+    try {
+      expect(run('runner-v1.2.3').status).toBe(0);
+      expect(readFileSync(out, 'utf8')).toBe('candidate=false\n');
+      expect(readFileSync(summary, 'utf8')).toContain('running in this release run');
+      expect(run('v1.2.3').status).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed when the result of ci cannot be read, and says why nothing is published', () => {
     const result = gate({ TAG: 'v1.2.3' });
     expect(result.status).toBe(1);
@@ -449,8 +1007,11 @@ describe.skipIf(!available)('the workflows', () => {
     with?: Record<string, unknown>;
   }
   interface WorkflowJob {
+    name?: string;
     needs?: string | string[];
+    if?: string;
     uses?: string;
+    strategy?: { matrix: { arch: string[]; mode: string[] } };
     environment?: string;
     permissions?: Record<string, string>;
     secrets?: unknown;
@@ -479,7 +1040,7 @@ describe.skipIf(!available)('the workflows', () => {
       expect(job.uses).toBe('./.github/workflows/release.yml');
       expect(job.secrets).toBeUndefined();
       expect(job.with).toEqual({ kind, version: '${{ inputs.version }}' });
-      expect(job.permissions).toEqual({ contents: 'read', actions: 'read' });
+      expect(job.permissions).toEqual({ contents: 'read', actions: 'read', packages: 'read' });
     },
   );
 
@@ -543,11 +1104,125 @@ describe.skipIf(!available)('the workflows', () => {
     expect(gate).toBeGreaterThan(ancestor);
     expect(steps[gate]?.if).toContain("github.event_name == 'push'");
     expect(steps[gate]?.env?.['TAG']).toBe('${{ github.ref_name }}');
-    expect(guard.permissions).toEqual({ contents: 'read', actions: 'read' });
+    expect(guard.permissions).toEqual({ contents: 'read', actions: 'read', packages: 'read' });
     expect(load('images.yml').jobs['parity']?.with).toEqual({
       arches: 'both',
       'passed-before': "${{ needs.guard.outputs.parity-passed == 'true' }}",
+      'candidate-amd64': '${{ needs.guard.outputs.candidate-amd64 }}',
+      'candidate-arm64': '${{ needs.guard.outputs.candidate-arm64 }}',
+      'candidate-id-amd64': '${{ needs.guard.outputs.candidate-id-amd64 }}',
+      'candidate-id-arm64': '${{ needs.guard.outputs.candidate-id-arm64 }}',
     });
+    const candidate = steps.findIndex((step) => step.run === 'node infra/release.mjs candidate');
+    expect(candidate).toBeGreaterThan(gate);
+    expect(steps[candidate]?.if).toContain("startsWith(github.ref, 'refs/tags/runner-v')");
+  });
+
+  // Evaluates a job's `if:` as GitHub does, for the results of the jobs it needs.
+  interface Scenario {
+    ref: string;
+    event: string;
+    results?: Record<string, string>;
+    found?: string;
+  }
+  const runs = (name: string, { ref, event, results = {}, found }: Scenario) => {
+    const expression = (load('images.yml').jobs[name]?.if ?? '')
+      .replace(/^\$\{\{|\}\}$/g, '')
+      .replace(/(needs|inputs)\.([a-z-]+)/g, "$1['$2']");
+    const needs = Object.fromEntries(
+      ['guard', 'parity', 'container-runtime', 'sigstore-root', 'screenshot'].map((job) => [
+        job,
+        { result: results[job] ?? 'success', outputs: { candidate: found } },
+      ]),
+    );
+    // The workflow's own expression, from this repository, evaluated as JavaScript.
+    const evaluate = new Function(
+      ...['needs', 'inputs', 'github', 'startsWith', 'cancelled', 'failure'],
+      `return ${expression}`,
+    ) as (...args: unknown[]) => unknown;
+    return Boolean(
+      evaluate(
+        needs,
+        {},
+        { ref, event_name: event },
+        (text: string, start: string) => text.startsWith(start),
+        () => false,
+        () => Object.values(results).includes('failure'),
+      ),
+    );
+  };
+  const tag = { ref: 'refs/tags/runner-v1.2.3', event: 'push' };
+  const byHand = { ref: 'refs/heads/main', event: 'workflow_dispatch' };
+  const skipped = { 'container-runtime': 'skipped' };
+
+  it.each(['runner', 'screenshot'])(
+    'runs the %s job without the container runtime legs only for images that passed them',
+    (name) => {
+      expect(runs(name, tag)).toBe(true);
+      expect(runs(name, { ...tag, results: skipped, found: 'true' })).toBe(true);
+      expect(runs(name, { ...tag, results: skipped, found: 'false' })).toBe(false);
+      for (const job of ['guard', 'parity']) {
+        for (const result of ['failure', 'skipped']) {
+          const results = { ...skipped, [job]: result };
+          expect(runs(name, { ...tag, results, found: 'true' }), `${job} ${result}`).toBe(false);
+        }
+      }
+    },
+  );
+
+  it('skips the legs on a runner tag only when a candidate was found, and keeps by-hand runs as they were', () => {
+    expect(runs('container-runtime', { ...tag, found: 'true' })).toBe(false);
+    expect(runs('container-runtime', { ...tag, found: 'false' })).toBe(true);
+    expect(runs('container-runtime', byHand)).toBe(false);
+    expect(runs('runner', { ...byHand, results: { ...skipped, screenshot: 'skipped' } })).toBe(true);
+  });
+
+  it('copies a candidate instead of building it, then checks and signs as ever', () => {
+    const steps = (load('images.yml').jobs['runner']?.steps ?? []) as (Step & { id?: string })[];
+    const at = (name: string) => steps.findIndex((step) => step.name?.startsWith(name));
+    const promote = steps[at('Publish the tested candidate')]!;
+    expect(promote.if).toBe("needs.guard.outputs.candidate == 'true'");
+    expect(promote.run).toContain('imagetools create "${args[@]}" "$IMAGE-candidate@$AMD64" "$IMAGE-candidate@$ARM64"');
+    expect(release.CANDIDATE_PACKAGE).toBe('devailoop-runner-candidate');
+    expect(steps.find((step) => step.id === 'push')?.if).toBe("needs.guard.outputs.candidate != 'true'");
+    expect(at('Publish the tested candidate')).toBeLessThan(at('Check the pushed image'));
+    expect(at('Check the pushed image')).toBeLessThan(at('Sign the image'));
+  });
+
+  it('gives packages: write only to the by-hand job that builds the candidate, on main, with no tests in it', () => {
+    const workflow = load('container-runtime.yml');
+    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    const writers = Object.entries(workflow.jobs).filter(([, job]) =>
+      Object.values(job.permissions ?? {}).includes('write'),
+    );
+    expect(writers.map(([name]) => name)).toEqual(['build']);
+    const build = workflow.jobs['build'] as WorkflowJob;
+    expect(build.if).toBe("${{ github.ref == 'refs/heads/main' }}");
+    expect(JSON.stringify(build)).not.toMatch(/pnpm|vitest|secrets\./);
+    const legsJob = load('container-runtime-tests.yml').jobs['tests'] as WorkflowJob;
+    for (const job of [build, legsJob]) {
+      const checkout = job.steps?.find((step) => step.uses?.startsWith('actions/checkout@'));
+      expect(checkout?.with?.['persist-credentials']).toBe(false);
+    }
+    expect(load('container-runtime-tests.yml').permissions).toEqual({ contents: 'read', packages: 'read' });
+    expect(Object.keys(load('container-runtime-tests.yml').on)).toEqual(['workflow_call']);
+  });
+
+  it('records a run only after all four legs, under the names and for the days the release reads', () => {
+    const jobs = load('container-runtime.yml').jobs;
+    expect(jobs['record']?.needs).toEqual(['build', 'tests']);
+    const upload = jobs['record']?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
+    expect(upload?.with).toMatchObject({
+      name: 'runner-candidate-record-${{ github.run_attempt }}',
+      'retention-days': release.RECORD_DAYS,
+    });
+    expect(upload?.with?.['overwrite']).toBeUndefined();
+    const legsJob = load('container-runtime-tests.yml').jobs['tests'] as WorkflowJob;
+    expect(legsJob.name).toBe('${{ matrix.mode }} ${{ matrix.arch }}');
+    const { arch, mode } = legsJob.strategy!.matrix;
+    expect(release.RUNTIME_LEGS).toEqual(arch.flatMap((a) => mode.map((m) => `tests / ${m} ${a}`)));
+    expect(jobs['tests']?.uses).toBe('./.github/workflows/container-runtime-tests.yml');
   });
 
   it('has runner-source run the same gate, after its ancestor check, on a tag push', () => {

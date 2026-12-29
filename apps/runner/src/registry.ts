@@ -1,3 +1,4 @@
+import { errorMessage } from '@devailoop/runner-shared';
 import { createHash } from 'node:crypto';
 
 /** What a client of the OCI distribution API (a registry) needs: the images the runner pushed, read and removed by name. */
@@ -15,18 +16,35 @@ export interface Manifest {
 
 export type RegistryFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
+/** A request the registry answered with a status that says it failed. Its message holds nothing that was sent. */
+class RegistryError extends Error {}
+
+/**
+ * Why a call to the registry failed, in words that are safe to log. Only the network's causes and the client's own messages
+ * are repeated: another error may quote what was sent or answered, a token included.
+ */
+export function registryFailure(error: unknown): string {
+  if (error instanceof RegistryError) return error.message;
+  // `fetch` says only "fetch failed"; what went wrong is its cause, or one for each address tried.
+  const cause = error instanceof Error ? error.cause : undefined;
+  if (cause instanceof AggregateError) return cause.errors.map(errorMessage).join(', ');
+  if (cause instanceof Error) return cause.message;
+  return `its answer could not be read (${error instanceof Error ? error.name : 'unknown error'})`;
+}
+
+/** A `signal` gives the call up when it aborts, however far it got. */
 export interface RegistryClient {
   /** The manifest a tag or digest names in a repository, or null when there is none. */
-  manifest(repository: string, reference: string): Promise<Manifest | null>;
+  manifest(repository: string, reference: string, signal?: AbortSignal): Promise<Manifest | null>;
   /** The labels of the image a manifest describes (of its first platform, for an index). Empty when it has none. */
-  labels(repository: string, manifest: Manifest): Promise<Record<string, string>>;
-  tags(repository: string): Promise<string[]>;
+  labels(repository: string, manifest: Manifest, signal?: AbortSignal): Promise<Record<string, string>>;
+  tags(repository: string, signal?: AbortSignal): Promise<string[]>;
   /** Stores a manifest again under another tag; its blobs are already in the repository. */
   tag(repository: string, reference: string, manifest: Manifest): Promise<void>;
   /** Deletes a manifest by digest. `unsupported` when the registry does not allow deleting. */
-  remove(repository: string, digest: string): Promise<'removed' | 'unsupported'>;
+  remove(repository: string, digest: string, signal?: AbortSignal): Promise<'removed' | 'unsupported'>;
   /** The repositories the registry lists, or null when it does not list them. */
-  repositories(): Promise<string[] | null>;
+  repositories(signal?: AbortSignal): Promise<string[] | null>;
 }
 
 const MANIFEST_TYPES = [
@@ -85,7 +103,10 @@ export function createRegistryClient(options: {
     const url = new URL(wanted.realm);
     if (wanted.service) url.searchParams.set('service', wanted.service);
     if (wanted.scope) url.searchParams.set('scope', wanted.scope);
-    const answered = await doFetch(url.toString(), { headers: basic ? { authorization: basic } : {} });
+    const answered = await doFetch(url.toString(), {
+      headers: basic ? { authorization: basic } : {},
+      signal: init.signal,
+    });
     if (!answered.ok) return response;
     const { token, access_token } = (await answered.json()) as { token?: string; access_token?: string };
     const given = token ?? access_token;
@@ -95,14 +116,15 @@ export function createRegistryClient(options: {
     return response;
   }
 
-  async function readManifest(repository: string, reference: string): Promise<Manifest | null> {
+  async function readManifest(repository: string, reference: string, signal?: AbortSignal): Promise<Manifest | null> {
     const response = await request(
       `/${repository}/manifests/${reference}`,
-      { headers: { accept: MANIFEST_TYPES.join(', ') } },
+      { headers: { accept: MANIFEST_TYPES.join(', ') }, signal },
       repository,
     );
     if (response.status === 404) return null;
-    if (!response.ok) throw new Error(`the registry answered ${response.status} for ${repository}:${reference}`);
+    if (!response.ok)
+      throw new RegistryError(`the registry answered ${response.status} for ${repository}:${reference}`);
     const body = Buffer.from(await response.arrayBuffer());
     const mediaType = response.headers.get('content-type')?.split(';')[0]?.trim() ?? MANIFEST_TYPES[1]!;
     // Tags move, so the digest is worked out from the bytes, which is what a digest names.
@@ -112,7 +134,7 @@ export function createRegistryClient(options: {
   return {
     manifest: readManifest,
 
-    async labels(repository, manifest) {
+    async labels(repository, manifest, signal) {
       let image = manifest;
       const parsed = JSON.parse(manifest.body.toString('utf8')) as {
         manifests?: { digest: string; platform?: { os?: string } }[];
@@ -120,25 +142,26 @@ export function createRegistryClient(options: {
       };
       if (parsed.manifests) {
         const first = parsed.manifests.find((entry) => entry.platform?.os !== 'unknown') ?? parsed.manifests[0];
-        const inner = first ? await readManifest(repository, first.digest) : null;
+        const inner = first ? await readManifest(repository, first.digest, signal) : null;
         if (!inner) return {};
         image = inner;
       }
       const config = (JSON.parse(image.body.toString('utf8')) as { config?: { digest: string } }).config;
       if (!config || !DIGEST.test(config.digest)) return {};
-      const blob = await request(`/${repository}/blobs/${config.digest}`, {}, repository);
+      const blob = await request(`/${repository}/blobs/${config.digest}`, { signal }, repository);
       if (!blob.ok) return {};
       const content = (await blob.json()) as { config?: { Labels?: Record<string, string> | null } };
       return content.config?.Labels ?? {};
     },
 
-    async tags(repository) {
+    async tags(repository, signal) {
       const found: string[] = [];
       let next: string | null = `/${repository}/tags/list?n=1000`;
       while (next) {
-        const response: Response = await request(next, {}, repository);
+        const response: Response = await request(next, { signal }, repository);
         if (response.status === 404) return found;
-        if (!response.ok) throw new Error(`the registry answered ${response.status} listing the tags of ${repository}`);
+        if (!response.ok)
+          throw new RegistryError(`the registry answered ${response.status} listing the tags of ${repository}`);
         found.push(...(((await response.json()) as { tags?: string[] | null }).tags ?? []));
         next = nextPage(response.headers.get('link'));
       }
@@ -151,22 +174,26 @@ export function createRegistryClient(options: {
         { method: 'PUT', headers: { 'content-type': manifest.mediaType }, body: new Uint8Array(manifest.body) },
         repository,
       );
-      if (!response.ok) throw new Error(`the registry answered ${response.status} tagging ${repository}:${reference}`);
+      if (!response.ok)
+        throw new RegistryError(`the registry answered ${response.status} tagging ${repository}:${reference}`);
     },
 
-    async remove(repository, digest) {
-      const response = await request(`/${repository}/manifests/${digest}`, { method: 'DELETE' }, repository);
+    async remove(repository, digest, signal) {
+      const response = await request(`/${repository}/manifests/${digest}`, { method: 'DELETE', signal }, repository);
       if (response.ok || response.status === 404) return 'removed';
       // 405 (or 400/401/403) is how a registry says deleting is switched off or not allowed to this account.
       if ([400, 401, 403, 405].includes(response.status)) return 'unsupported';
-      throw new Error(`the registry answered ${response.status} deleting ${repository}@${digest}`);
+      throw new RegistryError(`the registry answered ${response.status} deleting ${repository}@${digest}`);
     },
 
-    async repositories() {
+    async repositories(signal) {
       const found: string[] = [];
       let next: string | null = '/_catalog?n=1000';
       while (next) {
-        const response: Response = await request(next, {}, 'catalog');
+        const response: Response = await request(next, { signal }, 'catalog');
+        // A registry that keeps its list to itself refuses; one that is broken says so, which is not the same.
+        if (response.status >= 500)
+          throw new RegistryError(`the registry answered ${response.status} listing its repositories`);
         if (!response.ok) return null;
         found.push(...(((await response.json()) as { repositories?: string[] | null }).repositories ?? []));
         next = nextPage(response.headers.get('link'));

@@ -1,10 +1,11 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync } from 'node:fs';
 import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContainerProcess, bindInstanceInContainer, buildImageInContainer } from '../src/client';
 import { baseBuilderName, projectBuilderName } from '../src/builder';
-import { DEFAULT_BUILDKIT_IMAGE } from '../src/docker-args';
+import { DEFAULT_BUILDKIT_IMAGE, DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import { type Docker, type RunnerOptions, createRunner } from '../src/docker-backend';
 
 const PROJECT_7 = projectBuilderName('devailoop_worker-data', 7);
@@ -25,16 +26,24 @@ type Answer = { code: number; stdout?: string; stderr?: string };
 function fakeDocker(
   input: { buildCode?: number; hangFirstBuild?: boolean; answer?: (args: string[]) => Answer | undefined } = {},
 ) {
-  const spawned: { args: string[]; stdin: string; child: ChildProcess }[] = [];
+  // `context` is what a build's context directory held as the build started.
+  const spawned: {
+    args: string[];
+    env: Record<string, string>;
+    stdin: string;
+    child: ChildProcess;
+    context?: string[];
+  }[] = [];
   const execs: string[][] = [];
   const docker: Docker = {
-    spawn(args) {
+    spawn(args, env) {
       const script =
         args[0] === 'buildx' && args[1] === 'build'
           ? builder(input.buildCode ?? 0, input.hangFirstBuild === true && !spawned.some((s) => s.args[0] === 'buildx'))
           : ECHO;
       const child = spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
-      const entry = { args, stdin: '', child };
+      const context = args[1] === 'build' ? readdirSync(args.at(-1)!) : undefined;
+      const entry = { args, env, stdin: '', child, context };
       // What the runner writes to the process, as the test wants to see it.
       const write = child.stdin!.write.bind(child.stdin!);
       const end = child.stdin!.end.bind(child.stdin!);
@@ -70,9 +79,10 @@ let exported: Awaited<ReturnType<NonNullable<RunnerOptions['exportBase']>>> = {
 let server: Server | undefined;
 afterEach(() => server?.close());
 
-async function listen(docker: Docker): Promise<string> {
+async function listen(docker: Docker, limits?: RunnerOptions['limits']): Promise<string> {
   server = createRunner({
     docker,
+    limits,
     image: 'devailoop-agent-base',
     dataVolume: 'devailoop_worker-data',
     log: () => {},
@@ -107,12 +117,13 @@ describe("building a Project's Environment", () => {
     await exited(spawned[0]!.child);
     const candidate = spawned[0]!.args[spawned[0]!.args.indexOf('--tag') + 1]!;
     await vi.waitFor(() => expect(execs).toContainEqual(['image', 'rm', candidate]));
+    expect(existsSync(spawned[0]!.args.at(-1)!)).toBe(false);
 
     const second = await buildImageInContainer(address, { projectId: 7, dockerfile: DOCKERFILE }, () => {});
     expect(second.built).toBe(true);
   });
 
-  it('builds from the Dockerfile on stdin with no build context, checks the sandbox, then tags it for the Project', async () => {
+  it('builds from the Dockerfile on stdin with an empty build context, checks the sandbox, then tags it for the Project', async () => {
     const { docker, spawned, execs } = fakeDocker();
     let log = '';
     const reply = await buildImageInContainer(
@@ -125,7 +136,9 @@ describe("building a Project's Environment", () => {
     expect(reply).toEqual({ built: true, image: `devailoop-env-7:${hash}`, baseImageId: 'sha256:abc' });
 
     const build = spawned[0]!;
-    // Every option is the runner's; the context is "-", which is stdin, so no directory of the host's is sent.
+    // Every option is the runner's. The context is an empty directory, so no file of the host's is sent. It is never
+    // "-": buildx would take stdin that begins like a tar header for an archive, and build a Dockerfile inside it.
+    const context = build.args.at(-1)!;
     const candidate = build.args[build.args.indexOf('--tag') + 1]!;
     expect(candidate).toMatch(/^devailoop-env-7:candidate-[0-9a-f]{12}$/);
     expect(build.args).toEqual([
@@ -145,8 +158,13 @@ describe("building a Project's Environment", () => {
       'devailoop.instance=test-instance-0001',
       '--tag',
       candidate,
+      '--file',
       '-',
+      context,
     ]);
+    expect(context).toMatch(/devailoop-build-context-/);
+    expect(build.context).toEqual([]);
+    expect(existsSync(context)).toBe(false);
     expect(build.stdin).toBe(DOCKERFILE);
     expect(log).toContain('#1 building 5 lines');
     expect(log).toContain('#2 DONE');
@@ -197,8 +215,34 @@ describe("building a Project's Environment", () => {
     expect(stops[0]!.i).toBeLessThan(prepared8);
   });
 
+  it("gives a Project's builder and build nothing of the mirrors' trust", async () => {
+    const { docker, spawned, execs } = fakeDocker({
+      // buildx knows no builder yet, so it is made.
+      answer: (args) =>
+        (args[1] === 'inspect' && args[2]?.startsWith('devailoop-')) || args[0] === 'container'
+          ? { code: 1 }
+          : undefined,
+    });
+    const trusting = {
+      ...DEFAULT_CONTAINER_SETTINGS,
+      nodeImageMirror: 'mirror.example.com/library/node',
+      mirrorCa: { pem: 'a certificate\n', certificates: [] },
+    };
+    const reply = await buildImageInContainer(
+      await listen(docker, trusting),
+      { projectId: 7, dockerfile: DOCKERFILE },
+      () => {},
+    );
+    expect(reply.built).toBe(true);
+    const created = execs.filter((args) => args[1] === 'create');
+    expect(created).toHaveLength(1);
+    expect(created[0]).not.toContain('--buildkitd-config');
+    expect(created[0]!.join(' ')).not.toContain('env.');
+    expect(spawned[0]!.env).toEqual({});
+  });
+
   it("says that it prepares the Project's builder, and stops it when the build fails too", async () => {
-    const { docker, execs } = fakeDocker({ buildCode: 1 });
+    const { docker, spawned, execs } = fakeDocker({ buildCode: 1 });
     let log = '';
     const reply = await buildImageInContainer(
       await listen(docker),
@@ -208,6 +252,7 @@ describe("building a Project's Environment", () => {
     expect(reply.built).toBe(false);
     expect(log).toContain("Preparing this Project's builder...");
     expect(execs).toContainEqual(['buildx', 'stop', PROJECT_7]);
+    expect(existsSync(spawned[0]!.args.at(-1)!)).toBe(false);
   });
 
   it('makes the builder when there is none, and builds nothing unlimited when it cannot', async () => {

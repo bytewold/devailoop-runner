@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createKubeApi } from '../src/kubernetes/api';
+import { apiFailure, createKubeApi } from '../src/kubernetes/api';
 
 let server: Server | undefined;
 afterEach(() => {
@@ -174,5 +174,15 @@ describe('the status of a pod', () => {
       const status = await statusWith(body);
       expect(status?.init?.[0]?.terminated).toEqual({ exitCode: 1 });
     }
+  });
+});
+
+describe('why a call to the API failed', () => {
+  it('says what kept it from being reached, in one line', () => {
+    const error = new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED 10.96.0.1:443') });
+    expect(apiFailure(error)).toBe('fetch failed: connect ECONNREFUSED 10.96.0.1:443');
+    expect(apiFailure({ code: 500, body: 'etcd is down\nTry later' })).toBe(
+      'the Kubernetes API answered 500: etcd is down Try later',
+    );
   });
 });

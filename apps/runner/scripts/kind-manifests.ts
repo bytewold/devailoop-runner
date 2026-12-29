@@ -18,6 +18,7 @@ import {
   engineContainerPod,
   envSecret,
   localLlmCheckPod,
+  urlCheckPod,
   bridgeParts,
   runtimePod,
   sandboxCheckPod,
@@ -82,6 +83,12 @@ const admitted: Record<string, V1Pod | V1Secret> = {
     port: 11434,
     model: 'm',
   }),
+  'url-check': urlCheckPod(settings, {
+    name: name('check'),
+    image,
+    url: 'https://registry.npmjs.org/',
+    allowedDomains: ['registry.npmjs.org'],
+  }),
   screenshot: screenshotPod(settings, { name: name('screenshot'), image }),
   'egress-proxy': egressPod(settings, {
     name: name('proxy'),
@@ -113,8 +120,11 @@ const refused: Record<string, V1Pod> = {
 // A code review of a Ticket whose working copy is real (KIND-1) and of one that a Run replaced with a link (KIND-2): the check is the
 // pods' first init step, from the runner's image (busybox here, which has a shell), and the Agent's own container has no program to run.
 const busybox = 'busybox:1.37';
+// The pods made for real ask for little, so that all fit on GitHub's machine beside kind and the chart's pods: with the
+// defaults each asks for half a CPU and 3 GiB.
+const small: PodSettings = { ...settings, limits: { ...DEFAULT_CONTAINER_SETTINGS, memory: '128m', cpuShares: 10 } };
 const review = (ticket: string, id: string) =>
-  sessionPod(settings, {
+  sessionPod(small, {
     name: `devailoop-session-${id}`,
     project: 'KIND',
     image: busybox,
@@ -127,7 +137,7 @@ const review = (ticket: string, id: string) =>
 
 // A session container that has escaped `srt` (DAIL-2764): the pod of a new-engine session, with the script that tries to change its
 // Project's directory in place of `sleep`, on the Project KIND the plant pod makes. It must run to the end (exit 0) and print the codes.
-const tries = engineContainerPod(settings, {
+const tries = engineContainerPod(small, {
   name: 'devailoop-engine-ffffffffffff',
   project: 'KIND',
   image: busybox,

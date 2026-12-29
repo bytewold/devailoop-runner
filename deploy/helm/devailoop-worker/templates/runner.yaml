@@ -1,6 +1,25 @@
 {{- if .Values.runner.enabled }}
 {{- $r := .Values.runner }}
 {{- $host := include "devailoop-worker.runnerRegistry" . }}
+{{- $mirrorCa := $r.mirrorCa | default "" }}
+{{- if and $mirrorCa (contains "PRIVATE KEY-----" $mirrorCa) }}{{ fail "runner.mirrorCa holds a private key: give only the authority's certificate, never its key." }}{{ end }}
+{{- if and $mirrorCa (not (contains "-----BEGIN CERTIFICATE-----" $mirrorCa)) }}{{ fail "runner.mirrorCa must be the certificate as PEM text, not a path or base64: use --set-file runner.mirrorCa=ca.pem" }}{{ end }}
+{{- range $r.extraEnv }}
+{{- if eq .name "DEVAILOOP_MIRROR_CA" }}{{ fail "Remove DEVAILOOP_MIRROR_CA from runner.extraEnv and set runner.mirrorCa (--set-file runner.mirrorCa=ca.pem): BuildKit needs the certificate too, and extraEnv does not reach it." }}{{ end }}
+{{- end }}
+{{- if $mirrorCa }}
+# The company's certificate authority for the mirrors (runner.mirrorCa): the runner builds it into devailoop-agent-base,
+# and BuildKit trusts it (buildkit.yaml). A certificate is public, so this is no Secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "devailoop-worker.runnerName" . }}-mirror-ca
+  labels:
+    {{- include "devailoop-worker.labels" . | nindent 4 }}
+data:
+  ca.pem: {{ $mirrorCa | quote }}
+---
+{{- end }}
 # The runner's own identity: the only ServiceAccount with a token. Its Role is limited to this namespace.
 apiVersion: v1
 kind: ServiceAccount
@@ -115,6 +134,9 @@ spec:
         {{- if not $r.registry.existingSecret }}
         checksum/secret: {{ include (print $.Template.BasePath "/runner-secret.yaml") . | sha256sum }}
         {{- end }}
+        {{- if $mirrorCa }}
+        checksum/mirror-ca: {{ $mirrorCa | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -207,6 +229,13 @@ spec:
               value: "tcp://{{ include "devailoop-worker.buildkitName" . }}:1234"
             - name: DOCKER_CONFIG
               value: /docker-config
+            {{- if $mirrorCa }}
+            - name: DEVAILOOP_MIRROR_CA
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "devailoop-worker.runnerName" . }}-mirror-ca
+                  key: ca.pem
+            {{- end }}
             - name: DEVAILOOP_AGENT_MEMORY
               value: "{{ $r.agent.memoryGi }}g"
             {{- with $r.agent.cpus }}

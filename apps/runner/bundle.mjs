@@ -3,7 +3,7 @@
 //
 //   node apps/runner/bundle.mjs <outDir>
 //
-// Writes <outDir>/dist/main.js, dist/swap.js (the helper that replaces the runner) and dist/compose-update.js (its helper on a compose.yaml install), dist/egress-proxy.js and dist/egress-probe.js (the programs of a page-reading session's proxy and self-test containers), dist/runtime-gate.js (the two ends of the container runtime's link on Kubernetes), and beside it what the runner reads at run time:
+// Writes <outDir>/dist/main.js, dist/swap.js (the helper that replaces the runner) and dist/compose-update.js (its helper on a compose.yaml install), dist/egress-proxy.js and dist/egress-probe.js (the programs of a page-reading session's proxy and self-test containers), dist/runtime-gate.js (the two ends of the container runtime's link on Kubernetes), dist/network-wait.js (the first step of a Kubernetes pod, which waits for its NetworkPolicy), and beside it what the runner reads at run time:
 //   seccomp/agent.json  src/docker-args.ts (SECCOMP_PROFILE)
 //   agent-base/         src/agent-base.ts (the files the base image's Dockerfile copies in)
 //   sigstore/           src/self-update.ts (the trusted root the signature check falls back to offline)
@@ -29,6 +29,7 @@ export async function bundle({ outDir }) {
       'egress-probe': 'packages/runner-shared/src/egress/probe-main.ts',
       'mirror-front': 'packages/runner-shared/src/egress/mirror-front-main.ts',
       'runtime-gate': 'packages/runner-shared/src/egress/runtime-gate-main.ts',
+      'network-wait': 'packages/runner-shared/src/egress/network-wait-main.ts',
       'port-forwarder': 'packages/runner-shared/src/runtime-ports/forwarder-main.ts',
     },
     bundle: true,

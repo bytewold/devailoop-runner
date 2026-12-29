@@ -1,7 +1,6 @@
 import { createLogger } from '@devailoop/runner-shared';
 import type { Server } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { containerRuntimeSettings } from '../container-runtime';
 import type { AgentContainerSettings } from '../docker-args';
 import { pageReadingLimit } from '../page-reading';
 import { createImageRecord } from '../image-record';
@@ -10,10 +9,10 @@ import { createRegistryClient } from '../registry';
 import { ownerOfRunnerImage, screenshotImageOf, verifyScreenshotImage } from '../screenshot';
 import { createRunnerServer } from '../server';
 import { type Cosign, type SelfUpdater, realCosign } from '../self-update';
-import { type KubeApi, createKubeApi } from './api';
+import { type KubeApi, apiFailure, createKubeApi } from './api';
 import { admissionPolicyProblem } from './admission-probe';
-import { type KubernetesBackend, createKubernetesBackend } from './backend';
-import { type KubernetesConfig, kubernetesConfig } from './config';
+import { type KubernetesBackend, NO_CONTAINER_RUNTIME, createKubernetesBackend } from './backend';
+import { type KubernetesConfig, METADATA_TARGET, apiServerTarget, kubernetesConfig } from './config';
 
 const log = createLogger('runner');
 
@@ -22,23 +21,21 @@ const NETWORK_RECHECK_MS = 15 * 60_000;
 
 /** The addresses (`host:port`) that a session pod must not reach: the runner, BuildKit, the API server and the cloud metadata service. */
 export function forbiddenTargets(env: Record<string, string | undefined>, config: KubernetesConfig): string[] {
-  const apiHost = env.KUBERNETES_SERVICE_HOST?.trim();
+  const api = apiServerTarget(env);
   return [
     ...(config.runnerService ? [config.runnerService] : []),
     config.buildkitAddress.replace(/^tcp:\/\//, ''),
-    ...(apiHost
-      ? [`${apiHost.includes(':') ? `[${apiHost}]` : apiHost}:${env.KUBERNETES_SERVICE_PORT?.trim() || 443}`]
-      : []),
+    ...(api ? [api] : []),
     // The runner's own pod, which answers once it listens, whether or not its Service has a ready endpoint yet.
     ...(env.DEVAILOOP_POD_IP?.trim() && config.runnerService
       ? [`${env.DEVAILOOP_POD_IP.trim()}:${config.runnerService.split(':').pop()}`]
       : []),
-    '169.254.169.254:80',
+    METADATA_TARGET,
   ];
 }
 
 const NETWORK_NEXT_STEP =
-  'The network plugin of the cluster must enforce NetworkPolicy (kind\'s default does not), or set runner.networkPolicy.enabled: false to accept this (see "Network policies" in docs/kubernetes-worker.md).';
+  'The network plugin of the cluster must enforce NetworkPolicy, and apply it to a new pod within 30 seconds, or set runner.networkPolicy.enabled: false to accept this (see "Network policies" in docs/kubernetes-worker.md).';
 
 /** What the network check found: nothing reached, a target reached, or that it could not be run. */
 type NetworkResult = { ok: true } | { reached: string } | { unchecked: string };
@@ -103,7 +100,8 @@ export async function createKubernetesRunner(
   const registry = createRegistryClient(config.registry);
   // The runner's own image says whose screenshot image to use, as the Docker runner reads it from its container.
   const screenshotImage = () => screenshotImageOf(env, ownerOfRunnerImage(env.DEVAILOOP_RUNNER_IMAGE ?? ''));
-  const containerRuntime = containerRuntimeSettings(env);
+  if (env.DEVAILOOP_CONTAINER_RUNTIME_IMAGE?.trim())
+    log.warn(`DEVAILOOP_CONTAINER_RUNTIME_IMAGE is set, but has no effect: ${NO_CONTAINER_RUNTIME.off}`);
   if (!config.imageRecord)
     log.warn(
       'DEVAILOOP_IMAGE_RECORD is not set: the record of the images the runner built is kept in memory only, so every image is built again after a restart',
@@ -115,7 +113,7 @@ export async function createKubernetesRunner(
     screenshotImage,
     egressProxyImage: env.DEVAILOOP_EGRESS_PROXY_IMAGE?.trim() || env.DEVAILOOP_RUNNER_IMAGE?.trim(),
     forbiddenTargets: forbiddenTargets(env, config),
-    containerRuntime,
+    containerRuntime: NO_CONTAINER_RUNTIME,
     pageReadingSessions: pageReadingLimit(env.DEVAILOOP_PAGE_READING_SESSIONS),
     images: ({ checkSandbox, imagesInUse, instance }) =>
       createKubernetesImages({
@@ -127,6 +125,7 @@ export async function createKubernetesRunner(
         record,
         owner: config.pods.owner,
         memoryLimit: limits.memory,
+        sources: limits,
         checkSandbox,
         imagesInUse,
         instance,
@@ -136,6 +135,7 @@ export async function createKubernetesRunner(
         },
         verifyScreenshotImage: (image) => verifyScreenshotImage(signatures.cosign, signatures.trustedRoot, image, env),
         log: (line) => log.info(line),
+        warn: (line) => log.warn(line),
       }),
   });
   if (config.admissionPolicy === 'off') {
@@ -183,7 +183,11 @@ export async function createKubernetesRunner(
   }
   if (limits.seccomp === 'unconfined')
     log.warn('DEVAILOOP_AGENT_SECCOMP=unconfined: no system calls are filtered in session pods');
-  const removed = await backend.removeLeftovers();
+  // The registry's part warns and goes on by itself: what fails here is the pods and Secrets, which the runner needs gone.
+  const removed = await backend.removeLeftovers().catch((error: unknown) => ({
+    problem: `the pods and Secrets of earlier sessions could not be removed: ${apiFailure(error)}`,
+  }));
+  if ('problem' in removed) return removed;
   const server = createRunnerServer({ backend, updater: noSelfUpdate });
   const { pods } = config;
   return {
