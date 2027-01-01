@@ -78,6 +78,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default (include "devailoop-worker.runnerName" .) .Values.runner.registry.existingSecret -}}
 {{- end -}}
 
+{{/*
+What the runner and BuildKit trust beyond the authorities of their images, as PEM text: runner.registry.ca (the
+registry's) and runner.mirrorCa (the mirrors', which BuildKit trusts for every registry it reaches). Empty with neither.
+*/}}
+{{- define "devailoop-worker.trustedCa" -}}
+{{- $r := .Values.runner -}}
+{{- compact (list (trim ($r.registry.ca | default "")) (trim ($r.mirrorCa | default ""))) | join "\n" -}}
+{{- end -}}
+
 {{/* The registry host the runner pushes to; refuses a release that has none or half a login. */}}
 {{- define "devailoop-worker.runnerRegistry" -}}
 {{- $r := .Values.runner -}}
@@ -119,4 +128,20 @@ namespaceSelector:
 podSelector:
   matchLabels:
     k8s-app: kube-dns
+{{- end }}
+
+{{/*
+The container runtime's daemon image while runner.containerRuntime is on, "" while it is off, with the checks of its
+settings. The admission policy gives this one image rights no other pod has, so it is named by digest; and the daemon's API
+has no login, so the NetworkPolicies are required.
+*/}}
+{{- define "devailoop-worker.runtimeImage" -}}
+{{- $runtime := .Values.runner.containerRuntime | default dict -}}
+{{- if $runtime.enabled -}}
+{{- if not .Values.runner.enabled }}{{ fail "runner.containerRuntime.enabled needs runner.enabled: true" }}{{ end -}}
+{{- if not .Values.runner.networkPolicy.enabled }}{{ fail "runner.containerRuntime.enabled needs runner.networkPolicy.enabled: true: the runtime's Docker API has no login, and only the policies keep other pods from it" }}{{ end -}}
+{{- $image := toString ($runtime.image | default "") -}}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$" $image) }}{{ fail "runner.containerRuntime.image must name a rootless Docker image by digest (name@sha256:...)" }}{{ end -}}
+{{- $image -}}
+{{- end -}}
 {{- end }}

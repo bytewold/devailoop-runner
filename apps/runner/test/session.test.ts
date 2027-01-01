@@ -264,7 +264,7 @@ describe('a session through the runner', () => {
     expect(await exit).toEqual([137, null]);
     expect(process.outOfMemory).toEqual({ limit: '3g', backend: 'docker', cause: 'machine' });
     expect(stderr).toContain("worker's machine ran out of memory");
-    expect(stderr).toContain('Lower Max active build Runs');
+    expect(stderr).toContain("Lower the worker's Sessions on the Workers page");
     expect(stderr).not.toContain('raises the limit');
   });
 

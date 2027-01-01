@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { createEgressProxy } from './proxy';
+import { mayCapLate, uncappedSockets } from './outside-buffers';
+import { UPSTREAM_SOCKET_BUFFER_BYTES, createEgressProxy } from './proxy';
 import { hostOf } from './rules';
+import { RELAY_SOCKET_BUFFER_BYTES, loadSocketBuffers } from './socket-buffers';
 
 // The egress proxy as a program, run in its own container of the runner's image. Its settings are in the environment:
 //   DEVAILOOP_EGRESS_SESSION  the session, named in every log line
@@ -25,7 +28,33 @@ if (!DEVAILOOP_EGRESS_SESSION || !listenHost || !listenPort) {
 const sites: unknown = JSON.parse(DEVAILOOP_EGRESS_SITES ?? '[]');
 if (!Array.isArray(sites) || sites.some((site) => typeof site !== 'string')) process.exit(2);
 
+// The addon is beside the program in the runner's image; the worker, which runs this program too, has none.
+const buffers = loadSocketBuffers(new URL('./socket-buffers.node', import.meta.url));
+/** A `net.ipv4` setting of this network namespace; empty when it cannot be read, and then every socket is capped. */
+const tcpSetting = (name: string) => {
+  try {
+    return readFileSync(`/proc/sys/net/ipv4/${name}`, 'utf8');
+  } catch {
+    return '';
+  }
+};
 const server = createEgressProxy({
+  ...(buffers
+    ? {
+        limits: {
+          client: buffers.limit(RELAY_SOCKET_BUFFER_BYTES),
+          upstream: buffers.limit(UPSTREAM_SOCKET_BUFFER_BYTES),
+          uncapped: {
+            places: uncappedSockets(tcpSetting('tcp_rmem'), tcpSetting('tcp_wmem')),
+            cappable: (socket) =>
+              mayCapLate(
+                { queued: buffers.queued(socket), offeredWindow: buffers.offeredWindow(socket) },
+                UPSTREAM_SOCKET_BUFFER_BYTES,
+              ),
+          },
+        },
+      }
+    : {}),
   session: DEVAILOOP_EGRESS_SESSION,
   rules: {
     sites: sites as string[],

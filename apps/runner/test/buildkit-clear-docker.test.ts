@@ -3,10 +3,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEFAULT_BUILDKIT_IMAGE } from '../src/docker-args';
 import { type BuildctlResult, clearBuildCache } from '../src/kubernetes-images';
 
-// The clearing the Kubernetes backend does between Projects' builds, against a real BuildKit (DAIL-2685; "Projects share one
-// BuildKit cache" in docs/agent-security.md): the BuildKit image of the chart's version runs as a container, and the runner's own
-// `clearBuildCache` runs its `prune` and `du` there with the `buildctl` in the image. A cache mount one Project's build wrote
-// is seen by the next build until the clear, and not after it.
+// The clearing the Kubernetes backend does between Projects' builds, against a real BuildKit (DAIL-2685; "Projects do not
+// share a build cache" in docs/agent-security.md): the BuildKit image of the chart's version runs as a container, and
+// the runner's own `clearBuildCache` runs its `prune` and `du` there with the `buildctl` in the image. A cache mount one
+// Project's build wrote is seen by the next build until the clear, and not after it.
 //   DEVAILOOP_BUILDKIT_CLEAR_DOCKER=1 pnpm --filter @devailoop/runner exec vitest run test/buildkit-clear-docker
 // It needs Docker and the network. CI's parity job runs it; with DEVAILOOP_DOCKER_REQUIRED=1 (images.yml) a missing setting fails the test.
 const enabled = process.env.DEVAILOOP_BUILDKIT_CLEAR_DOCKER === '1';

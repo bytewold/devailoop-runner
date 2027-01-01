@@ -17,7 +17,7 @@ describe('the out-of-memory message', () => {
         "The Agent's session ran out of memory: it reached its limit of 3 GiB and was stopped.",
         'To fix it, do one of these:',
         '- Raise DEVAILOOP_AGENT_MEMORY on the runner (now 3g). Docker must have that much free too: with Docker Desktop on Windows, set `memory=` in `.wslconfig` in your Windows user folder, then run `wsl --shutdown`.',
-        '- Lower Max active build Runs, so that fewer sessions share the memory.',
+        "- Lower the worker's Sessions on the Workers page, so that fewer sessions share the memory.",
         '(exit code 137, OOM-killed)',
       ].join('\n'),
     );
@@ -117,7 +117,7 @@ describe('telling the machine running out of memory from the container passing i
   it('does not tell a Run to raise the limit when the machine ran out', () => {
     const text = outOfMemoryMessage('The session', { limit: '3g', backend: 'docker', cause: 'machine' });
     expect(text).toContain("the worker's machine ran out of memory");
-    expect(text).toContain('Lower Max active build Runs');
+    expect(text).toContain("Lower the worker's Sessions on the Workers page");
     expect(text).toContain('bigger instance');
     expect(text).not.toContain('Raise DEVAILOOP_AGENT_MEMORY');
   });

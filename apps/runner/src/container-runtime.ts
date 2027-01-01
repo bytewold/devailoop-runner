@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import { PORT_FORWARD_RANGE, PORT_FORWARD_SOCKET, PROTECTED_PATHS, projectDirOf } from '@devailoop/runner-shared';
+import { RELAY_MAX_CONNECTIONS, RELAY_MEMORY_MIB, RELAY_SOCKET_BUFFER_BYTES } from '@devailoop/runner-shared/egress';
 import type { SessionSpec } from './backend';
 import {
   DATA_DIR,
@@ -22,6 +23,7 @@ import {
   ownerTag,
 } from './mirror';
 import {
+  CONTAINER_RUNTIME_BUILDX_CONFIG,
   CONTAINER_RUNTIME_DOCKER_CONFIG,
   CONTAINER_RUNTIME_HOST,
   CONTAINER_RUNTIME_SOCKET,
@@ -49,10 +51,14 @@ export const DEFAULT_MIN_API_VERSION = '1.41';
 
 /**
  * The variables the runner sets in the session when it has a container runtime, and the worker cannot: this list is part of the
- * protocol, so changing it is a protocol change (docs/agent-containers.md). There is no tool-specific variable. DOCKER_CONFIG is
- * set by Docker runners only (`dockerClientConfigEnv`).
+ * protocol, so changing it is a protocol change (docs/agent-containers.md). There is no tool-specific variable.
  */
-export const CONTAINER_RUNTIME_ENV_NAMES = ['DOCKER_HOST', 'TESTCONTAINERS_RYUK_DISABLED', 'DOCKER_CONFIG'] as const;
+export const CONTAINER_RUNTIME_ENV_NAMES = [
+  'DOCKER_HOST',
+  'TESTCONTAINERS_RYUK_DISABLED',
+  'DOCKER_CONFIG',
+  'BUILDX_CONFIG',
+] as const;
 
 /** Marks the volumes of a container runtime: `cache` is a Ticket's data-root (DAIL-2251), `scratch` is a concurrent session's own, `socket` is the bridge's socket directory. */
 export const RUNTIME_VOLUME_LABEL = 'devailoop.runtime-volume';
@@ -211,9 +217,9 @@ export const protectedPathsScriptArgs = (cwd: string): string[] => [cwd, ...prot
 
 /**
  * The variables of a session with a container runtime, the same on every backend (protocol 9): the sidecar is reached through the
- * bridge's unix socket, which the sandbox lets through (`containerRuntimeSandboxNetwork`). There is no `TESTCONTAINERS_HOST_OVERRIDE`:
- * the shell cannot connect to the ports a child publishes, so the variable would promise what is not there. Changing the list is a
- * protocol change.
+ * bridge's unix socket, which the sandbox lets through (`containerRuntimeSandboxNetwork`). There is no `TESTCONTAINERS_HOST_OVERRIDE`
+ * here: the shell cannot connect to the ports a child publishes without the port forward (`portForwardEnv`), so the variable would
+ * promise what may not be there. Changing the list is a protocol change.
  */
 export const containerRuntimeEnv = (): Record<string, string> => ({
   DOCKER_HOST: `unix://${CONTAINER_RUNTIME_SOCKET}`,
@@ -221,17 +227,22 @@ export const containerRuntimeEnv = (): Record<string, string> => ({
 });
 
 /**
- * What a Docker runner adds to `containerRuntimeEnv` (protocol 9): the docker client's configuration directory, which the bridge
- * writes (`bridgeRunArgs`). Not on Kubernetes, which has no bridge container to write it.
+ * What a runner adds to `containerRuntimeEnv` (protocol 9): the docker client's configuration directory, which the bridge writes
+ * (`bridgeRunArgs` on Docker, the key the runner delivers on Kubernetes), with the runtime's proxy for containers and builds.
+ * That directory is read-only, so image builds keep their state elsewhere (protocol 12).
  */
-export const dockerClientConfigEnv = (): Record<string, string> => ({ DOCKER_CONFIG: CONTAINER_RUNTIME_DOCKER_CONFIG });
+export const dockerClientConfigEnv = (): Record<string, string> => ({
+  DOCKER_CONFIG: CONTAINER_RUNTIME_DOCKER_CONFIG,
+  BUILDX_CONFIG: CONTAINER_RUNTIME_BUILDX_CONFIG,
+});
 
 /** Protocol 10: where the agent image keeps the `BASH_ENV` hook that starts the in-sandbox listener (apps/runner/agent-base/devailoop-ports.sh). */
 export const PORTS_HOOK = '/usr/local/lib/devailoop-ports.sh';
 
 /**
- * Protocol 10, Docker runners: what a session adds only when the bounded port forward is up (`portForwardCheck` passed and the
- * forwarder runs in the bridge). Without these the hook does nothing and Testcontainers keeps its own host.
+ * Protocol 10: what a session adds only when the bounded port forward is up (`portForwardCheck` passed, and the bridge carries the
+ * ports: a forwarder of its own on Docker, the runtime pod's gate on Kubernetes). Without these the hook does nothing and
+ * Testcontainers keeps its own host.
  */
 export const portForwardEnv = (): Record<string, string> => ({
   DEVAILOOP_RUNTIME_PORTS: PORT_FORWARD_RANGE,
@@ -286,11 +297,16 @@ export const pinnedSidecarAddress = (output: string): string | null => {
  * container it starts as its proxy variables. Dagger's engine is such a container, and pulls images itself; without them it has
  * no way out. Inside the sandbox the shell's own proxy variables name srt's local proxy, which no container can reach, so the
  * client needs the proxy's address on the runtime's network. Local addresses go direct, as in `pageReadingProxyEnv`.
+ *
+ * There is no `httpProxy`: the proxy serves HTTPS tunnels only and refuses a plain-HTTP request, so the variable could only
+ * send one container's call to another (`http://web`) to a proxy that answers 405. Without it that call goes direct, and
+ * plain HTTP to anything outside still fails, as the runtime's network has no route out. HTTPS between containers by name
+ * still goes to the proxy: `noProxy` cannot say "any service name" (docs/container-runtime.md).
  */
 export function dockerClientConfig(net: PageReadingNetwork): string {
   const env = pageReadingProxyEnv(net);
   return JSON.stringify({
-    proxies: { default: { httpProxy: env.HTTP_PROXY, httpsProxy: env.HTTPS_PROXY, noProxy: env.NO_PROXY } },
+    proxies: { default: { httpsProxy: env.HTTPS_PROXY, noProxy: env.NO_PROXY } },
   });
 }
 
@@ -307,13 +323,13 @@ export const STOP_FORWARDER_SCRIPT = [
   'exit $rc',
 ].join('\n');
 
-/** The forwarder's memory in the bridge (protocol 10): Node, where socat alone needed 64m. */
-const BRIDGE_PORTS_MEMORY_MIB = 128;
+/** The forwarder's Node runs with the heap of a relay of this size (protocol 10); its container's limit is `RELAY_MEMORY_MIB`. */
+const BRIDGE_PORTS_HEAP_MIB = 128;
 
 /** `BRIDGE_SCRIPT` with the port forwarder started first (its target is in `DEVAILOOP_PORTS_TARGET`); socat stays the container's main process. */
 export const BRIDGE_PORTS_SCRIPT = BRIDGE_SCRIPT.replace(
   '&& exec socat',
-  `&& { node ${relayNodeFlags(BRIDGE_PORTS_MEMORY_MIB).join(' ')} /app/dist/port-forwarder.js & } && exec socat`,
+  `&& { node ${relayNodeFlags(BRIDGE_PORTS_HEAP_MIB).join(' ')} /app/dist/port-forwarder.js & } && exec socat`,
 );
 
 /**
@@ -324,12 +340,22 @@ export const BRIDGE_PORTS_SCRIPT = BRIDGE_SCRIPT.replace(
  */
 export const BRIDGE_HALF_CLOSE_SECONDS = 86_400;
 
+/*
+ * What bounds the bridge's memory (DAIL-3591), as the gate's and bridge's on Kubernetes (runner-shared's egress/runtime-gate.ts):
+ * the kernel counts what is queued in its sockets against the container's limit, and kills there. So each TCP socket's buffers
+ * are capped (socat's own options here, the addon in the forwarder) and the connections counted: socat takes
+ * `RELAY_MAX_CONNECTIONS` at once, one process each, and the next one waits; the forwarder takes 128. `RELAY_MEMORY_MIB` holds
+ * both, each connection stalled: at most 512 KiB of TCP buffers, the unix socket's and the process.
+ */
+/** The connections that may wait for socat to take them: its own default, 5, fails a burst of them. */
+const BRIDGE_BACKLOG = 128;
+
 /** The bridge's fixed target and listener: the agent cannot choose where the socket leads. */
 export const bridgeSocatArgs = (target: string): string[] => [
   '-t',
   String(BRIDGE_HALF_CLOSE_SECONDS),
-  `UNIX-LISTEN:${CONTAINER_RUNTIME_SOCKET},fork,mode=0666`,
-  `TCP:${target}`,
+  `UNIX-LISTEN:${CONTAINER_RUNTIME_SOCKET},fork,mode=0666,max-children=${RELAY_MAX_CONNECTIONS},backlog=${BRIDGE_BACKLOG}`,
+  `TCP:${target},rcvbuf=${RELAY_SOCKET_BUFFER_BYTES},sndbuf=${RELAY_SOCKET_BUFFER_BYTES}`,
 ];
 
 /**
@@ -350,7 +376,7 @@ export function bridgeRunArgs(input: {
   /** Protocol 10: the sidecar's address on the container runtime's network (`pinnedSidecarAddress`); given only where the port forward is up. */
   forwardTarget?: string;
 }): string[] {
-  const memory = input.forwardTarget ? `${BRIDGE_PORTS_MEMORY_MIB}m` : '64m';
+  const memory = `${RELAY_MEMORY_MIB}m`;
   return [
     'run',
     '--detach',
@@ -421,7 +447,11 @@ export const CACHE_IDENTITY_LABEL = 'devailoop.runtime-working-copy';
 export const cacheVolumeName = (owner: string, ticket: string) =>
   `devailoop-runtime-${ownerTag(owner)}-${ticket.toLowerCase()}`;
 
-/** The Ticket Number of a working directory `/data/projects/<P>/working-copies/<P>-<n>` of this Project, or null (a chat, a relevance check). */
+/**
+ * The Ticket Number of a working directory `/data/projects/<P>/working-copies/<P>-<n>` of this Project, or null: a chat, a
+ * relevance check, or a branch merge's working copy, which is cloned anew for every merge, so that a cache of it would
+ * never be used again.
+ */
 export function ticketOfWorkingDirectory(project: string, cwd: string): string | null {
   const prefix = `${projectDirOf(DATA_DIR, project)}/working-copies/`;
   if (!cwd.startsWith(prefix)) return null;
@@ -783,7 +813,7 @@ const labels = (owner: string, instance: string | undefined, session: string) =>
 ];
 
 /**
- * The least a rootless dockerd starts with, measured in real Docker (row 1 of the spike in docs/agent-containers.md): RootlessKit maps the
+ * The least a rootless dockerd starts with, measured in real Docker (row 1 of the spike in docs/agent-containers-internals.md): RootlessKit maps the
  * sidecar's user to a range of uids with the setuid `newuidmap`/`newgidmap`, which needs SETUID and SETGID and no
  * `no-new-privileges`; it makes user and network namespaces, which Docker's default system-call filter refuses and the
  * runner's own profile allows; it mounts in them, which Docker's AppArmor profile refuses on Ubuntu; and its network

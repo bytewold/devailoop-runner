@@ -20,6 +20,8 @@ import {
   CACHE_KEEP,
   CLEAR_CACHE_SCRIPT,
   CONTAINER_RUNTIME_ENV_NAMES,
+  CONTAINER_RUNTIME_SOCKET_DIR,
+  dockerClientConfigEnv,
   apiVersionAtLeast,
   bridgeRunArgs,
   cacheClearHelperArgs,
@@ -70,8 +72,8 @@ const cwd = '/data/projects/DM/working-copies/DM-1';
 const net = { network: 'n1', proxy: '172.20.0.2:3128' };
 
 describe('the container runtime request', () => {
-  it('came before protocol 11 and has only the docker-api kind', () => {
-    expect(RUNNER_PROTOCOL_VERSION).toBe(11);
+  it('came before protocol 12 and has only the docker-api kind', () => {
+    expect(RUNNER_PROTOCOL_VERSION).toBeGreaterThanOrEqual(12);
     expect(containerRuntimeProblem({ kind: 'docker-api' })).toBeNull();
     expect(containerRuntimeProblem({ kind: 'docker-api', minApiVersion: '1.43' })).toBeNull();
     expect(containerRuntimeProblem({ kind: 'dagger' })).toMatch(/only kind/);
@@ -91,7 +93,13 @@ describe('the container runtime request', () => {
     const kept = profileOf();
     for (const name of CONTAINER_RUNTIME_ENV_NAMES)
       expect(kept.envNames.has(name) || kept.envPrefixes.some((p) => name.startsWith(p))).toBe(false);
-    expect(Object.keys(env)).toHaveLength(3);
+    expect(Object.keys(env)).toHaveLength(4);
+  });
+
+  it('keeps the state of image builds out of the client’s configuration, which is read-only', () => {
+    const env = dockerClientConfigEnv();
+    expect(env.BUILDX_CONFIG).toBe('/dev/shm/devailoop-buildx');
+    expect(env.BUILDX_CONFIG!.startsWith(`${CONTAINER_RUNTIME_SOCKET_DIR}/`)).toBe(false);
   });
 });
 
@@ -108,14 +116,9 @@ describe('the bridge', () => {
   // Dagger's engine is a container that pulls for itself: the docker client gives it the session's proxy from this file.
   it("first writes the docker client's configuration, naming the session's proxy, beside the socket", () => {
     expect(BRIDGE_SCRIPT).toContain('> /run/devailoop-runtime/docker/config.json');
+    // No `httpProxy` (DAIL-3538): the proxy refuses plain HTTP, so a call to `http://web` must not be sent to it.
     expect(JSON.parse(dockerClientConfig(net))).toEqual({
-      proxies: {
-        default: {
-          httpProxy: 'http://172.20.0.2:3128',
-          httpsProxy: 'http://172.20.0.2:3128',
-          noProxy: 'localhost,127.0.0.1,::1',
-        },
-      },
+      proxies: { default: { httpsProxy: 'http://172.20.0.2:3128', noProxy: 'localhost,127.0.0.1,::1' } },
     });
   });
 
@@ -131,8 +134,9 @@ describe('the bridge', () => {
       dockerClientConfig(net),
       '-t',
       '86400',
-      'UNIX-LISTEN:/run/devailoop-runtime/docker.sock,fork,mode=0666',
-      'TCP:container-runtime:2375',
+      // DAIL-3591: so many connections and no more, and each TCP socket's buffers capped, to stay within the memory limit.
+      'UNIX-LISTEN:/run/devailoop-runtime/docker.sock,fork,mode=0666,max-children=192,backlog=128',
+      'TCP:container-runtime:2375,rcvbuf=131072,sndbuf=131072',
     ]);
     expect(BRIDGE_SCRIPT).toMatch(/exec socat "\$@"$/);
     expect(args).toContain('--read-only');
@@ -698,6 +702,7 @@ describe('preparing a runtime', () => {
       DOCKER_HOST: 'unix:///run/devailoop-runtime/docker.sock',
       TESTCONTAINERS_RYUK_DISABLED: 'true',
       DOCKER_CONFIG: '/run/devailoop-runtime/docker',
+      BUILDX_CONFIG: '/dev/shm/devailoop-buildx',
     });
     expect(Object.keys(made.prepared.env)).not.toContain('TESTCONTAINERS_HOST_OVERRIDE');
     expect(made.prepared.socketVolume).toMatch(/-socket-/);
@@ -830,6 +835,17 @@ describe('preparing a runtime', () => {
     await second.prepared.release();
     expect(calls.some((c) => c[0] === 'volume' && c[1] === 'rm' && c.includes(volumes[1]!))).toBe(true);
     await first.prepared.release();
+  });
+
+  it('gives a branch merge an empty volume, removed with its session, never a cache', async () => {
+    const { runtime, calls } = make('1.45');
+    const merge = { ...spec, cwd: '/data/projects/DM/working-copies/DM-B3' };
+    const made = await runtime.prepare({ spec: merge, dataRoot: 'project-cache', net, isStopped: () => false });
+    if (!('prepared' in made)) throw new Error(made.problem);
+    const volume = calls.find((c) => c[0] === 'volume' && c[1] === 'create' && !c.includes('type=tmpfs'))!;
+    expect(volume.at(-1)).toContain('-scratch-');
+    await made.prepared.release();
+    expect(calls.some((c) => c[0] === 'volume' && c[1] === 'rm' && c.includes(volume.at(-1)!))).toBe(true);
   });
 
   it('gives a scratch request its own empty volume, never the cache, so a build Run still gets the cache', async () => {
@@ -1329,7 +1345,7 @@ describe('the bounded port forward', () => {
     }
   });
 
-  it('gives the bridge the forwarder, its target and 128m, only when there is a target', () => {
+  it('gives the bridge the forwarder and its target only when there is a target, and the memory of a relay', () => {
     const base = {
       name: 'b',
       network: 'n1',
@@ -1339,11 +1355,11 @@ describe('the bounded port forward', () => {
       clientConfig: '{}',
     };
     const without = bridgeRunArgs(base);
-    expect(without).toContain('64m');
+    expect(without.join(' ')).toContain('--memory 384m --memory-swap 384m');
     expect(without.join(' ')).not.toContain('port-forwarder');
     const withForward = bridgeRunArgs({ ...base, forwardTarget: '172.20.0.3' });
     expect(withForward).toContain('DEVAILOOP_PORTS_TARGET=172.20.0.3');
-    expect(withForward).toContain('128m');
+    expect(withForward.join(' ')).toContain('--memory 384m --memory-swap 384m');
     expect(withForward).toContain(BRIDGE_PORTS_SCRIPT);
     expect(BRIDGE_PORTS_SCRIPT).toContain('/app/dist/port-forwarder.js');
     expect(BRIDGE_PORTS_SCRIPT.endsWith('exec socat "$@"')).toBe(true);
@@ -1483,6 +1499,8 @@ describe('the working copies listing (DAIL-2251)', () => {
   it('finds the Ticket of a working directory of the Project, and nothing else', () => {
     expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/DM-12')).toBe('DM-12');
     expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/DM-12/sub')).toBeNull();
+    // A branch merge's working copy.
+    expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/DM-B3')).toBeNull();
     expect(ticketOfWorkingDirectory('DM', '/data/projects/DM/working-copies/OTHER-1')).toBeNull();
     expect(ticketOfWorkingDirectory('DM', '/data/chat-without-working-copy')).toBeNull();
   });

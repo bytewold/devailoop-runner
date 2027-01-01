@@ -1,7 +1,7 @@
-# The rules of the runner's admission policy (templates/runner-policy.yaml). They are plain CEL, and the runner's tests
-# (apps/runner/test/kubernetes-policy.test.ts) evaluate this very file against the pods the runner makes and against
-# pods an attacker would make. The template adds the variables of the release: `claim` (the worker's data claim),
-# `pullSecret` ("" for none) and `sessionAccount` (the ServiceAccount of session pods).
+# The rules of the runner's admission policy (templates/runner-policy.yaml). They are plain CEL. The template adds the
+# variables of the release: `claim` (the worker's data claim), `pullSecret` ("" for none), `sessionAccount` (the
+# ServiceAccount of session pods) and `runtimeImage` (the container runtime's daemon image, "" while
+# runner.containerRuntime is off, which leaves every exception below shut).
 #
 # Every validation holds for the requests the policy does not concern too (it starts with `!variables.x ||`), so each
 # can be read alone.
@@ -20,6 +20,15 @@ variables:
     expression: "variables.isPodCreate ? object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : []) : []"
   - name: claimVolumes
     expression: "variables.isPodCreate && has(object.spec.volumes) ? object.spec.volumes.filter(v, has(v.persistentVolumeClaim)).map(v, v.name) : []"
+  # The one exception: the container runtime's daemon. A runner that was taken over chooses a pod's name, labels and commands,
+  # so read it as granted to any pod such a runner makes: what bounds it is the user namespace of the pod's own, the runtime's
+  # labels (whose NetworkPolicy reaches the runtime's proxy and DNS only), the one image and the exact rights.
+  - name: isRuntimePod
+    expression: "variables.isPodCreate && variables.runtimeImage != '' && request.name.matches('^devailoop-runtime-[0-9a-f]{12}$') && has(object.spec.hostUsers) && object.spec.hostUsers == false && has(object.metadata.labels) && 'devailoop.session' in object.metadata.labels && object.metadata.labels['devailoop.session'] == 'container-runtime' && 'devailoop.owner' in object.metadata.labels && object.metadata.labels['devailoop.owner'] == variables.claim && object.metadata.labels.all(k, k.startsWith('devailoop.'))"
+  - name: runtimeDaemon
+    expression: "variables.isRuntimePod && has(object.spec.initContainers) ? object.spec.initContainers.filter(c, c.name == 'container-runtime' && c.image == variables.runtimeImage && !has(c.envFrom) && has(c.resources) && has(c.resources.limits) && 'memory' in c.resources.limits).map(c, c.name) : []"
+  - name: hostVolumes
+    expression: "variables.isPodCreate && has(object.spec.volumes) ? object.spec.volumes.filter(v, has(v.hostPath)).map(v, v.name) : []"
 validations:
   - expression: "variables.ownName"
     message: "the runner may only create, exec into, attach to and delete its own pods and Secrets, named devailoop-<kind>-<12 hex digits>; never the worker's"
@@ -33,12 +42,12 @@ validations:
     message: "a pod may not use the host's network, process or IPC namespace"
   - expression: "!variables.isPodCreate || !has(object.spec.ephemeralContainers)"
     message: "a pod may not have ephemeral containers"
-  - expression: "!variables.isPodCreate || !has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls)"
-    message: "a pod may not set sysctls"
+  - expression: "!variables.isPodCreate || !has(object.spec.securityContext) || !has(object.spec.securityContext.sysctls) || (variables.isRuntimePod && object.spec.securityContext.sysctls.all(s, s.name == 'net.ipv4.ip_local_reserved_ports' && s.value == '40000-40099'))"
+    message: "a pod may not set sysctls (but the container runtime's pod: its reserved ports 40000-40099, with runner.containerRuntime)"
   - expression: "variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)"
     message: "a container may not be privileged"
-  - expression: "variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add))"
-    message: "a container may not add capabilities"
+  - expression: "variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || (c.name in variables.runtimeDaemon && c.image == variables.runtimeImage && c.securityContext.capabilities.add.size() == 2 && 'SETUID' in c.securityContext.capabilities.add && 'SETGID' in c.securityContext.capabilities.add))"
+    message: "a container may not add capabilities (but the container runtime's daemon, with runner.containerRuntime: SETUID and SETGID)"
   - expression: "variables.containers.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
     message: "a container may not take a port of the host"
   - expression: "variables.containers.size() == 0 || (has(object.spec.hostUsers) && object.spec.hostUsers == false) || ((!has(object.spec.securityContext) || ((!has(object.spec.securityContext.seccompProfile) || object.spec.securityContext.seccompProfile.type != 'Unconfined') && (!has(object.spec.securityContext.appArmorProfile) || object.spec.securityContext.appArmorProfile.type != 'Unconfined'))) && variables.containers.all(c, has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation && (!has(c.securityContext.procMount) || c.securityContext.procMount != 'Unmasked') && (!has(c.securityContext.seccompProfile) || c.securityContext.seccompProfile.type != 'Unconfined') && (!has(c.securityContext.appArmorProfile) || c.securityContext.appArmorProfile.type != 'Unconfined')))"
@@ -47,8 +56,12 @@ validations:
     message: "a container's variables are values, never taken from a Secret, a ConfigMap or a field"
   - expression: "variables.containers.all(c, !has(c.envFrom) || c.envFrom.all(e, has(e.secretRef) && !has(e.configMapRef) && e.secretRef.name == object.metadata.name))"
     message: "a container's environment may come only from the Secret of the pod's own name"
-  - expression: "!variables.isPodCreate || !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == variables.claim))"
-    message: "a pod's volumes are emptyDir, or the worker's data claim; never a Secret, a hostPath, a projected volume or another claim"
+  - expression: "!variables.isPodCreate || !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir) || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == variables.claim) || (variables.isRuntimePod && has(v.hostPath) && v.hostPath.path == '/dev/net/tun' && has(v.hostPath.type) && v.hostPath.type == 'CharDevice'))"
+    message: "a pod's volumes are emptyDir, or the worker's data claim; never a Secret, a hostPath, a projected volume or another claim (but the host's /dev/net/tun in the container runtime's pod, with runner.containerRuntime)"
+  - expression: "!variables.isRuntimePod || variables.hostVolumes.size() <= 1"
+    message: "the container runtime's pod has one host path at most"
+  - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !(m.name in variables.hostVolumes) || !variables.isRuntimePod || (c.name in variables.runtimeDaemon && c.image == variables.runtimeImage && m.mountPath == '/dev/net/tun' && !has(m.subPath) && !has(m.mountPropagation))))"
+    message: "only the container runtime's daemon mounts the host's /dev/net/tun, at that path"
   - expression: "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, !has(m.subPathExpr)))"
     message: "a mount may not use subPathExpr"
   # Of the worker's volume a pod mounts parts of a Project's directories only (the GitHub App's key and the worker's credential are in a volume of their own, not in it).

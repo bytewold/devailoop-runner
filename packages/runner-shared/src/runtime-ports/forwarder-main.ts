@@ -1,4 +1,5 @@
 import { chmodSync, rmSync } from 'node:fs';
+import { RELAY_SOCKET_BUFFER_BYTES, loadSocketBuffers } from '../egress/socket-buffers';
 import { createPortForwarder } from './forwarder';
 import { PORT_FORWARD_SOCKET } from './protocol';
 
@@ -11,7 +12,10 @@ if (!DEVAILOOP_PORTS_TARGET) {
   process.exit(2);
 }
 const socket = DEVAILOOP_PORTS_SOCKET ?? PORT_FORWARD_SOCKET;
+// The addon is beside the program in the runner's image (DAIL-3591).
+const buffers = loadSocketBuffers(new URL('./socket-buffers.node', import.meta.url));
 const server = createPortForwarder({
+  ...(buffers ? { limit: buffers.limit(RELAY_SOCKET_BUFFER_BYTES) } : {}),
   target: DEVAILOOP_PORTS_TARGET,
   log: (line) => void process.stdout.write(`${line}\n`),
 });

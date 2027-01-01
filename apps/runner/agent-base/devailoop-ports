@@ -16,18 +16,42 @@ if (!match) {
 }
 const first = Number(match[1]);
 const last = Number(match[2]);
+// How long a program has to close its connection after the forwarder has, once the last of the answer is written out to it.
+const linger = Number(process.env.DEVAILOOP_PORTS_LINGER_MS) || 10 * 60_000;
 
 function serve(port) {
-  const server = net.createServer((client) => {
-    const upstream = net.connect(socketPath);
+  // A half-close is passed on either way, and the other direction is carried until it finishes too.
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
+    const upstream = net.connect({ path: socketPath, allowHalfOpen: true });
+    let lingering;
     const end = () => {
+      clearTimeout(lingering);
       client.destroy();
       upstream.destroy();
     };
-    client.on('error', end);
-    upstream.on('error', end);
-    client.on('close', end);
-    upstream.on('close', end);
+    // An error is followed by the close.
+    client.on('error', () => {});
+    // What the program sent last may still be queued for the forwarder: it goes first, and what the forwarder still sends is
+    // dropped.
+    client.on('close', () => {
+      if (upstream.writableEnded && !upstream.writableFinished && !upstream.destroyed) {
+        upstream.once('finish', end);
+        upstream.unpipe(client);
+        upstream.resume();
+      } else end();
+    });
+    // The forwarder has finished its side, which the pipe passes on: the program has a time to close its own.
+    upstream.on('end', () => client.once('finish', () => (lingering = setTimeout(end, linger))));
+    // Reported by the close that follows.
+    upstream.on('error', () => {});
+    // A forwarder that is gone altogether: what the program still sends is read and dropped, and its connection is left to close
+    // when the program does. Destroyed with something unread, or sent something once it is, the kernel would reset it and
+    // discard what a slow program has yet to receive.
+    upstream.on('close', () => {
+      if (!upstream.readableEnded || client.destroyed) return end();
+      client.unpipe(upstream);
+      client.resume();
+    });
     upstream.once('connect', () => {
       upstream.write(Buffer.from(`\x01${port}\n`, 'latin1'));
       client.pipe(upstream);

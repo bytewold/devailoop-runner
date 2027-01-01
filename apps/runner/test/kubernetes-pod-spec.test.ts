@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   PROTECTED_PATHS_SCRIPT,
@@ -6,7 +10,7 @@ import {
   protectedPathsScriptArgs,
   workingCopyChainArgs,
 } from '../src/container-runtime';
-import { DEFAULT_CONTAINER_SETTINGS, SANDBOX_TMPDIR } from '../src/docker-args';
+import { DEFAULT_CONTAINER_SETTINGS, SANDBOX_TMPDIR, relayNodeFlags } from '../src/docker-args';
 import {
   CHAIN_CHECK_INIT,
   anySessionSelector,
@@ -22,6 +26,10 @@ import {
   quantityOf,
   bridgeParts,
   runtimePod,
+  DAEMON_SCRIPT,
+  DAEMON_PORTS_SCRIPT,
+  RUNTIME_DATA_ROOT,
+  RUNTIME_SUB_IDS,
   CONTAINER_RUNTIME_KIND,
   CONTAINER_RUNTIME_PROXY_KIND,
   BRIDGE_INIT,
@@ -217,13 +225,14 @@ describe('what a session pod mounts of the data claim', () => {
   it('gives a chat and a relevance check their Project’s home, and no more of the Project’s directory', () => {
     const subPaths = (cwd: string) =>
       (session({ cwd, args: [] }).spec!.containers[0]!.volumeMounts ?? []).map((m) => m.subPath ?? m.mountPath);
+    // Neither keeps a transcript, so each has an empty directory in place of the Project's (protocol 14).
     expect(subPaths('/data/chat-without-working-copy')).toEqual([
-      'claude-configs/SHOP',
+      '/data/claude-configs/SHOP',
       'projects/SHOP/home',
       '/data/chat-without-working-copy',
     ]);
     expect(subPaths('/data/relevance-checks/SHOP/abc')).toEqual([
-      'claude-configs/SHOP',
+      '/data/claude-configs/SHOP',
       'projects/SHOP/home',
       'relevance-checks/SHOP/abc',
     ]);
@@ -284,6 +293,7 @@ describe('the pod of a container runtime (DAIL-2649)', () => {
     expect(pod.spec!.initContainers!.map((c) => c.name)).toEqual([
       CHAIN_CHECK_INIT,
       'protected-paths',
+      'sub-ids',
       'container-runtime',
     ]);
     const paths = pod.spec!.initContainers!.find((c) => c.name === 'protected-paths')!;
@@ -298,8 +308,85 @@ describe('the pod of a container runtime (DAIL-2649)', () => {
       ).toBeFalsy();
     expect(runtimeOf({ readOnly: true }).spec!.initContainers!.map((c) => c.name)).toEqual([
       CHAIN_CHECK_INIT,
+      'sub-ids',
       'container-runtime',
     ]);
+  });
+
+  it('gives the daemon what its rootless mode needs, and no other container any of it', () => {
+    const pod = runtimeOf();
+    const daemon = pod.spec!.initContainers!.find((c) => c.name === 'container-runtime')!;
+    expect(daemon.securityContext!.capabilities).toEqual({ drop: ['ALL'], add: ['SETUID', 'SETGID'] });
+    // The runner's own profile, as the Docker sidecar has: not unconfined unless the operator says so.
+    expect(daemon.securityContext!.seccompProfile).toEqual({
+      type: 'Localhost',
+      localhostProfile: 'devailoop/agent.json',
+    });
+    expect(daemon.volumeMounts).toEqual(
+      expect.arrayContaining([
+        { name: 'tun', mountPath: '/dev/net/tun' },
+        { name: 'sub-ids', mountPath: '/etc/subuid', subPath: 'subuid', readOnly: true },
+        { name: 'sub-ids', mountPath: '/etc/subgid', subPath: 'subgid', readOnly: true },
+      ]),
+    );
+    expect(pod.spec!.volumes!.filter((v) => v.hostPath)).toEqual([
+      { name: 'tun', hostPath: { path: '/dev/net/tun', type: 'CharDevice' } },
+    ]);
+    for (const c of [...pod.spec!.containers, ...pod.spec!.initContainers!].filter((c) => c !== daemon)) {
+      expect(c.securityContext!.capabilities?.add, c.name).toBeUndefined();
+      expect(c.volumeMounts?.map((m) => m.name) ?? [], c.name).not.toContain('tun');
+    }
+    // A sub-id outside the pod's user namespace (ids 0 to 65535) cannot be mapped.
+    for (const line of RUNTIME_SUB_IDS.trim().split('\n')) {
+      const [, first, count] = line.split(':').map(Number);
+      expect(first! + count!).toBeLessThanOrEqual(65536);
+    }
+  });
+
+  it('never asks for more CPU than the daemon’s limit', () => {
+    const resources = (cpus?: string) =>
+      runtimeOf(cpus ? { cpus } : {}).spec!.initContainers!.find((c) => c.name === 'container-runtime')!.resources!;
+    expect(resources('2')).toMatchObject({ limits: { cpu: '2' }, requests: { cpu: '250m' } });
+    expect(resources('0.1')).toMatchObject({ limits: { cpu: '0.1' }, requests: { cpu: '0.1' } });
+    expect(resources().limits).not.toHaveProperty('cpu');
+  });
+
+  it('takes the filter off the daemon only where the operator says so', () => {
+    const daemon = runtimeOf({ unconfined: true }).spec!.initContainers!.find((c) => c.name === 'container-runtime')!;
+    expect(daemon.securityContext!.seccompProfile).toEqual({ type: 'Unconfined' });
+  });
+
+  it('starts the daemon with a data-root it makes itself and the pod’s DNS servers for its containers', () => {
+    const daemon = runtimeOf().spec!.initContainers!.find((c) => c.name === 'container-runtime')!;
+    expect(daemon.command).toEqual(['sh', '-c', DAEMON_SCRIPT, 'sh', '/etc/resolv.conf']);
+    // Its parent is the volume, which belongs to the pod's root: the daemon could not `chmod` the volume itself.
+    expect(daemon.volumeMounts).toContainEqual({
+      name: 'runtime-data',
+      mountPath: RUNTIME_DATA_ROOT.replace(/\/root$/, ''),
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'devailoop-daemon-'));
+    try {
+      const entrypoint = join(dir, 'dockerd-entrypoint.sh');
+      writeFileSync(entrypoint, '#!/bin/sh\nprintf "%s\\n" "$@"\n');
+      chmodSync(entrypoint, 0o755);
+      const run = (resolv: string) => {
+        writeFileSync(join(dir, 'resolv.conf'), resolv);
+        return execFileSync('sh', ['-c', DAEMON_SCRIPT, 'sh', join(dir, 'resolv.conf')], {
+          env: { PATH: `${dir}:${process.env.PATH}` },
+          encoding: 'utf8',
+        })
+          .trim()
+          .split('\n');
+      };
+      expect(run('search w.svc\nnameserver 10.96.0.10\nnameserver fd00::a\noptions ndots:5\n')).toEqual([
+        `--data-root=${RUNTIME_DATA_ROOT}`,
+        '--dns=10.96.0.10',
+        '--dns=fd00::a',
+      ]);
+      expect(run('')).toEqual([`--data-root=${RUNTIME_DATA_ROOT}`]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('runs the gate as its one container, which alone reads the token from the pod’s own Secret', () => {
@@ -307,7 +394,9 @@ describe('the pod of a container runtime (DAIL-2649)', () => {
     const gate = pod.spec!.containers[0]!;
     expect(pod.spec!.containers).toHaveLength(1);
     expect(gate.image).toBe(runnerImage);
-    expect(gate.command).toEqual(['node', '/app/dist/runtime-gate.js', 'gate']);
+    expect(gate.command).toEqual(['node', ...relayNodeFlags(128), '/app/dist/runtime-gate.js', 'gate']);
+    // What the relay's worst case is worked out for (DAIL-3557); the request is not raised with it.
+    expect(gate.resources).toEqual({ limits: { memory: '384Mi' }, requests: { cpu: '10m', memory: '32Mi' } });
     expect(gate.envFrom).toEqual([{ secretRef: { name: 'devailoop-runtime-0123456789ab' } }]);
     for (const c of pod.spec!.initContainers!) {
       expect(c.envFrom, c.name).toBeUndefined();
@@ -324,6 +413,42 @@ describe('the pod of a container runtime (DAIL-2649)', () => {
     expect(sidecar.env).toContainEqual({ name: 'HTTPS_PROXY', value: 'http://10.0.0.9:3128' });
     expect(sidecar.restartPolicy).toBe('Always');
   });
+
+  it('has dockerd publish in the forward’s range, and reserves it, only when ports are forwarded', () => {
+    const daemonOf = (pod: ReturnType<typeof runtimeOf>) =>
+      pod.spec!.initContainers!.find((c) => c.name === 'container-runtime')!.command![2];
+    const plain = runtimeOf();
+    expect(plain.spec!.securityContext!.sysctls).toBeUndefined();
+    expect(daemonOf(plain)).toBe(DAEMON_SCRIPT);
+    const forwarding = runtimeOf({ portForward: true });
+    expect(forwarding.spec!.securityContext!.sysctls).toEqual([
+      { name: 'net.ipv4.ip_local_reserved_ports', value: '40000-40099' },
+    ]);
+    expect(daemonOf(forwarding)).toBe(DAEMON_PORTS_SCRIPT);
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'starts dockerd through the range’s wrapper with the pod’s arguments, as `sh` reads the script',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'daemon-'));
+      try {
+        writeFileSync(join(dir, 'resolv.conf'), 'search a\nnameserver 10.96.0.10\n');
+        // Stands in for the image's entrypoint: says what it was given, and what `dockerd` it would start.
+        writeFileSync(join(dir, 'dockerd-entrypoint.sh'), '#!/bin/sh\nprintf "%s\\n" "$@"\ncommand -v dockerd\n');
+        chmodSync(join(dir, 'dockerd-entrypoint.sh'), 0o755);
+        const out = execFileSync('sh', ['-c', DAEMON_PORTS_SCRIPT, 'sh', join(dir, 'resolv.conf')], {
+          env: { PATH: `${dir}:${process.env.PATH}`, TMPDIR: dir },
+        });
+        expect(out.toString().trim().split('\n')).toEqual([
+          `--data-root=${RUNTIME_DATA_ROOT}`,
+          '--dns=10.96.0.10',
+          join(dir, 'devailoop-bin', 'dockerd'),
+        ]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('makes a chat’s pod with an empty read-only directory, never the data volume’s shared one', () => {
     const pod = runtimeOf({ cwd: '/data/chat-without-working-copy' });
@@ -359,13 +484,27 @@ describe('the bridge in a session pod (DAIL-2649)', () => {
     expect(JSON.stringify(pod)).not.toContain('dind');
   });
 
+  it('gives the bridge the gate’s memory limit and Node flags, and reserves no more than it did (DAIL-3557)', () => {
+    const bridge = pod.spec!.initContainers![0]!;
+    expect(bridge.command).toEqual(['node', ...relayNodeFlags(128), '/app/dist/runtime-gate.js', 'bridge']);
+    expect(bridge.resources).toEqual({ limits: { memory: '384Mi' }, requests: { cpu: '10m', memory: '128Mi' } });
+  });
+
   it('keeps the key in a volume that only the bridge mounts, and the agent mounts only the socket, read-only', () => {
     const bridge = pod.spec!.initContainers![0]!;
     expect(bridge.volumeMounts!.map((m) => m.name).sort()).toEqual(['runtime-key', 'runtime-socket']);
     const agent = pod.spec!.containers[0]!;
     const mounts = agent.volumeMounts!.filter((m) => m.name.startsWith('runtime-'));
     expect(mounts).toEqual([{ name: 'runtime-socket', mountPath: '/run/devailoop-runtime', readOnly: true }]);
-    expect(bridge.env!.map((e) => e.name)).toEqual(['DEVAILOOP_RUNTIME_SOCKET', 'DEVAILOOP_RUNTIME_KEY']);
+    expect(bridge.env!.map((e) => e.name)).toEqual([
+      'DEVAILOOP_RUNTIME_SOCKET',
+      'DEVAILOOP_RUNTIME_KEY',
+      'DEVAILOOP_RUNTIME_DOCKER_CONFIG',
+    ]);
+    expect(bridge.env).toContainEqual({
+      name: 'DEVAILOOP_RUNTIME_DOCKER_CONFIG',
+      value: '/run/devailoop-runtime/docker',
+    });
     expect(bridge.envFrom).toBeUndefined();
     expect(JSON.stringify(pod)).not.toMatch(/[0-9a-f]{64}/);
   });
@@ -380,13 +519,15 @@ describe('the proxy and the self-test of a container runtime (DAIL-2649)', () =>
   const egress = (role: Parameters<typeof egressPod>[1]['role']) =>
     egressPod(settings, { name: 'devailoop-proxy-0123456789ab', image: runnerImage, role, env: {} });
 
-  it('have kinds of their own, and the runtime’s proxy has the memory of a runtime’s, the session’s the smaller', () => {
+  it('have kinds of their own, and the runtime’s proxy has the memory of a runtime’s, as the session’s has', () => {
     expect(egress('runtime-proxy').metadata!.labels).toMatchObject({
       'devailoop.session': CONTAINER_RUNTIME_PROXY_KIND,
     });
     expect(egress('runtime-probe').metadata!.labels).toMatchObject({ 'devailoop.session': CONTAINER_RUNTIME_KIND });
     expect(egress('runtime-proxy').spec!.containers[0]!.resources!.limits!.memory).toBe('512Mi');
-    expect(egress('proxy').spec!.containers[0]!.resources!.limits!.memory).toBe('128Mi');
+    expect(egress('proxy').spec!.containers[0]!.resources!.limits!.memory).toBe('512Mi');
+    // The self-test relays nothing.
+    expect(egress('runtime-probe').spec!.containers[0]!.resources!.limits!.memory).toBe('128Mi');
     expect(egress('runtime-proxy').spec!.containers[0]!.command).toContain('/app/dist/egress-proxy.js');
     expect(egress('runtime-probe').spec!.containers[0]!.command).toContain('/app/dist/egress-probe.js');
   });

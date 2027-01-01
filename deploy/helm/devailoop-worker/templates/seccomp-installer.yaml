@@ -38,7 +38,7 @@ spec:
       # has no volume, no capability and no root: an exec into it (which the runner's Role allows on every pod when
       # runner.admissionPolicy.enabled is false) reaches nothing of the node. Only <hostPath>/devailoop is mounted, never the
       # kubelet's whole seccomp folder, so another workload's profile is out of reach too. The image is the worker's own and
-      # needs sh, install, mv and sleep (docker/worker.Dockerfile is node:24-bookworm-slim, which has them). A changed profile
+      # needs sh, install, mv and sleep (worker/worker.Dockerfile builds on node:24-bookworm-slim, which has them). A changed profile
       # changes the checksum annotation, so helm upgrade rolls the pods and rewrites the file; nothing rewrites it otherwise.
       initContainers:
         - name: install

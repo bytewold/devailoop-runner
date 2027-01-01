@@ -5,11 +5,14 @@
 // and `chain-*.json` are created for real, to see the check of the working directory's chain pass and refuse.
 //
 // Usage: tsx scripts/kind-manifests.ts <directory>
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { V1Pod, V1Secret } from '@kubernetes/client-node';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
-import { sessionMountTries } from './session-mount-tries';
+import { parse } from 'yaml';
+import { transcriptFolderName } from '@devailoop/runner-shared';
+import { sessionMountTries, transcriptTries } from './session-mount-tries';
 import {
   type PodSettings,
   admissionProbePod,
@@ -30,6 +33,11 @@ const directory = process.argv[2];
 if (!directory) throw new Error('Usage: tsx scripts/kind-manifests.ts <directory>');
 
 const fullname = 'w-devailoop-worker';
+/** The chart's defaults. */
+const values = parse(
+  readFileSync(fileURLToPath(new URL('../../../deploy/helm/devailoop-worker/values.yaml', import.meta.url)), 'utf8'),
+) as { runner: { containerRuntime: { image: string } } };
+
 const settings: PodSettings = {
   namespace: 'devailoop',
   dataClaim: `data-${fullname}-0`,
@@ -101,13 +109,16 @@ const admitted: Record<string, V1Pod | V1Secret> = {
   'container-runtime': runtimePod(settings, {
     name: name('runtime'),
     project: 'SHOP',
-    image: 'docker:dind-rootless',
+    // The one image the admission policy allows the daemon to be: the chart's default.
+    image: values.runner.containerRuntime.image,
     cwd,
     readOnly: false,
     memory: '2g',
     disk: '10g',
     runnerImage: image,
     proxyEnv: { HTTP_PROXY: 'http://proxy:3128' },
+    // With its reserved ports, the one sysctl the policy lets a pod set.
+    portForward: true,
   }),
   'egress-probe': egressPod(settings, { name: name('probe'), image, role: 'probe', env: {} }),
   secret: envSecret(settings, name('session'), { A: 'b' }),
@@ -149,8 +160,47 @@ const triesContainer = tries.spec!.containers[0]!;
 triesContainer.command = ['sh', '-c', sessionMountTries('/data/projects/KIND', 'KIND-1', 'KIND-3')];
 tries.spec!.restartPolicy = 'Never';
 
+// The same with the Ticket's own home (protocol 13): `homes/KIND-1`, which the plant pod marks, is mounted where the home is.
+const ownHome = engineContainerPod(small, {
+  name: 'devailoop-engine-999999999999',
+  project: 'KIND',
+  image: busybox,
+  runnerImage: busybox,
+  cwd: '/data/projects/KIND/working-copies/KIND-1',
+  readOnly: false,
+  ticketHome: true,
+});
+ownHome.spec!.containers[0]!.command = [
+  'sh',
+  '-c',
+  `${sessionMountTries('/data/projects/KIND', 'KIND-1', 'KIND-3')}t sees_own_home test -e /data/projects/KIND/home/own-home-marker\n`,
+];
+ownHome.spec!.restartPolicy = 'Never';
+
+// A session that asks for its own transcripts (protocol 14), of the two Tickets whose folders the plant pod makes.
+const transcripts = sessionPod(small, {
+  name: 'devailoop-session-888888888888',
+  project: 'KIND',
+  image: busybox,
+  cwd: '/data/projects/KIND/working-copies/KIND-1',
+  args: [],
+  hasEnv: false,
+  transcripts: 'own',
+});
+transcripts.spec!.containers[0]!.command = [
+  'sh',
+  '-c',
+  transcriptTries(
+    '/data/claude-configs/KIND',
+    transcriptFolderName('/data/projects/KIND/working-copies/KIND-1'),
+    transcriptFolderName('/data/projects/KIND/working-copies/KIND-3'),
+  ),
+];
+
 mkdirSync(directory, { recursive: true });
+writeFileSync(join(directory, 'own-transcripts.json'), JSON.stringify(transcripts, null, 2));
 writeFileSync(join(directory, 'mount-tries.json'), JSON.stringify(tries, null, 2));
+writeFileSync(join(directory, 'mount-tries-own-home.json'), JSON.stringify(ownHome, null, 2));
 writeFileSync(join(directory, 'chain-ordinary.json'), JSON.stringify(review('KIND-1', 'dddddddddddd'), null, 2));
 writeFileSync(join(directory, 'chain-linked.json'), JSON.stringify(review('KIND-2', 'eeeeeeeeeeee'), null, 2));
 for (const [what, manifest] of Object.entries(admitted))

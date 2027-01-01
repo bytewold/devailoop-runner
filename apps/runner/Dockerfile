@@ -15,6 +15,10 @@ FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4f
 # from the lockfile of the build context's root: DevAILoop's own, or the public repository's, which
 # apps/runner/public/lock.mjs derives from it (a test keeps their versions equal). Frozen, so two builds of
 # the same commit bundle the same versions.
+# A compiler for the one native file (packages/runner-shared/native), which this stage builds and alone keeps.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/runner/package.json apps/runner/package.json
@@ -25,6 +29,10 @@ COPY apps/runner apps/runner
 COPY packages/runner-shared packages/runner-shared
 COPY scripts/third-party-notices.mjs scripts/
 RUN node apps/runner/bundle.mjs /out
+# The socket buffer cap of the container runtime's relays on Kubernetes (dist/runtime-gate.js loads it from beside itself).
+RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/usr/local/include/node \
+      -o /out/dist/socket-buffers.node packages/runner-shared/native/socket-buffers.c \
+ && node -e "require('/out/dist/socket-buffers.node')"
 # The notices of the open-source packages the install above holds, shipped as /app/THIRD_PARTY_NOTICES. The output has
 # no paths or dates, so two builds of one commit match; a licence that is not approved fails the build.
 # Only the runner's part of the workspace is installed here, so only that part is listed: pnpm needs the store's index

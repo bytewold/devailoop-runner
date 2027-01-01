@@ -149,7 +149,10 @@ export function createRegistryClient(options: {
       const config = (JSON.parse(image.body.toString('utf8')) as { config?: { digest: string } }).config;
       if (!config || !DIGEST.test(config.digest)) return {};
       const blob = await request(`/${repository}/blobs/${config.digest}`, { signal }, repository);
-      if (!blob.ok) return {};
+      if (blob.status === 404) return {};
+      // Not an image without labels: whoever asks must be able to tell that they were not read.
+      if (!blob.ok)
+        throw new RegistryError(`the registry answered ${blob.status} reading the labels of an image in ${repository}`);
       const content = (await blob.json()) as { config?: { Labels?: Record<string, string> | null } };
       return content.config?.Labels ?? {};
     },
@@ -191,8 +194,8 @@ export function createRegistryClient(options: {
       let next: string | null = '/_catalog?n=1000';
       while (next) {
         const response: Response = await request(next, { signal }, 'catalog');
-        // A registry that keeps its list to itself refuses; one that is broken says so, which is not the same.
-        if (response.status >= 500)
+        // A registry that keeps its list to itself refuses; one that is broken or busy says so, which is not the same.
+        if (response.status >= 500 || response.status === 429)
           throw new RegistryError(`the registry answered ${response.status} listing its repositories`);
         if (!response.ok) return null;
         found.push(...(((await response.json()) as { repositories?: string[] | null }).repositories ?? []));

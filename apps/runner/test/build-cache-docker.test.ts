@@ -4,7 +4,7 @@ import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import { ensureBuilder, projectBuilderName, removeBuilder, stopBuilder } from '../src/builder';
 import { realDocker } from '../src/docker-backend';
 
-// Two Projects' builds, in the builders the runner makes for them, in real Docker (DAIL-2685; "Projects share one BuildKit
+// Two Projects' builds, in the builders the runner makes for them, in real Docker (DAIL-2685; "Projects do not share a build
 // cache" in docs/agent-security.md): what one Project's build writes to a `RUN --mount=type=cache` mount, with the default id
 // (the target path) or an explicit one, is not in the other's, and the other's build does not reuse the first's layers.
 //   DEVAILOOP_BUILD_CACHE_DOCKER=1 pnpm --filter @devailoop/runner exec vitest run test/build-cache-docker

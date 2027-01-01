@@ -14,13 +14,22 @@ import {
 } from '../backend';
 import { sandboxCheckReply, localLlmReply } from '../check-replies';
 import { type PageReadingNetwork, engineExecKillArgs, execPidFile, pageReadingProxyEnv } from '../docker-args';
-import type { KubernetesImages } from '../kubernetes-images';
+import { type KubernetesImages, sharedWithOtherInstance } from '../kubernetes-images';
 import { MEMORY_EVENTS_COMMAND, commandRanOutOfMemory, oomKillCount } from '../out-of-memory';
 import type { ContainerRuntimeRefusal, SandboxCheckReply, ScreenshotReply } from '../protocol';
 import { MAX_SCREENSHOT_OUTPUT_BYTES, screenshotInput, screenshotResults, screenshotRunLimitMs } from '../screenshot';
 import type { KubeApi, PodStatus } from './api';
-import { CHAIN_REFUSED_EXIT, containerRuntimeEnv, containerRuntimeSettings } from '../container-runtime';
-import { type KubernetesPageReadingDeps, createKubernetesPageReading } from './page-reading';
+import {
+  CHAIN_REFUSED_EXIT,
+  type ContainerRuntimeSettings,
+  containerRuntimeEnv,
+  dockerClientConfig,
+  dockerClientConfigEnv,
+  PORT_RANGE_SCRIPT,
+  portForwardCheck,
+  portForwardEnv,
+} from '../container-runtime';
+import { type KubernetesPageReadingDeps, createKubernetesPageReading, type RuntimeKey } from './page-reading';
 import {
   type PodSettings,
   BRIDGE_INIT,
@@ -47,7 +56,7 @@ import {
   sessionPod,
 } from './pod-spec';
 import type { V1Pod } from '@kubernetes/client-node';
-import { NETWORK_OPEN_EXIT, NETWORK_WAIT_LIMIT_MS } from '@devailoop/runner-shared/egress';
+import { NETWORK_OPEN_EXIT, NETWORK_WAIT_LIMIT_MS, PORTS_KEY_LINE } from '@devailoop/runner-shared/egress';
 
 const runnerLog = createLogger('runner');
 
@@ -76,8 +85,10 @@ export interface KubernetesBackendOptions {
   egressProxyImage?: string;
   /** Replaced in tests: how long the sidecar may take before the session is refused. */
   runtimeStartMs?: number;
+  /** Replaced in tests: how long the read of the daemon's port range may take before the forward is given up. */
+  portRangeReadMs?: number;
   /** The operator's container runtime settings, from the runner's environment; sessions that ask for one are refused when off. */
-  containerRuntime?: ReturnType<typeof containerRuntimeSettings> | typeof NO_CONTAINER_RUNTIME;
+  containerRuntime?: KubernetesContainerRuntime;
   /** The most page-reading sessions at once; DEVAILOOP_PAGE_READING_SESSIONS, else 8. */
   pageReadingSessions?: number;
   /** Replaced in tests: how long the self-test may take. */
@@ -92,17 +103,20 @@ export interface KubernetesBackend extends ContainerBackend {
   networkProbe(targets: string[]): Promise<{ reached: string[] } | { problem: string }>;
 }
 
-/**
- * What `createKubernetesRunner` sets the container runtime to: no session gets one here, whatever the operator set
- * (DAIL-3395). The rootless daemon of the runtime's pod (`runtimePod`) cannot start: mapping its users takes SETUID and SETGID,
- * which the pod does not have and the admission policy refuses; the image's sub-id range (from 100000) is not among the pod's
- * ids; and its network takes /dev/net/tun. The pods and their handling are kept, switched off, until they can run.
- */
-export const NO_CONTAINER_RUNTIME = {
-  off: 'Kubernetes workers cannot run one, because its rootless Docker daemon cannot start in a pod. Use a Docker worker for this Project (see docs/container-runtime.md)',
-  reason: 'not-supported',
-} as const;
+/** The container runtime of a Kubernetes runner (`kubernetesContainerRuntime` in start.ts): its settings, or why it is off. */
+export type KubernetesContainerRuntime =
+  | {
+      settings: ContainerRuntimeSettings & {
+        /** Why published ports are not forwarded on this worker (the chart); absent when they are. */
+        portForwardOff?: string;
+        /** No system-call filter on the daemon's container; else the runner's own profile. */
+        unconfined?: boolean;
+      };
+    }
+  | { off: string; reason?: ContainerRuntimeRefusal['reason'] };
 
+/** How long the read of the daemon's port range may take before the forward is given up. */
+const PORT_RANGE_READ_MS = 15_000;
 /** How long a session pod with a container runtime may take to get its sidecar going (image pull and the Docker API's wait), before the agent starts. */
 const RUNTIME_START_MS = 3 * 60_000;
 
@@ -152,17 +166,24 @@ function networkWaitFailure(status: PodStatus): Error | null {
 /** The sidecar (or the step before it) could not start; the session is refused as having no container runtime, not failed. */
 class RuntimeStartError extends Error {}
 
+/** The init containers of a runtime's start, by what each does, for the reason when one fails. */
+const RUNTIME_STEPS: Record<string, string> = {
+  'protected-paths': 'Preparing the working copy for it',
+  'sub-ids': "Preparing the daemon's user ids",
+  'container-runtime': 'The container runtime',
+};
+
 /**
  * Why a pod's container runtime has failed to start, from its init containers, or null while it may still: a pull or config
  * error, a step that failed, a sidecar that ended or was restarted (a failed `postStart` kills it), or one that is not up in time.
  */
 function runtimeStartProblem(status: PodStatus, late: boolean): string | null {
   for (const c of status.init ?? []) {
-    const step = c.name === 'container-runtime' ? 'The container runtime' : 'Preparing the working copy for it';
-    if (c.name !== 'container-runtime' && c.name !== 'protected-paths') continue;
+    const step = Object.hasOwn(RUNTIME_STEPS, c.name) ? RUNTIME_STEPS[c.name] : undefined;
+    if (!step) continue;
     if (c.waiting && FATAL_WAITING.has(c.waiting.reason))
       return `${step} could not start: ${c.waiting.reason}: ${firstLine(c.waiting.message)}`;
-    if (c.name === 'protected-paths' && c.terminated && c.terminated.exitCode !== 0)
+    if (c.name !== 'container-runtime' && c.terminated && c.terminated.exitCode !== 0)
       return c.terminated.message
         ? `${step} failed: ${firstLine(c.terminated.message)}`
         : `${step} failed (exit ${c.terminated.exitCode})`;
@@ -171,7 +192,7 @@ function runtimeStartProblem(status: PodStatus, late: boolean): string | null {
     if (c.waiting?.reason === 'CrashLoopBackOff') return `${step} keeps crashing`;
   }
   return late
-    ? 'The container runtime did not become ready in time (Kubernetes 1.29 or later is needed for its sidecar)'
+    ? 'The container runtime did not become ready in time (it needs Kubernetes 1.33 or later, and /dev/net/tun on the node)'
     : null;
 }
 
@@ -435,8 +456,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
           ...(runtime.cpus ? { cpus: runtime.cpus } : {}),
           disk: runtime.disk,
           runnerImage,
+          ...(runtime.unconfined ? { unconfined: true } : {}),
           ...(spec.containerRuntime.minApiVersion ? { minApiVersion: spec.containerRuntime.minApiVersion } : {}),
           proxyEnv: pageReadingProxyEnv({ network: name, proxy }),
+          ...(runtime.portForwardOff === undefined ? { portForward: true } : {}),
         });
       },
       secret: (name, token) =>
@@ -453,7 +476,9 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
           const status = await waitStarted(name, stopped, true);
           if (!status) return null;
           if (status.terminated) return { problem: 'its pod ended as soon as it started', refusal };
-          return status.ip ? { ip: status.ip } : { problem: 'its pod has no address', refusal };
+          if (!status.ip) return { problem: 'its pod has no address', refusal };
+          const portForwardOff = runtime.portForwardOff ?? (await portRangeProblem(name));
+          return { ip: status.ip, ...(portForwardOff !== null ? { portForwardOff } : {}) };
         } catch (error) {
           if (error instanceof RuntimeStartError) return { problem: error.message, refusal };
           // The check of the working directory says why in its own words, and a link there may mean an escape: not a refusal of the runtime.
@@ -465,8 +490,50 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
     };
   })();
 
+  /**
+   * Whether the runtime pod's daemon publishes in the forward's range, read from its namespaces as on a Docker worker: null, or why
+   * published ports are not forwarded. Never throws: the runtime works without the forward.
+   */
+  async function portRangeProblem(pod: string): Promise<string | null> {
+    let out = '';
+    let err = '';
+    let stream: { close(): void } | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let over = false;
+    const read = async () => {
+      const run = await api.exec(pod, ['sh', '-c', PORT_RANGE_SCRIPT, 'sh', 'rootless'], {
+        container: 'container-runtime',
+        stdout: sink((chunk) => (out += chunk.toString())),
+        stderr: sink((chunk) => (err += chunk.toString())),
+      });
+      // Opened after the read was given up: nothing else would close it.
+      if (over) run.close();
+      else stream = run;
+      return run.exit;
+    };
+    try {
+      const code = await Promise.race([
+        read(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('no answer in time')),
+            options.portRangeReadMs ?? PORT_RANGE_READ_MS,
+          );
+        }),
+      ]);
+      if (code === 0) return portForwardCheck('rootless', out);
+      return `dockerd's port range could not be read (${firstLine(err) || 'no output'})`;
+    } catch (error) {
+      return `dockerd's port range could not be read (${firstLine((error as Error).message)})`;
+    } finally {
+      over = true;
+      clearTimeout(timer);
+      stream?.close();
+    }
+  }
+
   /** Hands a session pod's bridge the runtime's gate and the token, once it runs: by exec, with the key on its standard input (never in an argument, the pod's spec or the agent's environment). */
-  async function deliverKey(pod: string, key: { gate: string; token: string }): Promise<void> {
+  async function deliverKey(pod: string, key: RuntimeKey): Promise<void> {
     const until = Date.now() + (options.runtimeStartMs ?? RUNTIME_START_MS);
     for (;;) {
       const status = await api.podStatus(pod);
@@ -477,7 +544,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
     }
     const run = await api.exec(pod, DELIVER_KEY_COMMAND, {
       container: BRIDGE_INIT,
-      stdin: Readable.from([`${key.token}\n${key.gate}\n`]),
+      // The third line is the docker client's configuration, with the runtime's proxy, never the session's.
+      stdin: Readable.from([
+        `${key.token}\n${key.gate}\n${dockerClientConfig({ network: pod, proxy: key.proxy })}\n${key.ports ? PORTS_KEY_LINE : ''}\n`,
+      ]),
       stdout: sink(() => {}),
       stderr: sink(() => {}),
     });
@@ -501,13 +571,6 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
     start: ({ name, net, spec, env, runtime }, events) => {
       const proxyEnv = { ...env, ...pageReadingProxyEnv(net) };
       if (isCommandSpec(spec)) {
-        // Kubernetes runners have no port forward (DAIL-2462): a client on localhost gets a refused connection.
-        if (runtime)
-          events.stderr(
-            Buffer.from(
-              'Published ports are not reachable from the shell: Kubernetes runners do not forward them; run clients inside a container instead\n',
-            ),
-          );
         const parts = runtime ? runtimeParts() : undefined;
         return launch({
           name,
@@ -520,7 +583,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
               hasEnv: true,
               ...(parts ? { runtime: parts } : {}),
             }),
-          env: { ...proxyEnv, ...(runtime ? containerRuntimeEnv() : {}) },
+          env: { ...proxyEnv, ...(runtime ? runtimeClientEnv(runtime) : {}) },
           events,
           attach: false,
           runtime: Boolean(spec.containerRuntime),
@@ -532,13 +595,23 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
         where: `started ${name} in ${spec.cwd}, page reading through ${net.proxy}`,
         image: imageFor(spec.image),
         pod: (image) => sessionPod(settings, sessionPodInput(name, spec, image, true, net)),
-        env: { ...proxyEnv, ...(spec.containerRuntime ? containerRuntimeEnv() : {}) },
+        env: { ...proxyEnv, ...(spec.containerRuntime ? runtimeClientEnv(runtime) : {}) },
         events,
         attach: true,
         runtime: Boolean(spec.containerRuntime),
         ...(runtime ? { afterCreate: () => deliverKey(name, runtime) } : {}),
       });
     },
+  });
+
+  /**
+   * The variables of a session or command with a runtime: the bridge's socket, the client's configuration beside it, and the port
+   * forward's when the bridge carries published ports.
+   */
+  const runtimeClientEnv = (key?: RuntimeKey) => ({
+    ...containerRuntimeEnv(),
+    ...dockerClientConfigEnv(),
+    ...(key?.ports ? portForwardEnv() : {}),
   });
 
   /** Why a session's container runtime is refused on this runner, or null. */
@@ -553,7 +626,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
         configured
           ? configured.off
           : 'the operator has not enabled it (DEVAILOOP_CONTAINER_RUNTIME_IMAGE is not set on the runner)',
-        configured && 'reason' in configured ? configured.reason : 'not-enabled',
+        configured?.reason ?? 'not-enabled',
       );
     if (configured.settings.mode !== 'rootless')
       return refuse('Kubernetes workers have no privileged runtime', 'not-supported');
@@ -576,6 +649,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       allowedDomains: spec.allowedDomains,
       denyRead: spec.denyRead,
       ...(spec.denyWrite ? { denyWrite: spec.denyWrite } : {}),
+      ...(spec.ticketHome ? { ticketHome: true } : {}),
     };
   }
 
@@ -602,6 +676,8 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       args: spec.args,
       profile: spec.profile,
       readOnly: spec.readOnly,
+      ...(spec.ticketHome ? { ticketHome: true } : {}),
+      ...(spec.transcripts ? { transcripts: spec.transcripts } : {}),
       hasEnv: Object.keys(spec.env).length > 0 || pageReading,
       ...(pageReading ? { pageReading } : {}),
     };
@@ -776,6 +852,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       }
     },
     kind: 'kubernetes',
+    containerRuntimeMode: runtimeBuilder ? 'rootless' : 'none',
     memoryLimit: limits.memory,
     defaultImage: AGENT_BASE_IMAGE,
 
@@ -851,6 +928,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
             instance,
             cwd: spec.cwd,
             readOnly: spec.readOnly,
+            ...(spec.ticketHome ? { ticketHome: true } : {}),
           }),
         );
         log(`started ${name} in ${spec.cwd} (${image})${spec.readOnly ? ', read-only' : ''}`);
@@ -1010,12 +1088,7 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       for (const pod of await api.listPods(anySessionSelector))
         if (pod.instance && pod.instance !== labelValue(wanted)) others.add(pod.instance);
       for (const image of await images.otherInstances(wanted)) others.add(image);
-      if (others.size > 0) {
-        return (
-          `this namespace or registry path is already used by another DevAILoop instance (${[...others].join(', ')}). Two instances would share the Environment image names and devailoop-agent-base. ` +
-          "Give each instance a namespace and a registry path of its own, or remove the other instance's pods and Environment images if it is gone."
-        );
-      }
+      if (others.size > 0) return sharedWithOtherInstance(others);
       instance = wanted;
       return null;
     },

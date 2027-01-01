@@ -29,6 +29,8 @@ spec:
       expression: {{ printf "'%s'" $pullSecret | quote }}
     - name: sessionAccount
       expression: {{ printf "'%s'" (include "devailoop-worker.sessionAccount" .) | quote }}
+    - name: runtimeImage
+      expression: {{ printf "'%s'" (include "devailoop-worker.runtimeImage" .) | quote }}
     {{- toYaml $rules.variables | nindent 4 }}
   validations:
     {{- toYaml $rules.validations | nindent 4 }}

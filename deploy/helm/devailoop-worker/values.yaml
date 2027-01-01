@@ -9,7 +9,7 @@ serverUrl: ""
 # any address on the worker's network except link-local and cloud metadata ones. Set it to close the rest.
 localLlmHosts: ""
 
-# The worker image, built by you from docker/worker.Dockerfile and pushed to your own registry:
+# The worker image, built by you from worker/worker.Dockerfile and pushed to your own registry:
 # DevAILoop publishes none. Both are required; there is no default tag, so that a moved tag
 # cannot change what runs.
 image:
@@ -22,7 +22,8 @@ imagePullSecrets: []
 # The settings that are secret. Either name a Secret you made (existingSecret), with the keys
 # DEVAILOOP_ENROLMENT_TOKEN, ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, OPENAI_API_KEY,
 # GOOGLE_GENERATIVE_AI_API_KEY, OPENROUTER_API_KEY, AWS_REGION, AWS_BEARER_TOKEN_BEDROCK, AWS_ACCESS_KEY_ID,
-# AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY (only those that apply), or fill in secrets and the chart makes one.
+# AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, BITBUCKET_EMAIL and
+# BITBUCKET_API_TOKEN (only those that apply), or fill in secrets and the chart makes one.
 # After changing an existing Secret, run `kubectl -n <namespace> rollout restart statefulset/<release>-devailoop-worker`.
 existingSecret: ""
 secrets:
@@ -55,9 +56,9 @@ secrets:
 # DEVAILOOP_RUNNER is set by the chart: to off, so that sessions run inside the pod, or with runner.enabled to the runner.
 extraEnv: []
 
-# /data holds the worker bundle (/data/bundle), the Agent SDK and Claude
-# Code per version (/data/sdk), mirrors, working copies and transcripts. Keep it: Tickets are
-# bound to the worker that holds their working copy. It is kept when the release is uninstalled.
+# /data holds the working copies, the transcripts and the Agent's home folders. Keep it: Tickets are bound to the worker
+# that holds their working copy. It is kept when the release is uninstalled. The worker's code, the repository mirrors and
+# the worker's credential have volumes of their own, below.
 persistence:
   size: 100Gi
   # Empty uses the cluster's default storage class.
@@ -97,7 +98,8 @@ runtimeVolume:
 # All of a worker's sessions run at once in this pod and share these limits: about 1 GiB of
 # memory for each session that runs at once (the concurrent-work setting on the Workers page).
 # Chat sessions are part of those sessions; a worker without a reservation also answers up to 4
-# chat questions beside its builds.
+# chat questions beside its builds. A High priority Iteration's check of which Tickets can run
+# together may take one of those places.
 resources:
   requests:
     cpu: "1"
@@ -111,7 +113,7 @@ resources:
 # (a user-namespaced pod), and a node that allows unprivileged user namespaces.
 #
 # type is Localhost (the profile at localhostProfile under the kubelet's seccomp folder, made from
-# apps/runner/seccomp/agent.json: see seccompInstaller), RuntimeDefault (refuses the sandbox's
+# this chart's files/agent.json: see seccompInstaller), RuntimeDefault (refuses the sandbox's
 # namespaces on most runtimes) or Unconfined (works, but no filter, and "baseline" Pod Security
 # refuses it).
 seccomp:
@@ -192,13 +194,13 @@ runner:
   # can then no longer read Secrets, but those paths stay open (docs/kubernetes-worker.md, "What the runner may do").
   admissionPolicy:
     enabled: true
-  # The published runner, at the version and digest the server recommends (as deploy/worker/compose.yaml pins it;
-  # a test keeps them equal). Needs a runner release with the limited Role (0.8.0 or later; the chart refuses an older
-  # tag, so a default older than 0.8.0 is refused): until the server recommends one, set tag and digest to that release. To update, run `helm upgrade` with the chart of the server's release or set both.
+  # The published runner, at the version and digest of this chart's release. It needs a runner with the limited Role:
+  # 0.8.0 or later (the chart refuses an older tag). To update, run `helm upgrade` with the chart of the server's release,
+  # or set both tag and digest.
   image:
     repository: ghcr.io/bytewold/devailoop-runner
-    tag: "0.10.0"
-    digest: sha256:dc5dac5404694c5fcd027a278b6bc45b71a07b2326aa763cb07836991abd65ae
+    tag: "0.11.0"
+    digest: sha256:52be2760143343611d5a658366807058d0deb11b334c27bee274208006491110
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.
@@ -214,6 +216,11 @@ runner:
     allowAnonymous: false
     # Plain HTTP to the registry, for a registry of your own inside the cluster.
     insecure: false
+    # Your company's certificate authority, as PEM text, when it signs the registry's certificate:
+    # --set-file runner.registry.ca=ca.pem. The runner trusts it to read what was pushed, and BuildKit for every registry
+    # it reaches; a change restarts both. runner.mirrorCa is trusted the same way, so one authority that signs both needs
+    # only that. The cluster's nodes pull by their own settings. Never a private key.
+    ca: ""
     # The login that pushes (and the runner's registry client reads with). Or a Secret you made (existingSecret) with the
     # keys DEVAILOOP_REGISTRY_USERNAME, DEVAILOOP_REGISTRY_PASSWORD and config.json (a Docker config.json for buildctl).
     username: ""
@@ -231,9 +238,32 @@ runner:
     apparmor: ""
   # For a Local LLM: what a pod reaches (a Service name, or the address of the node the model runs on).
   localLlmHost: ""
+  # A container runtime for Runs (docker, docker compose and Testcontainers; not Dagger), for the Projects
+  # that turn it on: a rootless Docker daemon in a pod of its own. Off by default, because it widens the admission policy for that one
+  # container: the capabilities SETUID and SETGID, the node's /dev/net/tun, AppArmor off, privilege escalation, and DNS
+  # from its pod (docs/kubernetes-worker.md, "Container runtime"). Needs networkPolicy.enabled. Turning it off restarts the runner,
+  # which deletes the runtime pods still running.
+  containerRuntime:
+    enabled: false
+    # The daemon's image, by digest: the admission policy allows the rights above to this image only.
+    image: docker:27.5-dind-rootless@sha256:e2ac8e8f66ae21a060b0a8e3005c70f6ed9441aabf409434463d1f6eecd38026
+    # A port a container publishes (in 40000-40099, which Docker then chooses) is reached at 127.0.0.1 from the Run's shell, as
+    # Testcontainers needs. It goes through the runtime pod's gate, on the port the Docker API already uses. false: clients
+    # have to run inside a container.
+    publishedPorts: true
+    # What each runtime pod may take, beside the session's pod. The containers a Run starts share this limit: their own
+    # limits (docker run -m) are not applied.
+    memoryGi: 4
+    # Empty: no hard cap. Else a number of CPUs, such as 2 or 1.5 (not 500m).
+    cpus: ""
+    # The daemon's images, containers and volumes, which are not kept between sessions.
+    diskGi: 20
+    # Empty: the daemon's container runs under seccomp.localhostProfile, as session pods do (this release's copy: an older
+    # one on a node stops every container with "unable to join session keyring"). "unconfined": no system-call filter.
+    seccomp: ""
   # Your company's certificate authority, as PEM text, when the mirrors the agent base is built from are signed by it:
-  # --set-file runner.mirrorCa=ca.pem. The runner builds it into devailoop-agent-base and BuildKit trusts it for every
-  # registry it reaches; a change restarts both. The mirrors themselves (DEVAILOOP_NODE_IMAGE_MIRROR and the others) go
+  # --set-file runner.mirrorCa=ca.pem. The runner builds it into devailoop-agent-base, the runner and BuildKit trust it
+  # for the registry too, and BuildKit for every registry it reaches; a change restarts both. The mirrors themselves (DEVAILOOP_NODE_IMAGE_MIRROR and the others) go
   # in extraEnv (docs/agent-containers.md, "Building from mirrors"). Never a private key.
   mirrorCa: ""
   extraEnv: []
@@ -244,8 +274,8 @@ runner:
     limits:
       memory: 1Gi
   # Builds run under these limits. Set the kubelet's podPidsLimit as well: pods have no process limit of their own.
-  # Pinned to the BuildKit version of the buildctl in the runner image (apps/runner/Dockerfile, BUILDKIT_VERSION; a test
-  # keeps them equal). If you name another image, keep buildctl and buildkitd on the same version.
+  # Pinned to the BuildKit version of the buildctl in the runner image. If you name another image, keep buildctl and
+  # buildkitd on the same version.
   buildkit:
     image: moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
     # BuildKit's state (its layer cache, shared by every build of the release) is an emptyDir of this size in GiB, requested as
@@ -270,7 +300,8 @@ runner:
     # The runner reaches any address on those ports except the link-local range (169.254.0.0/16, the cloud metadata service),
     # because the Kubernetes API and an in-cluster registry are on private addresses. Add ranges it must not reach.
     runnerExceptCidrs: []
-    # Reached by no session pod: private networks, which hold the cluster's pods, Services, nodes and API.
+    # Reached by no session pod: private networks, which hold the cluster's pods, Services, nodes and API. BuildKit and the
+    # sessions' proxies do not reach them either. 169.254.0.0/16 is always excepted for all of these, whatever this holds.
     privateCidrs:
       - 10.0.0.0/8
       - 172.16.0.0/12
@@ -281,6 +312,7 @@ runner:
     # public address.
     sessionExceptCidrs: []
     # What session pods may reach inside those ranges (e.g. the Local LLM's address), and BuildKit (an in-cluster registry's).
+    # An entry that covers 169.254.169.254 opens the metadata service again: do not add one.
     sessionEgressCidrs: []
     buildkitEgressCidrs: []
   # The runner's own record of the images it built or verified (the digests), on a small claim of its own that only the

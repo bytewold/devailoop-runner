@@ -1,6 +1,6 @@
 import type { AddressInfo, Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { bindInstanceInContainer, buildImageInContainer } from '../src/client';
+import { bindInstanceInContainer, buildImageInContainer, ensureBaseImageInContainer } from '../src/client';
 import { type Docker, createRunner } from '../src/docker-backend';
 
 const MINE = 'aaaaaaaa-1111-2222-3333-444444444444';
@@ -28,12 +28,12 @@ function dockerWith(labels: { container?: string; image?: string }): Docker {
 let server: Server | undefined;
 afterEach(() => server?.close());
 
-async function listen(docker: Docker, port = 0): Promise<string> {
+async function listen(docker: Docker, port = 0, log: (line: string) => void = () => {}): Promise<string> {
   server = createRunner({
     docker,
     image: 'devailoop-agent-base',
     dataVolume: 'vol',
-    log: () => {},
+    log,
     exportBase: async () => ({ id: 'sha256:abc', dir: '/export', digest: `sha256:${'d'.repeat(64)}` }),
   });
   await new Promise<void>((resolve) => server!.listen(port, '127.0.0.1', resolve));
@@ -129,5 +129,116 @@ describe('a runner that restarted', () => {
       () => {},
     );
     expect(reply).toMatchObject({ built: false, reason: expect.stringContaining(OTHER) });
+  });
+
+  it('looks at the instance sent with a base image request, and leaves the image alone', async () => {
+    const address = await listen(dockerWith({}));
+    await bindInstanceInContainer(address, MINE);
+    const { docker, ran } = failing({ image: OTHER }, {});
+    await restart(docker, address);
+    const reply = await ensureBaseImageInContainer(address, base, () => {});
+    expect(reply).toMatchObject({ built: false, reason: expect.stringContaining(OTHER) });
+    expect(ran.filter((args) => args[0] === 'buildx' || args[1] === 'tag')).toEqual([]);
+  });
+
+  it('still takes a base image request from an older worker, which asks before it says which instance it is', async () => {
+    const { docker, ran } = failing({}, {});
+    const reply = await ensureBaseImageInContainer(await listen(docker), base, () => {});
+    expect(reply.built === false && reply.reason).not.toContain('does not know which');
+    expect(ran.filter((args) => args[0] === 'buildx')).not.toEqual([]);
+  });
+});
+
+type Command = 'ps' | 'image ls' | 'container inspect' | 'image inspect';
+type Result = Awaited<ReturnType<Docker['exec']>>;
+
+/** The Docker of `dockerWith`, whose named commands give these results for as long as they are listed. */
+function failing(labels: Parameters<typeof dockerWith>[0], results: Partial<Record<Command, Result>>) {
+  const docker = dockerWith(labels);
+  const ran: string[][] = [];
+  return {
+    results,
+    ran,
+    docker: {
+      ...docker,
+      async exec(args: string[]) {
+        ran.push(args);
+        const command = (args[0] === 'ps' ? 'ps' : `${args[0]} ${args[1]}`) as Command;
+        return results[command] ?? docker.exec(args);
+      },
+    } satisfies Docker,
+  };
+}
+
+const down: Result = { code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon\n' };
+/** What `realDocker` gives for a command it killed for taking too long. */
+const timedOut: Result = { code: 1, stdout: '', stderr: '' };
+const integrity = `sha512-${'A'.repeat(86)}==`;
+const base = { sdkVersion: '1.2.3', integrity: { 'linux-x64': integrity, 'linux-arm64': integrity } };
+
+describe('a check for another instance that docker commands fail', () => {
+  it.each(['ps', 'image ls', 'container inspect', 'image inspect'] as const)(
+    'serves, warning that the host was not checked, when %s fails',
+    async (command) => {
+      const warned: string[] = [];
+      const { docker } = failing({}, { [command]: down });
+      const address = await listen(docker, 0, (line) => warned.push(line));
+      expect(await bindInstanceInContainer(address, MINE)).toEqual({ ok: true });
+      expect(warned).toEqual([expect.stringContaining('could not be checked')]);
+      expect(warned[0]).toContain('Cannot connect to the Docker daemon');
+    },
+  );
+
+  it('says that a command did not finish', async () => {
+    const warned: string[] = [];
+    const address = await listen(failing({}, { ps: timedOut }).docker, 0, (line) => warned.push(line));
+    await bindInstanceInContainer(address, MINE);
+    expect(warned).toEqual([expect.stringContaining('docker ps did not finish')]);
+  });
+
+  it('takes a container that ended between the listing and the inspection as gone', async () => {
+    const warned: string[] = [];
+    const gone: Result = { code: 1, stdout: '', stderr: 'Error response from daemon: No such container: c1\n' };
+    const address = await listen(failing({}, { 'container inspect': gone }).docker, 0, (line) => warned.push(line));
+    await bindInstanceInContainer(address, MINE);
+    expect(warned).toEqual([]);
+  });
+
+  it('refuses on what could be read, though something else could not', async () => {
+    const { docker } = failing({ image: OTHER }, { ps: down });
+    const reply = await bindInstanceInContainer(await listen(docker), MINE);
+    expect(reply).toMatchObject({ ok: false, reason: expect.stringContaining(OTHER) });
+  });
+
+  it('checks again before an Environment build, and refuses it', async () => {
+    const { docker, results } = failing({ image: OTHER }, { 'image ls': down });
+    const address = await listen(docker);
+    expect(await bindInstanceInContainer(address, MINE)).toEqual({ ok: true });
+    delete results['image ls'];
+    const reply = await buildImageInContainer(
+      address,
+      { projectId: 7, dockerfile: 'FROM devailoop-agent-base\n' },
+      () => {},
+    );
+    expect(reply).toMatchObject({ built: false, reason: expect.stringContaining(OTHER) });
+  });
+
+  it('checks again before building the base image, and leaves it alone', async () => {
+    const { docker, results, ran } = failing({ image: OTHER }, { 'image ls': down });
+    const address = await listen(docker);
+    await bindInstanceInContainer(address, MINE);
+    delete results['image ls'];
+    const reply = await ensureBaseImageInContainer(address, base, () => {});
+    expect(reply).toMatchObject({ built: false, reason: expect.stringContaining(OTHER) });
+    expect(ran.filter((args) => args[0] === 'buildx' || args[1] === 'tag')).toEqual([]);
+  });
+
+  it('does not look again before a base build once the host was checked in full', async () => {
+    const { docker, ran } = failing({}, {});
+    const address = await listen(docker);
+    await bindInstanceInContainer(address, MINE);
+    ran.length = 0;
+    await ensureBaseImageInContainer(address, base, () => {});
+    expect(ran.filter((args) => args[0] === 'ps')).toEqual([]);
   });
 });

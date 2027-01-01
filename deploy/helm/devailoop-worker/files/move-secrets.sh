@@ -1,6 +1,6 @@
 # Moves the GitHub App's folder and the worker's credential folder off the data volume, which session pods mount parts of,
 # into the secrets volume, which only the worker pod mounts (templates/statefulset.yaml, init container "move-secrets").
-# The StatefulSet runs this with `sh -c`, and apps/runner/test/move-secrets.test.ts runs it against temporary folders.
+# The StatefulSet runs this with `sh -c`.
 #
 # It moves files only until it has finished cleanly once: it then writes the marker <secrets>/.moved-from-data (in the claim's
 # root, which session pods cannot reach). The worker no longer looks in the old folders, so a file found there later was put there

@@ -251,12 +251,30 @@ export async function removeLeftoverContainers(docker: Docker, owner: string): P
 export function createDockerBackend(options: DockerBackendOptions): ContainerBackend {
   const { docker } = options;
   const log = options.log ?? ((line: string) => runnerLog.info(line));
+  const warn = options.log ?? ((line: string) => runnerLog.warn(line));
   const limits = options.limits ?? DEFAULT_CONTAINER_SETTINGS;
   const buildTimeLimitMs = options.buildTimeLimitMs ?? ENVIRONMENT_BUILD_TIME_LIMIT_MS;
   const exportBaseImage = options.exportBase ?? exportBase;
   const baseBuilder = baseBuilderName(options.dataVolume);
   // The instance the worker belongs to, once it has said; stamped on everything the runner makes.
   let instance: string | undefined;
+  /** The instance the host was last looked at in full for, and found to hold nothing of another's. */
+  let checkedFor: string | undefined;
+
+  /** The other instances seen on this host. When it could not be looked at in full, that is said, and `checkedFor` left. */
+  async function lookForOthers(wanted: string): Promise<string[]> {
+    const { others, unchecked } = await otherInstances(docker, wanted);
+    if (others.length > 0) return others;
+    if (unchecked === null) checkedFor = wanted;
+    else
+      warn(
+        `this Docker host could not be checked for another DevAILoop instance: ${unchecked}. The check is made again before the next image build; make sure no other instance uses this host`,
+      );
+    return [];
+  }
+
+  const noBuildHere = (others: string[]) =>
+    `this Docker host is used by another DevAILoop instance (${others.join(', ')}), so no image is built here`;
   // One build at a time, Environment or base: the builders have the limits of one, and a base build must not change
   // under an Environment build, which exports it. A builder that is not building is stopped.
   let queue: Promise<unknown> = Promise.resolve();
@@ -486,7 +504,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
             events.stderr(
               Buffer.from(
                 machineMemory
-                  ? `The worker's machine ran out of memory and the container was stopped before it reached its limit of ${limits.memory}. Lower Max active build Runs or use a bigger instance; raising DEVAILOOP_AGENT_MEMORY would not help.\n`
+                  ? `The worker's machine ran out of memory and the container was stopped before it reached its limit of ${limits.memory}. Lower the worker's Sessions on the Workers page or use a bigger instance; raising DEVAILOOP_AGENT_MEMORY would not help.\n`
                   : `The container ran out of memory at its limit of ${limits.memory} and was stopped. DEVAILOOP_AGENT_MEMORY on the runner raises the limit.\n`,
               ),
             );
@@ -596,6 +614,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
               allowedDomains: spec.allowedDomains,
               denyRead: spec.denyRead,
               ...(spec.denyWrite ? { denyWrite: spec.denyWrite } : {}),
+              ticketHome: spec.ticketHome,
               pageReading: net,
               env,
               ...(runtimeSocket ? { runtimeSocket } : {}),
@@ -620,6 +639,8 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
                 profile: spec.profile,
                 limits,
                 readOnly: spec.readOnly,
+                ticketHome: spec.ticketHome,
+                transcripts: spec.transcripts,
                 pageReading: net,
                 ...(runtimeSocket ? { runtimeSocket } : {}),
               }),
@@ -678,6 +699,8 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
             profile: spec.profile,
             limits,
             readOnly: spec.readOnly,
+            ticketHome: spec.ticketHome,
+            transcripts: spec.transcripts,
           }),
           spec.env,
           events,
@@ -705,6 +728,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           allowedDomains: spec.allowedDomains,
           denyRead: spec.denyRead,
           ...(spec.denyWrite ? { denyWrite: spec.denyWrite } : {}),
+          ticketHome: spec.ticketHome,
         }),
         {},
         events,
@@ -748,6 +772,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
           limits,
           cwd: spec.cwd,
           readOnly: spec.readOnly,
+          ticketHome: spec.ticketHome,
         }),
         {},
       );
@@ -915,12 +940,8 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       const candidate = `${environmentRepository(projectId)}:candidate-${randomBytes(6).toString('hex')}`;
       const untagCandidate = () => docker.exec(['image', 'rm', candidate]);
       // A build is where tags are overwritten, so look again for another instance, which may have started since.
-      const others = instance ? await otherInstances(docker, instance) : [];
-      if (others.length > 0) {
-        return {
-          refused: `this Docker host is used by another DevAILoop instance (${others.join(', ')}), so no image is built here`,
-        };
-      }
+      const others = instance ? await lookForOthers(instance) : [];
+      if (others.length > 0) return { refused: noBuildHere(others) };
       log(`building ${candidate} for Project ${projectId}`);
       const builder = projectBuilderName(options.dataVolume, projectId);
       return exclusive(async (): Promise<BuildImageReply | null> => {
@@ -1036,6 +1057,10 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
         if (current.code === 0 && current.stdout.trim() === recipe)
           return { built: true, image: AGENT_BASE_IMAGE, skipped: true };
 
+        // The name is the host's: if it could not be checked when the runner was bound, look before writing it.
+        const others = instance && checkedFor !== instance ? await lookForOthers(instance) : [];
+        if (others.length > 0) return { built: false, reason: noBuildHere(others) };
+
         say(`Building ${AGENT_BASE_IMAGE} with Claude Code ${input.sdkVersion}...\n`);
         const before = await baseImageId(docker, AGENT_BASE_IMAGE);
         try {
@@ -1119,7 +1144,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
     },
 
     async bindInstance(wanted) {
-      const others = await otherInstances(docker, wanted);
+      const others = await lookForOthers(wanted);
       if (others.length > 0) {
         return (
           `this Docker host is already used by another DevAILoop instance (${others.join(', ')}). Two instances would share the Environment image names and devailoop-agent-base. ` +

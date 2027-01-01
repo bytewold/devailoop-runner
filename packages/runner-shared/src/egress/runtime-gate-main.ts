@@ -1,11 +1,15 @@
-import { chmodSync, existsSync, readFileSync, unlinkSync } from 'node:fs';
-import { RUNTIME_GATE_PORT, createRuntimeBridge, createRuntimeGate, isGateToken } from './runtime-gate';
+import { existsSync, readFileSync } from 'node:fs';
+import type { Server } from 'node:net';
+import { RUNTIME_GATE_PORT, createRuntimeGate, isGateToken, startRuntimeBridge } from './runtime-gate';
+import { type LimitSocket, RELAY_SOCKET_BUFFER_BYTES, loadSocketBuffers, sometimes } from './socket-buffers';
 
 // The two ends of the container runtime's link on Kubernetes as a program, from the runner's image (src/runtime-gate.ts):
 //   gate    in the runtime pod. DEVAILOOP_RUNTIME_TOKEN is the session's token (from the pod's own Secret); DEVAILOOP_RUNTIME_API is the
 //           Docker API's `host:port` on the pod's loopback. Listens on the gate's port on every address.
 //   bridge  in the session pod. DEVAILOOP_RUNTIME_SOCKET is the unix socket to make, DEVAILOOP_RUNTIME_KEY the file the runner writes
-//           (two lines: the token, and the gate's `host:port`) once it has started the runtime pod.
+//           (a line each: the token, the gate's `host:port`, the docker client's configuration, and `ports` when published ports
+//           are forwarded, for which it makes `ports.sock` beside the socket) once it has started the runtime pod;
+//           DEVAILOOP_RUNTIME_DOCKER_CONFIG is the directory the bridge writes that configuration in.
 // Neither prints the token. A bridge that has no key does not make its socket.
 const mode = process.argv[2];
 const fail = (message: string): never => {
@@ -17,27 +21,33 @@ const hostPort = (value: string) => {
   return host && Number(port) > 0 ? { host, port: Number(port) } : null;
 };
 
+/** The cap on each socket's kernel buffers, from the addon beside this program. */
+const socketLimit = (): { limit?: LimitSocket } => {
+  const buffers = loadSocketBuffers(new URL('./socket-buffers.node', import.meta.url));
+  return buffers ? { limit: buffers.limit(RELAY_SOCKET_BUFFER_BYTES) } : {};
+};
+const logDropped = (server: Server) => server.on('drop', sometimes('too many connections at once: one was closed'));
+
 if (mode === 'gate') {
   const token = process.env.DEVAILOOP_RUNTIME_TOKEN ?? '';
   const api = hostPort(process.env.DEVAILOOP_RUNTIME_API ?? '');
   if (!isGateToken(token) || !api) fail('the runtime gate needs DEVAILOOP_RUNTIME_TOKEN and DEVAILOOP_RUNTIME_API');
-  createRuntimeGate({ token, target: api! }).listen(RUNTIME_GATE_PORT, '0.0.0.0', () =>
-    process.stdout.write('{"event":"listening"}\n'),
-  );
+  const gate = createRuntimeGate({ token, target: api!, ...socketLimit() });
+  logDropped(gate);
+  gate.listen(RUNTIME_GATE_PORT, '0.0.0.0', () => process.stdout.write('{"event":"listening"}\n'));
 } else if (mode === 'bridge') {
   const socketPath = process.env.DEVAILOOP_RUNTIME_SOCKET ?? '';
   const keyFile = process.env.DEVAILOOP_RUNTIME_KEY ?? '';
   if (!socketPath || !keyFile) fail('the runtime bridge needs DEVAILOOP_RUNTIME_SOCKET and DEVAILOOP_RUNTIME_KEY');
+  const dockerConfigDir = process.env.DEVAILOOP_RUNTIME_DOCKER_CONFIG;
+  const limit = socketLimit();
   const start = () => {
-    const [token = '', target = ''] = readFileSync(keyFile, 'utf8').split('\n');
-    const gate = hostPort(target);
-    if (!isGateToken(token) || !gate) return false;
-    if (existsSync(socketPath)) unlinkSync(socketPath);
-    createRuntimeBridge({ target: gate, token }).listen(socketPath, () => {
-      chmodSync(socketPath, 0o666);
-      process.stdout.write('{"event":"listening"}\n');
-    });
-    return true;
+    const bridge = startRuntimeBridge(
+      { key: readFileSync(keyFile, 'utf8'), socketPath, ...(dockerConfigDir ? { dockerConfigDir } : {}), ...limit },
+      () => process.stdout.write('{"event":"listening"}\n'),
+    );
+    if (bridge) logDropped(bridge);
+    return bridge !== null;
   };
   const poll = setInterval(() => {
     try {

@@ -15,6 +15,8 @@ export interface Release {
   claim: string;
   pullSecret: string;
   sessionAccount: string;
+  /** The container runtime's daemon image; "" while runner.containerRuntime is off. */
+  runtimeImage: string;
   runner: string;
 }
 

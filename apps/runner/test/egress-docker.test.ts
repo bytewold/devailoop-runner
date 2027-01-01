@@ -5,7 +5,7 @@ import { realDocker } from '../src/docker-backend';
 import { profileOf } from '../src/engines';
 import { createPageReadingRunner, removeLeftoverEgressNetworks } from '../src/page-reading';
 
-// Page-reading chats reach only listed public sites, in real Docker (parity checklist item 10 of docs/agent-security.md).
+// Page-reading chats reach only listed public sites, in real Docker (parity checklist item 10 of docs/agent-security-internals.md).
 // The real flow runs (internal network, proxy container, the way out, the self-test); only the session container is a stand-in
 // that runs a script instead of Claude Code, in the runner's own image, on the network the session would be on.
 //   DEVAILOOP_EGRESS_DOCKER=1 DEVAILOOP_PARITY_RUNNER_IMAGE=<runner image> pnpm --filter @devailoop/runner exec vitest run test/egress-docker

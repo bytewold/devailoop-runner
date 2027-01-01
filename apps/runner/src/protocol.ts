@@ -93,11 +93,19 @@ export const CONTAINER_RUNTIME_HOST = 'container-runtime';
 export const CONTAINER_RUNTIME_SOCKET_DIR = '/run/devailoop-runtime';
 export const CONTAINER_RUNTIME_SOCKET = `${CONTAINER_RUNTIME_SOCKET_DIR}/docker.sock`;
 /**
- * Protocol 9, Docker runners: the docker client's configuration directory (`DOCKER_CONFIG`), beside the socket and read-only to
- * the session. Its `config.json` names the session's egress proxy under `proxies`, which the docker client gives every container
- * it starts: Dagger's engine, which pulls for itself, then pulls through the proxy and so only from the Project's allowlist.
+ * Protocol 9: the docker client's configuration directory (`DOCKER_CONFIG`), beside the socket and read-only to the session.
+ * Its `config.json` names the runtime's egress proxy under `proxies`, for HTTPS only, which the docker client gives every
+ * container and build it starts: their only way out, and so only to the Project's allowlist (Dagger's engine, which pulls for
+ * itself, included).
  */
 export const CONTAINER_RUNTIME_DOCKER_CONFIG = `${CONTAINER_RUNTIME_SOCKET_DIR}/docker`;
+
+/**
+ * Protocol 12: where BuildKit's client (`buildx`, which `docker compose` has built in) keeps its state (`BUILDX_CONFIG`). Its
+ * default is under `DOCKER_CONFIG`, which is read-only, and it makes the folder before every build. `/dev/shm` is writable in
+ * the container and in the command sandbox, whose every command has its own: nothing one command leaves reaches the next.
+ */
+export const CONTAINER_RUNTIME_BUILDX_CONFIG = '/dev/shm/devailoop-buildx';
 
 /**
  * Protocol 9: the sandbox's network settings of a session or command that has a container runtime. srt on Linux cannot allow one
@@ -138,12 +146,19 @@ export interface PageReadingRefusal {
  * sets the TCP address, so the worker asks for a runtime only from a runner that reports 9 or later.
  * Version 10 adds the bounded port forward on Docker runners: when dockerd's published-port range is 40000-40099 (checked), the session's
  * variables gain `DEVAILOOP_RUNTIME_PORTS`, `TESTCONTAINERS_HOST_OVERRIDE` and `BASH_ENV`, and a `port-forward-unavailable` notice says why when it is not.
- * The worker's minimum is unchanged: it sends nothing new, and an older runner simply has no forward.
+ * The worker's minimum is unchanged: it sends nothing new, and an older runner simply has no forward. The Kubernetes runner has had
+ * the same forward since DAIL-3527, through its runtime pod's gate, with no new version: nothing on this wire is new.
  * Version 11 adds `check-url`. The worker's minimum is unchanged: it offers the test of a URL only with a runner that reports 11 or later.
+ * Version 12 adds `BUILDX_CONFIG` (`CONTAINER_RUNTIME_BUILDX_CONFIG`) to the variables of a session or command with a runtime.
+ * The worker's minimum is unchanged: it sends nothing new, and with an older runner image builds by BuildKit fail.
+ * Version 13 adds `ticketHome` to `session`, `command` and `engine-container`. The worker's minimum is unchanged: it sends it
+ * only to a runner that reports 13 or later, and with an older one the Tickets of a Project share one home.
+ * Version 14 adds `transcripts` to `session`, so that a session has only the transcripts of its own working copy. The worker's
+ * minimum is unchanged: it sends it always, and an older runner ignores it and mounts the Project's Claude Code directory whole.
  * Protocol 2 had `engine-command`, one container for each command of the new engine; it was removed when the
  * worker began to need protocol 3 (DAIL-1626), and the version was not changed: a worker checks only a minimum.
  */
-export const RUNNER_PROTOCOL_VERSION = 11;
+export const RUNNER_PROTOCOL_VERSION = 14;
 
 /**
  * What the runner's refusal of a request it does not know starts with. The worker's client takes it, as the
@@ -178,6 +193,19 @@ export type RunnerRequest =
        */
       readOnly?: boolean;
       /**
+       * Protocol 13: the home is the own one of the working copy's Ticket, `projects/<code>/homes/<Ticket Number>`, mounted
+       * where the Project's home is, so HOME is unchanged. Refused without a Ticket's working copy. An older runner ignores
+       * it and mounts the Project's home, so the worker sends it only to a runner that reports 13 or later.
+       */
+      ticketHome?: boolean;
+      /**
+       * Protocol 14: what the session is given of its Project's Claude Code directory. `own`: an empty temporary one, with the
+       * transcript folder of its working copy (which the worker has made) mounted in it. `none`: the empty one alone. Absent, from
+       * an older worker: the Project's directory whole for a session in a working copy, the empty one for any other. `own` is
+       * refused without a Ticket's working copy. An older runner ignores it and mounts the directory whole.
+       */
+      transcripts?: 'own' | 'none';
+      /**
        * Protocol 6: the session may open pages. It runs on a network of its own whose only way out is an egress proxy that
        * tunnels HTTPS to these sites (exact names, `*.name`, `*`) and to the model endpoint, only to public addresses. The
        * list is fixed for the session. Refused with `PageReadingRefusal` when the runner cannot make that network safe.
@@ -186,8 +214,8 @@ export type RunnerRequest =
       /**
        * Protocol 7: a Docker-API sidecar for this session, on the page-reading network behind its egress proxy, so it needs
        * `pageReading` (whose sites are the Project's allowlist). The runner sets DOCKER_HOST (protocol 9: `unix://` CONTAINER_RUNTIME_SOCKET; 7 and 8
-       * set `tcp://container-runtime:2375` and TESTCONTAINERS_HOST_OVERRIDE), TESTCONTAINERS_RYUK_DISABLED and, on Docker, DOCKER_CONFIG
-       * (CONTAINER_RUNTIME_DOCKER_CONFIG) in the session; the worker cannot. Refused with `ContainerRuntimeRefusal`.
+       * set `tcp://container-runtime:2375` and TESTCONTAINERS_HOST_OVERRIDE), TESTCONTAINERS_RYUK_DISABLED, DOCKER_CONFIG
+       * (CONTAINER_RUNTIME_DOCKER_CONFIG) and, from 12, BUILDX_CONFIG in the session; the worker cannot. Refused with `ContainerRuntimeRefusal`.
        */
       containerRuntime?: ContainerRuntimeRequest;
     }
@@ -208,6 +236,8 @@ export type RunnerRequest =
       denyRead: string[];
       /** Paths the command may not change, besides the home's protected ones, which the runner always adds. Older runners ignore it. */
       denyWrite?: string[];
+      /** Protocol 13: as for `session`. */
+      ticketHome?: boolean;
       /** Protocol 8: as for `session`, with no model endpoint: the command's container runs on the internal network behind the egress proxy, which tunnels to these sites only. */
       pageReading?: { sites: string[] };
       /** Protocol 8: as for `session`; needs `pageReading`. */
@@ -228,6 +258,8 @@ export type RunnerRequest =
       projectId?: number;
       image?: string | null;
       readOnly: boolean;
+      /** Protocol 13: as for `session`; fixed for the container's life, as its mounts are. */
+      ticketHome?: boolean;
     }
   /**
    * Protocol 3. One command in the container `handle` names, on a connection of its own, with the

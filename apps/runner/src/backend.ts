@@ -13,6 +13,7 @@ import type {
   ScreenshotReply,
 } from './protocol';
 import type { EngineProfile } from './engines';
+import type { SessionTranscripts } from './request-checks';
 
 /** The platforms a runner can run its containers on. */
 export type RunnerBackendKind = 'docker' | 'kubernetes';
@@ -59,6 +60,10 @@ export interface SessionSpec {
   args: string[];
   profile: EngineProfile;
   readOnly: boolean;
+  /** The home is the working copy's Ticket's own (protocol 13). */
+  ticketHome?: boolean;
+  /** What of the Project's transcripts it is given (protocol 14); absent from an older worker. */
+  transcripts?: SessionTranscripts;
   /** The session may open pages on these sites (protocol 6). */
   pageReading?: { sites: string[] };
   /** A container runtime for the session (protocol 7); always with `pageReading`. */
@@ -73,6 +78,8 @@ export interface CommandSpec {
   allowedDomains: string[];
   denyRead: string[];
   denyWrite?: string[];
+  /** The home is the working copy's Ticket's own (protocol 13). */
+  ticketHome?: boolean;
   /** The command runs behind the egress proxy for these sites, with no model endpoint (protocol 8). */
   pageReading?: { sites: string[] };
   /** A container runtime for the command (protocol 8); always with `pageReading`. */
@@ -97,6 +104,8 @@ export interface EngineContainerSpec {
   image?: string;
   cwd: string;
   readOnly: boolean;
+  /** The home is the working copy's Ticket's own (protocol 13). */
+  ticketHome?: boolean;
 }
 
 /** A session container of the new engine, kept for the commands that run in it. */
@@ -131,6 +140,8 @@ export interface ContainerBackend {
   readonly kind: RunnerBackendKind;
   /** What a session's or command's container may take, as the exit frame tells the worker when one runs out of it. */
   readonly memoryLimit?: string;
+  /** The container runtime mode `hello` tells, where it is the backend's to say (Kubernetes); else the environment says. */
+  readonly containerRuntimeMode?: 'none' | 'rootless';
   /** The image sessions run in when their Project has no Environment image. */
   readonly defaultImage: string;
   /** Why a request for this image of the Project may not be served, or null. The runner has checked the image's name. */

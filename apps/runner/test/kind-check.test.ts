@@ -2,7 +2,7 @@
 // chart's admission policy and runs no pod. It shows what needs no cluster: that the script's own pods are admitted, that each bad
 // one breaks exactly the rule it names, and that the exec and attach checks need their pod. What a pod does is made up here.
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -10,15 +10,23 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { parse } from 'yaml';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MUST_FAIL, MUST_SUCCEED } from '../scripts/session-mount-tries';
+import {
+  MUST_FAIL,
+  MUST_SUCCEED,
+  TRANSCRIPTS_MUST_FAIL,
+  TRANSCRIPTS_MUST_SUCCEED,
+} from '../scripts/session-mount-tries';
 import { type Release, chart, refusalsOf } from './admission';
 
-/** The release the job installs: `w` in `devailoop`, with ci/runner-values.yaml (scripts/kind-manifests.ts). */
+/** The release the job installs: `w` in `devailoop`, with ci/runner-values.yaml and the container runtime on (scripts/kind-manifests.ts). */
 const release: Release = {
   claim: 'data-w-devailoop-worker-0',
   pullSecret: 'registry-pull',
   sessionAccount: 'w-devailoop-worker-runner-session',
   runner: 'system:serviceaccount:devailoop:w-devailoop-worker-runner',
+  runtimeImage: (
+    parse(readFileSync(join(chart, 'values.yaml'), 'utf8')) as { runner: { containerRuntime: { image: string } } }
+  ).runner.containerRuntime.image,
 };
 
 interface Manifest {
@@ -102,7 +110,12 @@ function fakeCluster(lost?: string) {
     if (verb === 'wait') return objects.has(first.replace('pod/', 'pods/')) ? ok() : notFound(first);
     if (verb === 'auth') return error('no\n');
     if (verb === 'logs')
-      return ok([...MUST_FAIL.map((n) => `${n}=1\n`), ...MUST_SUCCEED.map((n) => `${n}=0\n`)].join(''));
+      return ok(
+        [
+          ...[...MUST_FAIL, ...TRANSCRIPTS_MUST_FAIL].map((n) => `${n}=1\n`),
+          ...[...MUST_SUCCEED, ...TRANSCRIPTS_MUST_SUCCEED, 'sees_own_home'].map((n) => `${n}=0\n`),
+        ].join(''),
+      );
     if (verb === 'get' && first.startsWith('secret'))
       return error('Error from server (Forbidden): secrets is forbidden\n');
     if (verb === 'get') {

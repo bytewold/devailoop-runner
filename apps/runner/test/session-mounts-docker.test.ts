@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { engineContainerRunArgs } from '../src/docker-args';
+import { transcriptFolderName } from '@devailoop/runner-shared';
+import { engineContainerRunArgs, sessionRunArgs } from '../src/docker-args';
 import { realDocker } from '../src/docker-backend';
-import { MUST_FAIL, sessionMountTries } from '../scripts/session-mount-tries';
+import {
+  MUST_FAIL,
+  TRANSCRIPTS_MUST_FAIL,
+  TRANSCRIPTS_MUST_SUCCEED,
+  sessionMountTries,
+  transcriptTries,
+} from '../scripts/session-mount-tries';
 
 // What a session container may change in its Project's directory, in real Docker (DAIL-2764; "A working copy replaced with a
 // link" in docs/agent-security.md). The container is made with the runner's own options (`engineContainerRunArgs`, the mounts
@@ -17,6 +24,8 @@ const volume = `devailoop-mounts-test-${process.pid}`;
 const split = MUST_FAIL.indexOf('write_transfer');
 const PROJECT = '/data/projects/SHOP';
 const cwd = `${PROJECT}/working-copies/SHOP-1`;
+const own = transcriptFolderName(cwd);
+const other = transcriptFolderName(`${PROJECT}/working-copies/SHOP-2`);
 
 const docker = async (...args: string[]) => {
   const result = await realDocker.exec(args);
@@ -42,7 +51,9 @@ describe.runIf(enabled)("a session container's view of its Project's directory, 
       'sh',
       image!,
       '-c',
-      'cd /v && mkdir -p claude-configs/SHOP projects/SHOP/home projects/SHOP/transfer projects/SHOP/staging projects/SHOP/working-copies/SHOP-1 projects/SHOP/working-copies/SHOP-2 && chown -R 1001:1001 /v',
+      'cd /v && mkdir -p claude-configs/SHOP projects/SHOP/home projects/SHOP/transfer projects/SHOP/staging projects/SHOP/homes/SHOP-1 projects/SHOP/working-copies/SHOP-1 projects/SHOP/working-copies/SHOP-2 && ' +
+        `for f in ${own} ${other}; do mkdir -p claude-configs/SHOP/projects/$f && touch claude-configs/SHOP/projects/$f/earlier.jsonl; done && ` +
+        'chown -R 1001:1001 /v',
     );
     const args = engineContainerRunArgs({
       name,
@@ -61,6 +72,65 @@ describe.runIf(enabled)("a session container's view of its Project's directory, 
     await realDocker.exec(['rm', '--force', name]);
     await realDocker.exec(['volume', 'rm', '--force', volume]);
   });
+
+  it("has the Ticket's own home, and only that, where the Project's is when asked for (protocol 13)", async () => {
+    const own = `${name}-own`;
+    const args = engineContainerRunArgs({
+      name: own,
+      project: 'SHOP',
+      image: image!,
+      dataVolume: volume,
+      cwd,
+      readOnly: false,
+      ticketHome: true,
+    });
+    await docker('run', '--detach', ...args.slice(1));
+    try {
+      await docker('exec', own, 'touch', `${PROJECT}/home/from-own-home`);
+      await expect(docker('exec', own, 'ls', `${PROJECT}/homes`)).rejects.toThrow();
+      const list = (path: string) =>
+        docker(
+          'run',
+          '--rm',
+          '--mount',
+          `type=volume,source=${volume},target=/v`,
+          '--entrypoint',
+          'ls',
+          image!,
+          '-A',
+          path,
+        );
+      expect((await list('/v/projects/SHOP/homes/SHOP-1')).split('\n')).toContain('from-own-home');
+      expect((await list('/v/projects/SHOP/home')).split('\n')).not.toContain('from-own-home');
+    } finally {
+      await realDocker.exec(['rm', '--force', own]);
+    }
+  }, 120_000);
+
+  it("has its own working copy's transcripts, and no other Ticket's, when it asks for them (protocol 14)", async () => {
+    const session = `${name}-transcripts`;
+    const args = sessionRunArgs({
+      name: session,
+      project: 'SHOP',
+      image: image!,
+      dataVolume: volume,
+      cwd,
+      env: {},
+      args: ['infinity'],
+      transcripts: 'own',
+    });
+    // A session's mounts, with `sleep` in place of Claude Code.
+    args[args.indexOf('--entrypoint') + 1] = 'sleep';
+    await docker('run', '--detach', ...args.slice(1));
+    try {
+      const tried = await docker('exec', session, 'sh', '-c', transcriptTries('/data/claude-configs/SHOP', own, other));
+      const codes = Object.fromEntries(tried.split('\n').map((line) => line.split('=') as [string, string]));
+      for (const attempt of TRANSCRIPTS_MUST_FAIL) expect(codes[attempt], attempt).toMatch(/^[1-9][0-9]*$/);
+      for (const attempt of TRANSCRIPTS_MUST_SUCCEED) expect(codes[attempt], attempt).toBe('0');
+    } finally {
+      await realDocker.exec(['rm', '--force', session]);
+    }
+  }, 120_000);
 
   it("cannot see or make another Ticket's working copy, nor rename, remove or replace an entry of working-copies, nor working-copies, nor its own working copy", () => {
     for (const attempt of MUST_FAIL.slice(0, split)) expect(result[attempt], attempt).toMatch(/^[1-9][0-9]*$/);

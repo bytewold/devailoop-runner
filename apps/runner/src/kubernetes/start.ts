@@ -11,7 +11,8 @@ import { createRunnerServer } from '../server';
 import { type Cosign, type SelfUpdater, realCosign } from '../self-update';
 import { type KubeApi, apiFailure, createKubeApi } from './api';
 import { admissionPolicyProblem } from './admission-probe';
-import { type KubernetesBackend, NO_CONTAINER_RUNTIME, createKubernetesBackend } from './backend';
+import { containerRuntimeSettings } from '../container-runtime';
+import { type KubernetesBackend, type KubernetesContainerRuntime, createKubernetesBackend } from './backend';
 import { type KubernetesConfig, METADATA_TARGET, apiServerTarget, kubernetesConfig } from './config';
 
 const log = createLogger('runner');
@@ -63,6 +64,57 @@ export const noSelfUpdate = (): SelfUpdater => ({
   }),
 });
 
+/**
+ * The runtime the chart turned on (`runner.containerRuntime`), or why it is off. The image is named by digest, because the
+ * admission policy gives that one image more than any other; and the daemon's API has no login, so only NetworkPolicies keep
+ * other pods from it.
+ */
+export function kubernetesContainerRuntime(
+  env: Record<string, string | undefined>,
+  networkPolicy: 'on' | 'off' | undefined,
+): KubernetesContainerRuntime {
+  if (!env.DEVAILOOP_CONTAINER_RUNTIME_IMAGE?.trim())
+    return {
+      off: 'it is not turned on for this Kubernetes worker (runner.containerRuntime.enabled in the Helm chart; see docs/kubernetes-worker.md)',
+    };
+  const found = containerRuntimeSettings(env);
+  if ('off' in found) return found;
+  if (!/@sha256:[0-9a-f]{64}$/.test(found.settings.image))
+    return { off: 'DEVAILOOP_CONTAINER_RUNTIME_IMAGE must name the image by digest (…@sha256:…) on Kubernetes' };
+  if (networkPolicy !== 'on')
+    return {
+      off: "it needs NetworkPolicies (runner.networkPolicy.enabled), which alone keep other pods from the daemon's API",
+    };
+  // `containerRuntimeSettings` drops what it cannot read, which would leave the daemon with no CPU limit at all.
+  const cpus = env.DEVAILOOP_CONTAINER_RUNTIME_CPUS?.trim();
+  if (cpus && !(/^\d+(\.\d+)?$/.test(cpus) && Number(cpus) > 0))
+    return {
+      off: `DEVAILOOP_CONTAINER_RUNTIME_CPUS (runner.containerRuntime.cpus) must be a number of CPUs above 0, such as 2 or 1.5, not "${cpus}"`,
+    };
+  const seccomp = env.DEVAILOOP_CONTAINER_RUNTIME_SECCOMP?.trim();
+  if (seccomp && seccomp !== 'unconfined')
+    return { off: 'DEVAILOOP_CONTAINER_RUNTIME_SECCOMP must be "unconfined" or empty' };
+  const portForwardOff = portForwardSetting(env.DEVAILOOP_CONTAINER_RUNTIME_PORTS?.trim());
+  return {
+    settings: {
+      ...found.settings,
+      ...(seccomp ? { unconfined: true } : {}),
+      ...(portForwardOff ? { portForwardOff } : {}),
+    },
+  };
+}
+
+/**
+ * Why published ports are not forwarded, or null when the chart says they are (`on`). A chart that says nothing is older than the
+ * runner: its admission policy refuses a runtime pod that reserves the ports, so the runner must not make one.
+ */
+function portForwardSetting(value: string | undefined): string | null {
+  if (value === 'on') return null;
+  if (value === 'off')
+    return 'the operator turned it off for this Kubernetes worker (runner.containerRuntime.publishedPorts)';
+  return 'the Helm chart does not turn it on: update the chart to the same version as the runner';
+}
+
 /** The runner's server with the Kubernetes backend, and what to say when it listens; or why it cannot start. */
 export async function createKubernetesRunner(
   env: Record<string, string | undefined>,
@@ -100,8 +152,11 @@ export async function createKubernetesRunner(
   const registry = createRegistryClient(config.registry);
   // The runner's own image says whose screenshot image to use, as the Docker runner reads it from its container.
   const screenshotImage = () => screenshotImageOf(env, ownerOfRunnerImage(env.DEVAILOOP_RUNNER_IMAGE ?? ''));
-  if (env.DEVAILOOP_CONTAINER_RUNTIME_IMAGE?.trim())
-    log.warn(`DEVAILOOP_CONTAINER_RUNTIME_IMAGE is set, but has no effect: ${NO_CONTAINER_RUNTIME.off}`);
+  const containerRuntime = kubernetesContainerRuntime(env, config.networkPolicy);
+  if (env.DEVAILOOP_CONTAINER_RUNTIME_IMAGE?.trim() && 'off' in containerRuntime)
+    log.warn(
+      `DEVAILOOP_CONTAINER_RUNTIME_IMAGE is set, but no session gets a container runtime: ${containerRuntime.off}`,
+    );
   if (!config.imageRecord)
     log.warn(
       'DEVAILOOP_IMAGE_RECORD is not set: the record of the images the runner built is kept in memory only, so every image is built again after a restart',
@@ -113,7 +168,7 @@ export async function createKubernetesRunner(
     screenshotImage,
     egressProxyImage: env.DEVAILOOP_EGRESS_PROXY_IMAGE?.trim() || env.DEVAILOOP_RUNNER_IMAGE?.trim(),
     forbiddenTargets: forbiddenTargets(env, config),
-    containerRuntime: NO_CONTAINER_RUNTIME,
+    containerRuntime,
     pageReadingSessions: pageReadingLimit(env.DEVAILOOP_PAGE_READING_SESSIONS),
     images: ({ checkSandbox, imagesInUse, instance }) =>
       createKubernetesImages({

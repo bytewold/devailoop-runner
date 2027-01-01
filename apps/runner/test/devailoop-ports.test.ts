@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, connect } from 'node:net';
+import { createServer, connect, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -93,6 +93,168 @@ describe('devailoop-ports', () => {
     const run = spawnSync(process.execPath, [MUX], { env: { ...process.env, DEVAILOOP_RUNTIME_PORTS: '40000' } });
     expect(run.status).toBe(2);
   });
+
+  // Needs no unix socket: the mux's one call to the forwarder is replaced, which also makes the order of events certain
+  // (DAIL-3548). `answer` closes at once with far more than a paused client's kernel holds; `take` is slow to take what is sent,
+  // and says on stdout how much it had when it was closed.
+  const STAND_INS = {
+    answer: `
+      const socket = new Duplex({ read() {}, write: (_chunk, _encoding, done) => done() });
+      socket.once('end', () => socket.end());
+      socket.once('close', () => process.stdout.write('closed\\n'));
+      queueMicrotask(() => { socket.emit('connect'); socket.push(Buffer.alloc(${32 * 1024 * 1024}, 1)); socket.push(null); });`,
+    take: `
+      let got = -7; // The forward's header.
+      const socket = new Duplex({
+        read() {},
+        write: (chunk, _encoding, done) => void setTimeout(() => { got += chunk.length; done(); }, 20),
+        // As the forwarder does once the service has closed.
+        final(done) { this.push(null); done(); },
+      });
+      socket.once('close', () => process.stdout.write(got + '\\n'));
+      queueMicrotask(() => socket.emit('connect'));`,
+    // Answers once it has been told that the request is whole.
+    atEnd: `
+      let asked = '';
+      const socket = new Duplex({
+        read() {},
+        write: (chunk, _encoding, done) => { asked += chunk; done(); },
+        final(done) {
+          done();
+          setTimeout(() => { this.push('got ' + asked.slice(7)); this.push(null); }, 50);
+        },
+      });
+      queueMicrotask(() => socket.emit('connect'));`,
+    // Finishes its own side at once, and says what it is sent after that.
+    early: `
+      let asked = '';
+      const socket = new Duplex({
+        read() {},
+        write: (chunk, _encoding, done) => { asked += chunk; done(); },
+        final(done) { process.stdout.write(asked.slice(7) + '\\n'); done(); },
+      });
+      queueMicrotask(() => { socket.emit('connect'); socket.push('hello'); socket.push(null); });`,
+  };
+
+  /** The mux on one free port, with `net.connect` returning the stand-in; `said` is the first line the stand-in writes. */
+  async function muxWith(
+    standIn: keyof typeof STAND_INS,
+    settings: { env?: NodeJS.ProcessEnv; halfOpen?: boolean } = {},
+  ) {
+    const port = await freePort();
+    const dir = mkdtempSync(join(tmpdir(), 'mux-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const preload = join(dir, 'preload.mjs');
+    writeFileSync(
+      preload,
+      `import net from 'node:net';
+      import { Duplex } from 'node:stream';
+      const connect = net.connect;
+      net.connect = (...args) => {
+        if (!args[0]?.path) return connect(...args);${STAND_INS[standIn]}
+        return socket;
+      };`,
+    );
+    const env = {
+      ...process.env,
+      DEVAILOOP_RUNTIME_PORTS: `${port}-${port}`,
+      DEVAILOOP_PORTS_SOCKET: '/no/such.sock',
+      ...settings.env,
+    };
+    const child = spawn(process.execPath, ['--import', preload, MUX], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+    children.push(child);
+    const said = new Promise<string>((resolveSaid) =>
+      child.stdout!.once('data', (chunk) => resolveSaid(String(chunk).trim())),
+    );
+    // The probe would be a connection of its own: wait for the listener by the connection the test uses.
+    const client = () =>
+      new Promise<Socket>((resolveClient) => {
+        const socket = connect({ port, host: '127.0.0.1', allowHalfOpen: settings.halfOpen ?? false });
+        socket.once('error', () => setTimeout(() => void client().then(resolveClient), 50));
+        socket.once('connect', () => {
+          socket.removeAllListeners('error');
+          socket.on('error', () => undefined);
+          cleanups.push(() => socket.destroy());
+          resolveClient(socket);
+        });
+      });
+    return { client: await client(), said };
+  }
+
+  it('gives a slow reader the whole of an answer whose connection has closed', async () => {
+    const { client, said } = await muxWith('answer');
+    client.pause();
+    expect(await said).toBe('closed');
+    let got = 0;
+    client.on('data', (chunk) => (got += chunk.length));
+    const closedNow = new Promise((resolveClose) => client.on('close', resolveClose));
+    client.resume();
+    await closedNow;
+    expect(got).toBe(32 * 1024 * 1024);
+  }, 15_000);
+
+  it('gives a slow reader that goes on sending the whole of an answer whose connection has closed', async () => {
+    const { client, said } = await muxWith('answer');
+    client.pause();
+    expect(await said).toBe('closed');
+    let got = 0;
+    let failed: string | undefined;
+    let next = 1024 * 1024;
+    client.on('error', (error) => (failed = error.message));
+    client.on('data', (chunk) => {
+      got += chunk.length;
+      if (got < next) return;
+      next += 1024 * 1024;
+      client.pause();
+      // As HTTP/2 does for what it has read.
+      client.write('window update');
+      setTimeout(() => client.resume(), 10);
+    });
+    const closedNow = new Promise((resolveClose) => client.on('close', resolveClose));
+    client.resume();
+    await closedNow;
+    expect({ got, failed }).toEqual({ got: 32 * 1024 * 1024, failed: undefined });
+  }, 30_000);
+
+  it('ends the connection of a program that never closes it, some time after the answer', async () => {
+    const { client } = await muxWith('answer', { env: { DEVAILOOP_PORTS_LINGER_MS: '200' }, halfOpen: true });
+    const answered = new Promise((resolveEnd) => client.once('end', resolveEnd));
+    client.resume();
+    await answered;
+    const closedNow = new Promise((resolveClose) => client.on('close', resolveClose));
+    const sending = setInterval(() => client.write('x'), 20);
+    cleanups.push(() => clearInterval(sending));
+    await closedNow;
+  }, 15_000);
+
+  it('passes on the whole of what a client sent before it closed', async () => {
+    const { client, said } = await muxWith('take');
+    client.end(Buffer.alloc(2 * 1024 * 1024, 1));
+    expect(await said).toBe(String(2 * 1024 * 1024));
+  }, 15_000);
+
+  /** Everything up to the mux's end of the connection. */
+  const readToEnd = (client: Socket) =>
+    new Promise<string>((resolveRead) => {
+      let text = '';
+      client.on('data', (chunk) => (text += chunk.toString()));
+      client.on('end', () => resolveRead(text));
+    });
+
+  it('gives a program that half-closes after its request the answer, and then ends the connection', async () => {
+    const { client } = await muxWith('atEnd', { halfOpen: true });
+    const closedNow = new Promise((resolveClose) => client.on('close', resolveClose));
+    client.end('request');
+    expect(await readToEnd(client)).toBe('got request');
+    await closedNow;
+  }, 15_000);
+
+  it('carries what a program sends after the other side has half-closed', async () => {
+    const { client, said } = await muxWith('early', { halfOpen: true });
+    expect(await readToEnd(client)).toBe('hello');
+    client.end('and then');
+    expect(await said).toBe('and then');
+  }, 15_000);
 
   it.skipIf(!canListenUnix)(
     'carries a connection through the real forwarder to the target, and a second copy exits quietly',

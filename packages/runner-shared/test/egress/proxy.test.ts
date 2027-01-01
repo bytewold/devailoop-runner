@@ -1,7 +1,15 @@
 import { createServer as createHttpServer } from 'node:http';
 import { type Server, createServer, connect, type Socket } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
-import { type EgressNet, createEgressProxy, parseTarget } from '../../src/egress/proxy';
+import { Duplex } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  type EgressNet,
+  type EgressProxyOptions,
+  MAX_TUNNELS,
+  SPARE_CONNECTIONS,
+  createEgressProxy,
+  parseTarget,
+} from '../../src/egress/proxy';
 
 const servers: Server[] = [];
 afterEach(() => {
@@ -20,7 +28,7 @@ async function start(
   rules: { sites: string[]; model?: { host: string; port: number }; modelPlainHttp?: boolean },
   answers: Record<string, string[]>,
   echoPort: number,
-  overrides: { maxTunnels?: number } = {},
+  overrides: { maxTunnels?: number; idleMs?: number; net?: EgressNet; limits?: EgressProxyOptions['limits'] } = {},
 ) {
   const lines: Record<string, unknown>[] = [];
   const connected: { address: string; port: number }[] = [];
@@ -48,7 +56,10 @@ async function start(
   });
   servers.push(proxy);
   await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
-  return { port: (proxy.address() as { port: number }).port, lines, connected };
+  // The proxy's side of each client's connection.
+  const clients: Socket[] = [];
+  proxy.on('connect', (_req, socket) => clients.push(socket as Socket));
+  return { port: (proxy.address() as { port: number }).port, lines, connected, clients, proxy };
 }
 
 /** Sends a raw request and returns what comes back until the proxy closes or `until` is seen. */
@@ -181,6 +192,50 @@ describe('the egress proxy', () => {
     expect(p.connected).toEqual([]);
   });
 
+  // DAIL-3591: the kernel counts what is queued in the sockets against the container's memory limit.
+  it('caps the buffers of the client’s socket and of the one to the outside, and takes a bounded number', async () => {
+    const atClient: Socket[] = [];
+    const atUpstream: Socket[] = [];
+    const limits = { client: (s: Socket) => void atClient.push(s), upstream: (s: Socket) => void atUpstream.push(s) };
+    const echoPort = await echo();
+    const answers = { 'example.com': ['93.184.216.34'] };
+    const p = await start({ sites: ['example.com'] }, answers, echoPort, { limits });
+    const { socket } = await ask(p.port, tunnel('example.com:443'), '\r\n\r\n');
+    expect(atClient).toEqual(p.clients);
+    expect(atUpstream.map((s) => s.remotePort)).toEqual([echoPort]);
+    expect(p.proxy.maxConnections).toBe(MAX_TUNNELS + SPARE_CONNECTIONS);
+    socket.destroy();
+  });
+
+  it('leaves the socket to the outside uncapped while there is a place, and caps a further one', async () => {
+    const atUpstream: Socket[] = [];
+    const uncapped = { places: 1, cappable: () => false };
+    const limits = { client: () => {}, upstream: (s: Socket) => void atUpstream.push(s), uncapped };
+    const answers = { 'example.com': ['93.184.216.34'] };
+    const p = await start({ sites: ['example.com'] }, answers, await echo(), { limits });
+    const first = await ask(p.port, tunnel('example.com:443'), '\r\n\r\n');
+    expect(atUpstream).toEqual([]);
+    const second = await ask(p.port, tunnel('example.com:443'), '\r\n\r\n');
+    expect(atUpstream).toHaveLength(1);
+    first.socket.destroy();
+    second.socket.destroy();
+  });
+
+  it('caps both sockets of a plain-HTTP request to the model endpoint too', async () => {
+    const origin = createHttpServer((_req, res) => res.end('ok'));
+    servers.push(origin);
+    await new Promise<void>((resolve) => origin.listen(0, '127.0.0.1', resolve));
+    const originPort = (origin.address() as { port: number }).port;
+    const capped: string[] = [];
+    const limits = { client: () => void capped.push('client'), upstream: () => void capped.push('upstream') };
+    const model = { host: 'llm.test', port: 11434 };
+    const rules = { sites: [], model, modelPlainHttp: true };
+    const p = await start(rules, { 'llm.test': ['10.0.0.5'] }, originPort, { limits });
+    const { text } = await ask(p.port, 'GET http://llm.test:11434/v1 HTTP/1.1\r\nhost: llm.test:11434\r\n\r\n', 'ok');
+    expect(status(text)).toBe('200');
+    expect(capped).toEqual(['client', 'upstream']);
+  });
+
   it('refuses a target that is not host:port, and stops at its tunnel limit', async () => {
     const answers = { 'example.com': ['93.184.216.34'] };
     const p = await start({ sites: ['example.com'] }, answers, await echo(), { maxTunnels: 1 });
@@ -189,6 +244,140 @@ describe('the egress proxy', () => {
     expect(status(first.text)).toBe('200');
     expect(status((await ask(p.port, tunnel('example.com:443'))).text)).toBe('503');
     first.socket.destroy();
+  });
+});
+
+/** Far more than the kernel holds for a loopback connection, so that a slow reader is still taking it when the server closes. */
+const LARGE = 16 * 1024 * 1024;
+
+/** A server, and a client with a tunnel to it that reads nothing until told to. */
+async function tunnelToSite(serve: (socket: Socket) => void, overrides: { idleMs?: number } = {}) {
+  const site = createServer((socket) => {
+    socket.on('error', () => {});
+    serve(socket);
+  });
+  servers.push(site);
+  await new Promise<void>((resolve) => site.listen(0, '127.0.0.1', resolve));
+  const sitePort = (site.address() as { port: number }).port;
+  const p = await start({ sites: ['example.com'] }, { 'example.com': ['93.184.216.34'] }, sitePort, overrides);
+  const socket = connect({ host: '127.0.0.1', port: p.port });
+  let got = 0;
+  let failed: string | undefined;
+  socket.on('error', (error) => (failed = error.message));
+  socket.write(tunnel('example.com:443'));
+  // The proxy's answer, and nothing after it: the site only speaks once it is spoken to.
+  await new Promise((resolve) => socket.once('data', resolve));
+  socket.pause();
+  /** Reads all there is, a step at a time, and says how much came; `onStep` stands for what a client sends meanwhile. */
+  const read = (onStep?: () => void) =>
+    new Promise<{ got: number; failed: string | undefined }>((resolve) => {
+      let next = 1024 * 1024;
+      socket.on('data', (chunk: Buffer) => {
+        got += chunk.length;
+        if (got < next) return;
+        next += 1024 * 1024;
+        socket.pause();
+        onStep?.();
+        setTimeout(() => socket.resume(), 10);
+      });
+      socket.on('close', () => resolve({ got, failed }));
+      socket.resume();
+    });
+  return { ...p, socket, read };
+}
+
+const openTunnels = (server: Server) =>
+  new Promise<number>((resolve) => server.getConnections((_error, count) => resolve(count)));
+
+/** Stands in for the connection to a server that reads nothing until the test calls `take`. */
+function slowServer() {
+  let waiting: (() => void) | undefined;
+  let taking = false;
+  const state = { taken: 0, takenAtClose: undefined as number | undefined };
+  const stream = new Duplex({
+    allowHalfOpen: false,
+    read() {},
+    write(chunk: Buffer, _encoding, done) {
+      const accept = () => {
+        state.taken += chunk.length;
+        done();
+      };
+      if (taking) accept();
+      else waiting = accept;
+    },
+  });
+  // What it had when it was closed: a destroyed socket takes nothing more.
+  stream.once('close', () => (state.takenAtClose = state.taken));
+  const take = () => {
+    taking = true;
+    waiting?.();
+  };
+  return { socket: Object.assign(stream, { setTimeout: () => stream }) as unknown as Socket, state, take };
+}
+
+describe('the end of a tunnel (DAIL-3590)', () => {
+  it('gives a slow client all of it when the server closes while some is still queued in the proxy', async () => {
+    let site: Socket | undefined;
+    const t = await tunnelToSite((socket) => socket.once('data', () => (site = socket)));
+    t.socket.write('go');
+    await vi.waitFor(() => expect(site).toBeDefined());
+    // Small pieces, until the client's kernel buffers are full and the proxy holds one itself: then the server closes.
+    const piece = Buffer.alloc(8 * 1024, 1);
+    let sent = 0;
+    while (t.clients[0]!.writableLength === 0) {
+      site!.write(piece);
+      sent += piece.length;
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    site!.end();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((await t.read()).got).toBe(sent);
+  }, 30_000);
+
+  it('gives a slow client all of it although it goes on sending after the server has closed', async () => {
+    const t = await tunnelToSite((socket) => socket.once('data', () => socket.end(Buffer.alloc(LARGE, 1))));
+    t.socket.write('go');
+    // As HTTP/2 does for what it has read: it must not make the kernel reset the connection.
+    expect(await t.read(() => t.socket.write('window update'))).toEqual({ got: LARGE, failed: undefined });
+  }, 30_000);
+
+  it('ends a client that never reads by the idle timeout', async () => {
+    const t = await tunnelToSite((socket) => socket.once('data', () => socket.end(Buffer.alloc(LARGE, 1))), {
+      idleMs: 300,
+    });
+    t.socket.write('go');
+    await vi.waitFor(async () => expect(await openTunnels(t.proxy)).toBe(0), { timeout: 5000 });
+    expect((await t.read()).got).toBeLessThan(LARGE);
+  });
+
+  /** A tunnel to the stand-in server, from a client that has asked for it. */
+  async function tunnelToSlowServer() {
+    const server = slowServer();
+    const net: EgressNet = { resolve: async () => ['93.184.216.34'], connect: async () => server.socket };
+    const p = await start({ sites: ['example.com'] }, {}, 0, { net, maxTunnels: 1 });
+    const { socket } = await ask(p.port, tunnel('example.com:443'), '200 Connection Established\r\n\r\n');
+    return { ...p, server, socket };
+  }
+
+  it('gives a slow server all of it when it closes its side first, and counts the tunnel until then', async () => {
+    const t = await tunnelToSlowServer();
+    t.socket.end(Buffer.alloc(1234, 1));
+    await vi.waitFor(() => expect(t.server.socket.writableEnded).toBe(true));
+    const closed = new Promise((resolve) => t.socket.once('close', resolve));
+    t.server.socket.push(null);
+    await closed;
+    await vi.waitFor(() => expect(t.clients[0]!.closed).toBe(true));
+    expect(t.server.socket.destroyed).toBe(false);
+    expect(status((await ask(t.port, tunnel('example.com:443'))).text)).toBe('503');
+    t.server.take();
+    await vi.waitFor(() => expect(t.server.state.takenAtClose).toBe(1234));
+  });
+
+  it('ends the tunnel at once when the connection to the server fails', async () => {
+    const t = await tunnelToSlowServer();
+    const closed = new Promise((resolve) => t.socket.once('close', resolve));
+    t.server.socket.destroy(new Error('reset'));
+    await closed;
   });
 });
 

@@ -24,6 +24,13 @@ describe('the docker client started for a session', () => {
     expect(spawned[0]!.env.HTTPS_PROXY).toBe('http://p:3128');
   });
 
+  it('gives the session’s BUILDX_CONFIG on the command line, with the other variables the client reads', () => {
+    expect(envOptions({ BUILDX_CONFIG: '/dev/shm/devailoop-buildx' })).toEqual([
+      '--env',
+      'BUILDX_CONFIG=/dev/shm/devailoop-buildx',
+    ]);
+  });
+
   it("keeps the session's DOCKER_CONFIG out of it too, or the runner's client would lose its own configuration", () => {
     realDocker.spawn(['run'], { DOCKER_CONFIG: '/run/devailoop-runtime/docker' });
     expect(spawned[0]!.env.DOCKER_CONFIG).toBe(process.env.DOCKER_CONFIG);

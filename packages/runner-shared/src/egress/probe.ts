@@ -56,6 +56,8 @@ export async function runProbe(
   forbidden: Endpoint[] = [],
   /** Targets the proxy must answer 403 (or 400) to; no answer fails too, so a dead proxy cannot pass. */
   refused: Endpoint[] = [],
+  /** The network may resolve external names (a Kubernetes container runtime's pod asks the cluster's DNS): not a failure. */
+  dnsOpen = false,
 ): Promise<ProbeResult> {
   const failures: ProbeResult['failures'] = [];
   const t = PROBE_TIMEOUT_MS;
@@ -106,7 +108,7 @@ export async function runProbe(
   });
   if (v4) fail('direct IPv4', 'the container reached 1.1.1.1 directly');
   if (v6) fail('direct IPv6', 'the container reached 2606:4700:4700::1111 directly');
-  if (dns) fail('external DNS', 'the container resolved example.com itself');
+  if (dns && !dnsOpen) fail('external DNS', 'the container resolved example.com itself');
   if (priv !== 403 && priv !== 400)
     fail('private address', `the proxy answered ${priv ?? 'nothing'} for 10.0.0.1, not a refusal`);
   if (metadata !== 403 && metadata !== 400)

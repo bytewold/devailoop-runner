@@ -22,7 +22,9 @@ import {
 import { type Admission, chart, refusalsOf } from './admission';
 
 /** What templates/runner-policy.yaml adds to the rules of the file: the values of the release. */
-const release = { claim: 'data-w-0', pullSecret: 'registry-pull', sessionAccount: 'w-runner-session' };
+const runtimeImage = `docker:27.5-dind-rootless@sha256:${'a'.repeat(64)}`;
+/** A release with runner.containerRuntime on; `off` below is the same release with it off, the chart's default. */
+const release = { claim: 'data-w-0', pullSecret: 'registry-pull', sessionAccount: 'w-runner-session', runtimeImage };
 const RUNNER = 'system:serviceaccount:devailoop:w-runner';
 
 const settings: PodSettings = {
@@ -60,7 +62,7 @@ const runtime = bridgeParts({ bridgeImage: 'registry.example.com/devailoop-runne
 const runtimeInput = {
   name: 'devailoop-runtime-0123456789ab',
   project: 'SHOP',
-  image: 'docker:dind-rootless',
+  image: runtimeImage,
   cwd,
   readOnly: false,
   memory: '2g',
@@ -178,6 +180,10 @@ const podsOf = (settings: PodSettings): Record<string, V1Pod> => ({
   }),
   'a container runtime': runtimePod(settings, runtimeInput),
   'a container runtime with a read-only working copy': runtimePod(settings, { ...runtimeInput, readOnly: true }),
+  'a container runtime whose published ports are forwarded': runtimePod(settings, {
+    ...runtimeInput,
+    portForward: true,
+  }),
   'the network probe': egressPod(settings, {
     name: 'devailoop-probe-0123456789ab',
     image,
@@ -384,7 +390,10 @@ describe('the admission policy of the runner (deploy/helm/devailoop-worker/files
       expect(
         bad(
           runtime,
-          (s) => s.initContainers![2]!.env!.push({ name: 'K', valueFrom: { secretKeyRef: { name: 'w', key: 'k' } } }),
+          (s) =>
+            s
+              .initContainers!.find((c) => c.name === 'container-runtime')!
+              .env!.push({ name: 'K', valueFrom: { secretKeyRef: { name: 'w', key: 'k' } } }),
           named,
         ),
       ).not.toEqual([]);
@@ -564,5 +573,142 @@ describe('the admission policy of the runner (deploy/helm/devailoop-worker/files
       { apiGroups: [''], resources: ['pods/attach', 'pods/exec'], verbs: ['create', 'get'] },
       { apiGroups: [''], resources: ['pods/log'], verbs: ['get'] },
     ]);
+  });
+});
+
+describe('the admission policy and the container runtime (runner.containerRuntime)', () => {
+  const made = () => runtimePod(settings, runtimeInput);
+  type Spec = NonNullable<V1Pod['spec']> & Json;
+  type Change = (spec: Spec, daemon: NonNullable<Spec['initContainers']>[number]) => void;
+  /** What the policy says of the runner's own runtime pod after a change. */
+  const changed = (change: Change, meta: (pod: V1Pod) => void = () => {}) => {
+    const pod = plain(made());
+    const spec = pod.spec as Spec;
+    change(
+      spec,
+      spec.initContainers!.find((c) => c.name === 'container-runtime')!,
+    );
+    meta(pod);
+    return create(pod);
+  };
+  const capabilities = 'may not add capabilities';
+  const volumes = "a pod's volumes are emptyDir";
+  const mounts = "only the container runtime's daemon mounts";
+  const only = (...messages: string[]) => messages.map((message) => expect.stringContaining(message));
+
+  it('lets the runtime pod reserve the forward’s ports, and set no other sysctl', () => {
+    const forwarding = () => runtimePod(settings, { ...runtimeInput, portForward: true });
+    const sysctls = only('a pod may not set sysctls');
+    const set = (name: string, value: string) => changed((spec) => (spec.securityContext!.sysctls = [{ name, value }]));
+    expect(set('net.ipv4.ip_local_reserved_ports', '1-65535')).toEqual(sysctls);
+    expect(set('net.ipv4.ip_local_port_range', '40000-40099')).toEqual(sysctls);
+    expect(set('kernel.msgmax', '40000-40099')).toEqual(sysctls);
+    expect(
+      changed((spec) => {
+        spec.securityContext!.sysctls = [
+          { name: 'net.ipv4.ip_local_reserved_ports', value: '40000-40099' },
+          { name: 'net.ipv4.ip_unprivileged_port_start', value: '0' },
+        ];
+      }),
+    ).toEqual(sysctls);
+    // Neither with the runtime off, nor on a pod that is not the runtime's.
+    const pod = forwarding();
+    expect(
+      refusalsOf(
+        { ...release, runtimeImage: '', runner: RUNNER },
+        { operation: 'CREATE', resource: 'pods', name: pod.metadata!.name!, object: plain(pod) },
+      ),
+    ).toEqual(expect.arrayContaining(sysctls));
+    expect(bad(forwarding(), () => {}, 'devailoop-session-0123456789ab')).toEqual(expect.arrayContaining(sysctls));
+  });
+
+  it('is shut while the runtime is off: the same pod is refused for its capabilities and its host path', () => {
+    const pod = made();
+    expect(
+      refusalsOf(
+        { ...release, runtimeImage: '', runner: RUNNER },
+        { operation: 'CREATE', resource: 'pods', name: pod.metadata!.name!, object: plain(pod) },
+      ),
+    ).toEqual(only(capabilities, volumes));
+  });
+
+  it('allows the daemon SETUID and SETGID, and no other or further capability', () => {
+    for (const add of [['SETUID', 'SETGID', 'SYS_ADMIN'], ['SETUID', 'SYS_ADMIN'], ['SETUID', 'SETUID'], ['SETUID']])
+      expect(changed((_, daemon) => (daemon.securityContext!.capabilities!.add = add))).toEqual(only(capabilities));
+  });
+
+  it('allows them to no other container of the pod, and to no other image', () => {
+    const add = { allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'], add: ['SETUID', 'SETGID'] } };
+    expect(changed((spec) => (spec.containers[0]!.securityContext = add))).toEqual(only(capabilities));
+    expect(changed((spec) => (spec.initContainers![0]!.securityContext = add))).toEqual(only(capabilities));
+    expect(changed((_, daemon) => (daemon.image = 'attacker/image'))).toEqual(only(capabilities, mounts));
+  });
+
+  it('gives them to no daemon that reads a Secret, or that has no memory limit', () => {
+    expect(changed((_, daemon) => (daemon.envFrom = [{ secretRef: { name: runtimeInput.name } }]))).toEqual(
+      only(capabilities, mounts),
+    );
+    expect(changed((_, daemon) => delete daemon.resources)).toEqual(only(capabilities, mounts));
+  });
+
+  it('allows one host path, /dev/net/tun as a character device', () => {
+    const host = (hostPath: { path: string; type?: string }) =>
+      changed((spec) => (spec.volumes!.find((v) => v.name === 'tun')!.hostPath = hostPath));
+    for (const hostPath of [
+      { path: '/' },
+      { path: '/dev', type: 'CharDevice' },
+      { path: '/dev/net/tun/..', type: 'CharDevice' },
+      { path: '/dev/net/tun' },
+      { path: '/dev/net/tun', type: 'Directory' },
+    ])
+      expect(host(hostPath)).toEqual(only(volumes));
+    expect(
+      changed((spec) => spec.volumes!.push({ name: 'tun2', hostPath: { path: '/dev/net/tun', type: 'CharDevice' } })),
+    ).toEqual(only('one host path at most'));
+  });
+
+  it('lets only the daemon mount it, at that path', () => {
+    const tun = { name: 'tun', mountPath: '/dev/net/tun' };
+    expect(changed((spec) => (spec.containers[0]!.volumeMounts = [tun]))).toEqual(only(mounts));
+    for (const change of [{ mountPath: '/host-tun' }, { subPath: 'x' }, { mountPropagation: 'HostToContainer' }])
+      expect(
+        changed((_, daemon) =>
+          Object.assign(
+            daemon.volumeMounts!.find((m) => m.name === 'tun')!,
+            change,
+          ),
+        ),
+      ).toEqual(only(mounts));
+  });
+
+  it('gives a pod none of it without a runtime’s name, labels and a user namespace of its own', () => {
+    const refused = only(capabilities, volumes);
+    expect(
+      changed(
+        () => {},
+        (pod) => (pod.metadata!.name = 'devailoop-session-0123456789ab'),
+      ),
+      // As a session pod it breaks the rule of its Secret's name as well.
+    ).toEqual(expect.arrayContaining(refused));
+    const forged: Record<string, string>[] = [
+      { 'devailoop.session': '1', 'devailoop.owner': release.claim },
+      { 'devailoop.session': 'container-runtime', 'devailoop.owner': 'other' },
+      // Another policy of the namespace could select such a pod, and policies add up.
+      { 'devailoop.session': 'container-runtime', 'devailoop.owner': release.claim, app: 'buildkit' },
+    ];
+    for (const labels of forged)
+      expect(
+        changed(
+          () => {},
+          (pod) => (pod.metadata!.labels = labels),
+        ),
+      ).toEqual(refused);
+    expect(
+      changed(
+        () => {},
+        (pod) => delete pod.metadata!.labels,
+      ),
+    ).toEqual(refused);
+    expect(changed((spec) => delete spec.hostUsers)).toEqual(expect.arrayContaining(refused));
   });
 });

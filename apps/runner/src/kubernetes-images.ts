@@ -38,6 +38,11 @@ const ENVIRONMENT_REPOSITORY = /^devailoop-env-([1-9][0-9]*)$/;
 export const SCREENSHOT_SOURCE_LABEL = 'devailoop.screenshot.source';
 export const SCREENSHOT_IMAGE_LABEL = 'devailoop.screenshot.image';
 
+/** Why a runner may not use a namespace or registry path that `others` use. */
+export const sharedWithOtherInstance = (others: Iterable<string>) =>
+  `this namespace or registry path is already used by another DevAILoop instance (${[...others].join(', ')}). Two instances would share the Environment image names and devailoop-agent-base. ` +
+  "Give each instance a namespace and a registry path of its own, or remove the other instance's pods and images (devailoop-agent-base included) if it is gone.";
+
 /**
  * The `buildctl build` arguments for one build. The Dockerfile is read from `dockerfileDir` (buildctl cannot take
  * it on stdin) and `contextDir` is what its COPY sees: an empty directory for an Environment, so it cannot read a
@@ -194,7 +199,10 @@ export interface KubernetesImages {
    * fails, or takes too long, is warned about, and what is left stays for a later start.
    */
   removeLeftoverCandidates(): Promise<number>;
-  /** The instances other than `instance` that have images under this registry path (by their instance label). */
+  /**
+   * The instances other than `instance` that have images under this registry path (by their instance label). What could
+   * not be read is warned about and left out; it is then looked at again before the runner builds or prunes.
+   */
   otherInstances(instance: string): Promise<string[]>;
   /**
    * The copy of a screenshot image in the registry (by digest), made first when there is none: verified, then built into the
@@ -367,6 +375,63 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     } as const;
   };
 
+  /** The instance the registry path was last read in full for, and found to hold no other's images. */
+  let pathCheckedFor: string | undefined;
+  /** Why the path could not be read in full, as last warned about, so that it is said once. */
+  let uncheckedBecause: string | null = null;
+
+  async function otherInstances(instance: string): Promise<string[]> {
+    const found = new Set<string>();
+    let unread: string | null = null;
+    const couldNotRead = (error: unknown) => {
+      unread ??= registryFailure(error);
+    };
+    const prefix = repositoryOf('');
+    try {
+      const listed = await registry.repositories();
+      if (listed === null) unread = 'it does not list its repositories';
+      for (const repository of listed ?? []) {
+        if (!repository.startsWith(prefix)) continue;
+        const name = repository.slice(prefix.length);
+        if (name !== AGENT_BASE_IMAGE && !ENVIRONMENT_REPOSITORY.test(name)) continue;
+        // One that cannot be read must not hide what the others show.
+        for (const tag of await registry.tags(repository).catch((error) => (couldNotRead(error), []))) {
+          try {
+            const manifest = await registry.manifest(repository, tag);
+            if (!manifest) continue;
+            const label = (await registry.labels(repository, manifest))[INSTANCE_LABEL];
+            if (label && label !== instance) found.add(label);
+          } catch (error) {
+            couldNotRead(error);
+          }
+        }
+      }
+    } catch (error) {
+      couldNotRead(error);
+    }
+    if (unread !== null && unread !== uncheckedBecause)
+      warn(
+        `the registry ${options.host} could not be checked for images of another DevAILoop instance under this path: ${unread}. The check is made again before the next build or pruning; make sure no other release uses this registry path`,
+      );
+    uncheckedBecause = unread;
+    if (unread === null && found.size === 0) pathCheckedFor = instance;
+    return [...found];
+  }
+
+  /**
+   * Why nothing may be written to the registry path, or null. Looks again while the path was not yet read in full (the
+   * registry could not be read when the runner was bound). A path that still cannot be read does not refuse anything.
+   */
+  async function sharedPathProblem(): Promise<string | null> {
+    const instance = options.instance?.();
+    if (!instance || pathCheckedFor === instance) return null;
+    const others = await otherInstances(instance);
+    if (others.length === 0) return null;
+    const problem = sharedWithOtherInstance(others);
+    warn(`nothing is built in or pruned from the registry: ${problem}`);
+    return problem;
+  }
+
   /** Builds into a candidate tag. Resolves with its manifest, or why not (null when the worker went away). */
   async function build(
     owner: string,
@@ -378,6 +443,11 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
     context: BuildContext,
     trust: RegistryTrust | null = null,
   ): Promise<{ manifest: Manifest; candidate: string } | BuildImageReply | null> {
+    const shared = await sharedPathProblem();
+    if (shared) {
+      context.say(`${shared}\n`);
+      return { built: false, reason: shared };
+    }
     const refused = await claimBuildKit(owner, context.say);
     if (refused) return { built: false, reason: refused };
     const scratch = await mkdtemp(join(tmpdir(), 'devailoop-build-'));
@@ -651,24 +721,10 @@ export function createKubernetesImages(options: KubernetesImagesOptions): Kubern
       return 'problem' in done ? done : { reference: done.reference, pulledMs: Date.now() - started };
     },
 
-    async otherInstances(instance) {
-      const found = new Set<string>();
-      const prefix = repositoryOf('');
-      for (const repository of (await registry.repositories().catch(() => null)) ?? []) {
-        if (!repository.startsWith(prefix)) continue;
-        const name = repository.slice(prefix.length);
-        if (name !== AGENT_BASE_IMAGE && !ENVIRONMENT_REPOSITORY.test(name)) continue;
-        for (const tag of await registry.tags(repository).catch(() => [])) {
-          const manifest = await registry.manifest(repository, tag).catch(() => null);
-          if (!manifest) continue;
-          const label = (await ownLabels(repository, manifest))[INSTANCE_LABEL];
-          if (label && label !== instance) found.add(label);
-        }
-      }
-      return [...found];
-    },
+    otherInstances,
 
     async pruneEnvironmentImages(keep) {
+      if (await sharedPathProblem()) return { removed: [] };
       const kept = new Set(
         Object.entries(keep).flatMap(([project, images]) =>
           images.filter((image) => isEnvironmentImageOf(Number(project), image)),

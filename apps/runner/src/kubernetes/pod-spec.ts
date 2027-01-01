@@ -1,10 +1,19 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import type { V1Container, V1Pod, V1Secret, V1Volume, V1VolumeMount } from '@kubernetes/client-node';
-import { PROJECTS_DIR, PROTECTED_PATHS, URL_CHECK_SCRIPT, agentHomeOf, projectDirOf } from '@devailoop/runner-shared';
+import {
+  PORT_FORWARD_RANGE,
+  PROJECTS_DIR,
+  PROTECTED_PATHS,
+  URL_CHECK_SCRIPT,
+  agentHomeOf,
+  projectDirOf,
+} from '@devailoop/runner-shared';
 import {
   EGRESS_MEMORY_MIB,
+  EGRESS_PROBE_MEMORY_MIB,
   EGRESS_RUNTIME_MEMORY_MIB,
+  egressNodeFlags,
   relayNodeFlags,
   COMMAND_WRAPPER,
   EXEC_WRAPPER,
@@ -21,6 +30,7 @@ import {
   urlCheckSettings,
   homePartOf,
   projectParts,
+  claudeDirParts,
 } from '../docker-args';
 import {
   CONTAINER_RUNTIME_PORT,
@@ -28,13 +38,15 @@ import {
   CONTAINER_RUNTIME_SOCKET_DIR,
   DEFAULT_MIN_API_VERSION,
   PROTECTED_PATHS_SCRIPT,
+  ROOTLESS_PRELUDE,
   WORKING_COPY_CHAIN_SCRIPT,
   protectedPathsScriptArgs,
   workingCopyChainArgs,
 } from '../container-runtime';
 import { type EngineProfile, profileOf } from '../engines';
-import { RUNTIME_GATE_PORT } from '@devailoop/runner-shared/egress';
-import { CHAT_DIR, DATA_DIR } from '../request-checks';
+import { RELAY_MEMORY_MIB, RUNTIME_GATE_PORT } from '@devailoop/runner-shared/egress';
+import { CONTAINER_RUNTIME_DOCKER_CONFIG } from '../protocol';
+import { CHAT_DIR, DATA_DIR, type SessionTranscripts } from '../request-checks';
 
 /** The one container of every pod the runner makes. */
 export const CONTAINER_NAME = 'agent';
@@ -208,14 +220,16 @@ function podOf(
             ? {
                 volumeMounts: [
                   ...input.mounts.map((mount) =>
-                    mount.empty
-                      ? { name: CHAT_VOLUME, mountPath: mount.path, readOnly: true }
-                      : {
-                          name: 'data',
-                          mountPath: mount.path,
-                          subPath: mount.subPath,
-                          ...(mount.readOnly ? { readOnly: true } : {}),
-                        },
+                    mount.scratch
+                      ? { name: CLAUDE_VOLUME, mountPath: mount.path }
+                      : mount.empty
+                        ? { name: CHAT_VOLUME, mountPath: mount.path, readOnly: true }
+                        : {
+                            name: 'data',
+                            mountPath: mount.path,
+                            subPath: mount.subPath,
+                            ...(mount.readOnly ? { readOnly: true } : {}),
+                          },
                   ),
                   ...(input.runtime?.agentMounts ?? []),
                 ],
@@ -229,6 +243,9 @@ function podOf(
               { name: 'data', persistentVolumeClaim: { claimName: settings.dataClaim } },
               ...(input.mounts.some((mount) => mount.empty)
                 ? [{ name: CHAT_VOLUME, emptyDir: { sizeLimit: '1Mi' } }]
+                : []),
+              ...(input.mounts.some((mount) => mount.scratch)
+                ? [{ name: CLAUDE_VOLUME, emptyDir: { sizeLimit: CLAUDE_DIR_VOLUME_LIMIT } }]
                 : []),
               ...(input.runtime?.volumes ?? []),
             ],
@@ -278,7 +295,7 @@ function initContainersOf(
   return all.length ? { initContainers: all } : {};
 }
 
-type PodMount = { path: string; subPath: string; readOnly?: boolean; empty?: true };
+type PodMount = { path: string; subPath: string; readOnly?: boolean; empty?: true; scratch?: true };
 
 /**
  * The folders that a read-only empty directory must hold for the mounts below it: runc makes a read-only mount read-only at once and
@@ -326,6 +343,12 @@ function emptyParentInit(image: string, mounts?: PodMount[]): V1Container[] {
 /** The empty volume a chat without a working copy is answered from: its own, never the data volume's shared directory. */
 const CHAT_VOLUME = 'chat';
 
+/** The writable empty volume in place of the Project's Claude Code directory (`claudeDirParts`). */
+const CLAUDE_VOLUME = 'claude-dir';
+
+/** On the node's disk; a pod past it is evicted, so it is far above what a session leaves there. */
+export const CLAUDE_DIR_VOLUME_LIMIT = '1Gi';
+
 /** What a session pod gets of a container runtime on Kubernetes (protocol 9): only the bridge to the runtime's own pod. */
 export interface RuntimePodParts {
   /** The bridge's socket directory in the agent container: read-only (protocol 9). */
@@ -333,6 +356,12 @@ export interface RuntimePodParts {
   initContainers: V1Container[];
   volumes: V1Volume[];
 }
+
+/**
+ * The Node flags of the gate and of the bridge: the heap of a 128 MiB relay, however high their limit (`RELAY_MEMORY_MIB`, most of
+ * which is for sockets): a higher ceiling leaves more of the buffers that pass through uncollected (DAIL-3557).
+ */
+const RUNTIME_RELAY_FLAGS = relayNodeFlags(128);
 
 /** The bridge's init container in the session pod, where the runner delivers the key (`DELIVER_KEY_SCRIPT`). */
 export const BRIDGE_INIT = 'runtime-bridge';
@@ -364,10 +393,12 @@ export function bridgeParts(input: { bridgeImage: string }): RuntimePodParts {
         image: input.bridgeImage,
         imagePullPolicy: 'IfNotPresent',
         restartPolicy: 'Always',
-        command: ['node', '/app/dist/runtime-gate.js', 'bridge'],
+        command: ['node', ...RUNTIME_RELAY_FLAGS, '/app/dist/runtime-gate.js', 'bridge'],
         env: [
           { name: 'DEVAILOOP_RUNTIME_SOCKET', value: CONTAINER_RUNTIME_SOCKET },
           { name: 'DEVAILOOP_RUNTIME_KEY', value: RUNTIME_KEY_FILE },
+          // Where it writes the docker client's configuration (the runtime's proxy), beside the socket.
+          { name: 'DEVAILOOP_RUNTIME_DOCKER_CONFIG', value: CONTAINER_RUNTIME_DOCKER_CONFIG },
         ],
         securityContext: {
           runAsNonRoot: true,
@@ -383,7 +414,8 @@ export function bridgeParts(input: { bridgeImage: string }): RuntimePodParts {
           periodSeconds: 1,
           failureThreshold: 180,
         },
-        resources: { limits: { memory: '128Mi' }, requests: { cpu: '10m' } },
+        // The limit holds the relay's worst case (runtime-gate.ts); the request is named, or it would be the limit.
+        resources: { limits: { memory: `${RELAY_MEMORY_MIB}Mi` }, requests: { cpu: '10m', memory: '128Mi' } },
         volumeMounts: [
           { name: 'runtime-socket', mountPath: CONTAINER_RUNTIME_SOCKET_DIR },
           { name: 'runtime-key', mountPath: RUNTIME_KEY_DIR },
@@ -401,6 +433,40 @@ export function bridgeParts(input: { bridgeImage: string }): RuntimePodParts {
 /** The pod of a session's container runtime (`runtimePod`): its API, on the pod's loopback. */
 export const RUNTIME_API = `127.0.0.1:${CONTAINER_RUNTIME_PORT}`;
 
+/** The rootless daemon's network is a tap device on this one, the only host path any pod of the runner mounts. */
+export const TUN_DEVICE = '/dev/net/tun';
+/** The volume of the rootless image's data directory; the daemon's data-root is a folder it makes in it. */
+const RUNTIME_DATA_DIR = '/home/rootless/.local/share/docker';
+/**
+ * Not the volume itself: the kubelet's emptyDir belongs to the pod's root, and the daemon (1000) fails to `chmod` a data-root it
+ * does not own. A folder it makes itself needs no root step and no capability.
+ */
+export const RUNTIME_DATA_ROOT = `${RUNTIME_DATA_DIR}/root`;
+/** The sidecar's sub-ids, inside the ids of the pod's user namespace (0 to 65535); the image's own start at 100000. */
+export const RUNTIME_SUB_IDS = 'rootless:1:999\nrootless:1001:64535\n';
+/** Adds the pod's DNS servers to the daemon's arguments, from the resolver configuration whose path is `$1`. */
+const DAEMON_DNS_ARGS = [
+  'resolv="$1"; shift',
+  `for ns in $(awk '$1 == "nameserver" { print $2 }' "$resolv"); do set -- "$@" "--dns=$ns"; done`,
+];
+/**
+ * The sidecar's command, with the path of its resolver configuration: the image's entrypoint with its data-root, and the pod's
+ * DNS server for the child containers, whose own forwarder (VPNKit's) answers NXDOMAIN where the cluster's DNS has no record of a type.
+ */
+export const DAEMON_SCRIPT = [
+  ...DAEMON_DNS_ARGS,
+  `exec dockerd-entrypoint.sh "--data-root=${RUNTIME_DATA_ROOT}" "$@"`,
+].join('\n');
+/**
+ * `DAEMON_SCRIPT` for a runtime whose published ports are forwarded (DAIL-3527): the same arguments, through the Docker sidecar's
+ * own wrapper, which makes dockerd publish in the forward's range (`ROOTLESS_PRELUDE`).
+ */
+export const DAEMON_PORTS_SCRIPT = [
+  ...DAEMON_DNS_ARGS,
+  `set -- "--data-root=${RUNTIME_DATA_ROOT}" "$@"`,
+  ROOTLESS_PRELUDE,
+].join('\n');
+
 /**
  * A session's container runtime in a pod of its own (DAIL-2649): a Docker-API sidecar, and a gate (the pod's one container, from the
  * runner's image) that is the only way in: it passes a connection to the Docker API only when it starts with the session's token,
@@ -409,10 +475,11 @@ export const RUNTIME_API = `127.0.0.1:${CONTAINER_RUNTIME_PORT}`;
  * list and no model endpoint, and takes connections from page-reading session pods on the gate's port only.
  * It is a native sidecar (an init container with `restartPolicy: Always`, Kubernetes 1.29 or later), so it ends with the pod; its
  * `postStart` waits until the Docker API answers at `minApiVersion` or later, so the gate starts only then. It has no Secret, no
- * variable of the worker's or the Project's, and no host path: only the working copy (with each protected path laid over it
- * read-only, as a subPath mount of its own, exactly as a session pod's sidecar had it) and an emptyDir, capped, as its data-root,
- * which is not kept between sessions. Only the rootless mode exists here: a privileged sidecar would give the node away.
- * Switched off: the daemon cannot start in this pod (`NO_CONTAINER_RUNTIME` in backend.ts).
+ * variable of the worker's or the Project's. It mounts the working copy (with each protected path laid over it read-only, as a
+ * subPath mount of its own, exactly as a session pod's sidecar had it) and an emptyDir, capped, for its data-root, which is not
+ * kept between sessions. Only the rootless mode exists here: a privileged sidecar would give the node away.
+ * What it has that no other pod of the runner has, all of which the admission policy allows for this container alone
+ * (files/runner-policy.yaml): SETUID and SETGID, for `newuidmap`, and the host's `/dev/net/tun`.
  */
 export function runtimePod(
   settings: PodSettings,
@@ -430,6 +497,10 @@ export function runtimePod(
     runnerImage: string;
     minApiVersion?: string;
     proxyEnv: Record<string, string>;
+    /** No system-call filter on the sidecar; else the runner's own profile, as a session pod has. */
+    unconfined?: boolean;
+    /** Published ports are forwarded to the session: dockerd publishes in the forward's range, which the pod reserves. */
+    portForward?: boolean;
   },
 ): V1Pod {
   const rel = input.cwd.slice(DATA_DIR.length + 1);
@@ -472,6 +543,11 @@ export function runtimePod(
         runAsUser: AGENT_UID,
         runAsGroup: AGENT_UID,
         seccompProfile: { type: 'RuntimeDefault' },
+        // So that no outgoing connection of the pod's takes a port a container is to be published on. One of Kubernetes' safe
+        // sysctls, and the only one the admission policy lets a runtime pod set.
+        ...(input.portForward
+          ? { sysctls: [{ name: 'net.ipv4.ip_local_reserved_ports', value: PORT_FORWARD_RANGE }] }
+          : {}),
       },
       ...initContainersOf(settings, [
         ...(!chat && inProjectDirectory(input.project, input.cwd)
@@ -502,32 +578,59 @@ export function runtimePod(
               },
             ]),
         {
+          name: 'sub-ids',
+          image: input.runnerImage,
+          imagePullPolicy: 'IfNotPresent',
+          command: [
+            'sh',
+            '-c',
+            'printf %s "$1" > /sub-ids/subuid && printf %s "$1" > /sub-ids/subgid',
+            'sh',
+            RUNTIME_SUB_IDS,
+          ],
+          securityContext: {
+            allowPrivilegeEscalation: false,
+            capabilities: { drop: ['ALL'] },
+            readOnlyRootFilesystem: true,
+          },
+          resources: { limits: { memory: '64Mi' } },
+          volumeMounts: [{ name: 'sub-ids', mountPath: '/sub-ids' }],
+        },
+        {
           name: 'container-runtime',
           image: input.image,
           imagePullPolicy: 'IfNotPresent',
           restartPolicy: 'Always',
+          command: ['sh', '-c', input.portForward ? DAEMON_PORTS_SCRIPT : DAEMON_SCRIPT, 'sh', '/etc/resolv.conf'],
           env: [
             { name: 'DOCKER_TLS_CERTDIR', value: '' },
             ...Object.entries(input.proxyEnv).map(([name, value]) => ({ name, value })),
           ],
-          // The rootless daemon needs its user-namespace helpers, which are setuid, and a seccomp and AppArmor profile that lets it make namespaces.
+          // The rootless daemon needs its user-namespace helpers, which are setuid and take SETUID and SETGID, and seccomp and
+          // AppArmor profiles that let it make namespaces.
           securityContext: {
             runAsNonRoot: true,
             runAsUser: 1000,
             runAsGroup: 1000,
             allowPrivilegeEscalation: true,
-            capabilities: { drop: ['ALL'] },
+            capabilities: { drop: ['ALL'], add: ['SETUID', 'SETGID'] },
             procMount: 'Unmasked',
-            seccompProfile: { type: 'Unconfined' },
+            // The runner's own profile, which the Docker sidecar runs under too: it lets the daemon make namespaces, and answers
+            // the key ring calls "not implemented", so `runc` skips a child container's session key ring.
+            seccompProfile: input.unconfined ? { type: 'Unconfined' } : seccompProfileOf(settings),
             appArmorProfile: { type: 'Unconfined' },
           },
           lifecycle: { postStart: { exec: { command: ['sh', '-c', waitForApi] } } },
           resources: {
             limits: { memory: quantityOf(input.memory), ...(input.cpus ? { cpu: input.cpus } : {}) },
-            requests: { cpu: '250m' },
+            // Never above the limit, which Kubernetes refuses a pod for.
+            requests: { cpu: input.cpus && Number(input.cpus) < 0.25 ? input.cpus : '250m' },
           },
           volumeMounts: [
-            { name: 'runtime-data', mountPath: '/home/rootless/.local/share/docker' },
+            { name: 'runtime-data', mountPath: RUNTIME_DATA_DIR },
+            { name: 'sub-ids', mountPath: '/etc/subuid', subPath: 'subuid', readOnly: true },
+            { name: 'sub-ids', mountPath: '/etc/subgid', subPath: 'subgid', readOnly: true },
+            { name: 'tun', mountPath: TUN_DEVICE },
             chat ? { name: CHAT_VOLUME, mountPath: CHAT_DIR, readOnly: true } : mount(rel, input.readOnly),
             ...overlays,
           ],
@@ -538,7 +641,7 @@ export function runtimePod(
           name: CONTAINER_NAME,
           image: input.runnerImage,
           imagePullPolicy: 'IfNotPresent',
-          command: ['node', '/app/dist/runtime-gate.js', 'gate'],
+          command: ['node', ...RUNTIME_RELAY_FLAGS, '/app/dist/runtime-gate.js', 'gate'],
           envFrom: [{ secretRef: { name: input.name } }],
           ports: [{ containerPort: RUNTIME_GATE_PORT }],
           securityContext: {
@@ -549,12 +652,14 @@ export function runtimePod(
             readOnlyRootFilesystem: true,
             capabilities: { drop: ['ALL'] },
           },
-          resources: { limits: { memory: '64Mi' }, requests: { cpu: '10m', memory: '32Mi' } },
+          resources: { limits: { memory: `${RELAY_MEMORY_MIB}Mi` }, requests: { cpu: '10m', memory: '32Mi' } },
         },
       ],
       volumes: [
         { name: 'data', persistentVolumeClaim: { claimName: settings.dataClaim } },
         { name: 'runtime-data', emptyDir: { sizeLimit: quantityOf(input.disk) } },
+        { name: 'sub-ids', emptyDir: { medium: 'Memory', sizeLimit: '1Mi' } },
+        { name: 'tun', hostPath: { path: TUN_DEVICE, type: 'CharDevice' } },
         ...(chat ? [{ name: CHAT_VOLUME, emptyDir: { sizeLimit: '1Mi' } }] : []),
       ],
     },
@@ -592,22 +697,46 @@ function chainCheckInit(runnerImage: string | undefined, project: string, cwd: s
 }
 
 /**
- * What a session sees of the data volume: only the Project's own Claude Code directory and the Project's own parts (`projectParts`:
- * the home, `transfer` and `working-copies`, the last two read-only, and the Ticket's working copy over it) and, for a chat that
- * has no working copy, an empty directory, each a subPath of the worker's volume at the same path as in the worker. Never the
- * bundle, the SDK cache, the worker's credential or the GitHub App's key. HOME and the config variable are the Project's own and
- * are set here, so the worker cannot choose others. Mounts are listed parent before child.
+ * What a session sees of the data volume: only its part of the Project's own Claude Code directory (`claudeDirParts`: the
+ * transcripts of its own working copy) and the Project's own parts
+ * (`projectParts`: the home, `transfer` and `working-copies`, the last two read-only, and the Ticket's working copy over it) and, for a chat that
+ * has no working copy, an empty directory, each a subPath of the worker's volume at the same path as in the worker, but for a
+ * Ticket's own home (`ticketHome`), mounted where the Project's is (`projectParts`). Never the bundle, the SDK cache, the
+ * worker's credential or the GitHub App's key. HOME and the config variable are the Project's own and are set here, so the
+ * worker cannot choose others. Mounts are listed parent before child.
  */
-function sessionData(project: string, cwd: string, profile: EngineProfile, readOnly: boolean) {
-  const part = (path: string, ro = false) => ({
+function sessionData(
+  project: string,
+  cwd: string,
+  profile: EngineProfile,
+  readOnly: boolean,
+  ticketHome: boolean | undefined,
+  // What the session asked for, absent for a session of an older worker; commands pass `none`.
+  transcripts: SessionTranscripts | undefined,
+) {
+  const part = (path: string, ro = false, subPath = path) => ({
     path: `${DATA_DIR}/${path}`,
-    subPath: path,
+    subPath,
     ...(ro ? { readOnly: true } : {}),
   });
-  const parts = cwd === CHAT_DIR ? null : projectParts(project, cwd, readOnly);
+  const parts = cwd === CHAT_DIR ? null : projectParts(project, cwd, readOnly, ticketHome);
+  // Never the Project's home where the Ticket's own was asked for.
+  if (ticketHome && !parts) throw new Error(`A Ticket's own home needs its working copy, not ${cwd}.`);
+  const claude = claudeDirParts({
+    configDir: profile.configDir,
+    project,
+    cwd,
+    transcripts,
+    inWorkingCopy: parts !== null,
+  });
   return {
     mounts: [
-      part(`${profile.configDir}/${project}`),
+      ...(claude.whole
+        ? [part(claude.dir)]
+        : [
+            { path: `${DATA_DIR}/${claude.dir}`, subPath: '', scratch: true as const },
+            ...(claude.folder ? [part(claude.folder)] : []),
+          ]),
       // A chat or a relevance check has no working copy of the Project's, but HOME is its home: that, and no more of the Project's directory.
       ...(parts ? [] : [part(homePartOf(project))]),
       ...(cwd === CHAT_DIR
@@ -616,7 +745,7 @@ function sessionData(project: string, cwd: string, profile: EngineProfile, readO
           ? parts.map((p) =>
               p.empty
                 ? { path: `${DATA_DIR}/${p.path}`, subPath: '', readOnly: true, empty: true as const }
-                : part(p.path, p.readOnly),
+                : part(p.path, p.readOnly, p.source),
             )
           : [part(cwd.slice(DATA_DIR.length + 1), readOnly)]),
     ],
@@ -668,6 +797,8 @@ export function sessionPod(
     args: string[];
     profile?: EngineProfile;
     readOnly?: boolean;
+    /** The home is the working copy's Ticket's own (protocol 13). */
+    ticketHome?: boolean;
     /** Whether there is a Secret of the same name with the session's environment. */
     hasEnv: boolean;
     /** A page-reading session: its pod is labelled for the chart's page-reading policy, which lets it reach its egress proxy only. */
@@ -676,10 +807,19 @@ export function sessionPod(
     runtime?: RuntimePodParts;
     /** The runner's own image, which checks the working directory of a read-only pod or one with a runtime. */
     runnerImage?: string;
+    /** What the session asked for of its transcripts (protocol 14). */
+    transcripts?: SessionTranscripts;
   },
 ): V1Pod {
   const profile = input.profile ?? profileOf();
-  const data = sessionData(input.project, input.cwd, profile, input.readOnly ?? false);
+  const data = sessionData(
+    input.project,
+    input.cwd,
+    profile,
+    input.readOnly ?? false,
+    input.ticketHome,
+    input.transcripts,
+  );
   return podOf(settings, {
     name: input.name,
     instance: input.instance,
@@ -711,6 +851,8 @@ export function commandPod(
     allowedDomains: string[];
     denyRead: string[];
     denyWrite?: string[];
+    /** The home is the working copy's Ticket's own (protocol 13). */
+    ticketHome?: boolean;
     /** A command behind the egress proxy: its pod is labelled for the chart's page-reading policy, which lets it reach its proxy only. */
     pageReading?: boolean;
     /** Whether there is a Secret of the same name with the command's environment (the proxy's variables). */
@@ -719,7 +861,7 @@ export function commandPod(
     runtime?: RuntimePodParts;
   },
 ): V1Pod {
-  const data = sessionData(input.project, input.cwd, profileOf(), false);
+  const data = sessionData(input.project, input.cwd, profileOf(), false, input.ticketHome, 'none');
   return podOf(settings, {
     name: input.name,
     instance: input.instance,
@@ -752,10 +894,12 @@ export function engineContainerPod(
     instance?: string;
     cwd: string;
     readOnly: boolean;
+    /** The home is the working copy's Ticket's own (protocol 13). */
+    ticketHome?: boolean;
     runnerImage?: string;
   },
 ): V1Pod {
-  const data = sessionData(input.project, input.cwd, profileOf(), input.readOnly);
+  const data = sessionData(input.project, input.cwd, profileOf(), input.readOnly, input.ticketHome, 'none');
   return podOf(settings, {
     ...(input.readOnly && inProjectDirectory(input.project, input.cwd)
       ? { chainCheck: chainCheckInit(input.runnerImage, input.project, input.cwd) }
@@ -927,7 +1071,8 @@ export function screenshotPod(
 /**
  * A pod of a page-reading session's network: its egress proxy (`proxy`), or the self-test (`probe`), which carries the
  * session pod's own labels so that the same NetworkPolicy shapes what it sees. The runner's own image, as nobody, with a
- * read-only root, no capability and 128Mi of memory, 512Mi for a container runtime's proxy (the counterpart of `egressContainerOptions`). Nothing of the data volume.
+ * read-only root and no capability, with the memory of a proxy or of a self-test (the counterpart of `egressContainerOptions`).
+ * Nothing of the data volume.
  */
 export function egressPod(
   settings: Pick<PodSettings, 'namespace' | 'owner' | 'pullSecret' | 'sessionAccount' | 'workerNode' | 'networkWait'>,
@@ -946,7 +1091,8 @@ export function egressPod(
 ): V1Pod {
   const relays = input.role === 'proxy' || input.role === 'runtime-proxy';
   // The runtime's proxy relays image pulls, which are large.
-  const memoryMib = input.role === 'runtime-proxy' ? EGRESS_RUNTIME_MEMORY_MIB : EGRESS_MEMORY_MIB;
+  const memoryMib =
+    input.role === 'runtime-proxy' ? EGRESS_RUNTIME_MEMORY_MIB : relays ? EGRESS_MEMORY_MIB : EGRESS_PROBE_MEMORY_MIB;
   return {
     apiVersion: 'v1',
     kind: 'Pod',
@@ -990,7 +1136,7 @@ export function egressPod(
           imagePullPolicy: 'IfNotPresent',
           command: [
             'node',
-            ...(relays ? relayNodeFlags(memoryMib) : []),
+            ...(relays ? egressNodeFlags(input.role === 'runtime-proxy') : []),
             relays ? '/app/dist/egress-proxy.js' : '/app/dist/egress-probe.js',
           ],
           env: Object.entries(input.env).map(([name, value]) => ({ name, value })),

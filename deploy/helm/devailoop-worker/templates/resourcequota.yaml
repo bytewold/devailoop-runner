@@ -3,6 +3,15 @@
 # Caps what this namespace's pods may take together: a session pod may take runner.agent.memoryGi, and as many run at
 # once as the worker's concurrent-work setting (runner.resourceQuota.concurrentWork), plus a command or a check
 # beside each. The rest is the worker, the runner, BuildKit and headroom (runner.resourceQuota.otherMemoryGi).
+{{- $runtimeGi := 0 }}
+{{- $runtimePods := 0 }}
+# With a container runtime, each piece of work may also have its runtime pod and that pod's proxy and self-test, and its
+# session and command pods each have a bridge to it (384 MiB, as the runtime pod's gate) and a proxy of their own
+# (512 MiB): 3 GiB beside the runtime.
+{{- if include "devailoop-worker.runtimeImage" . }}
+{{- $runtimeGi = mul $q.concurrentWork (add (.Values.runner.containerRuntime.memoryGi | default 4) 3) }}
+{{- $runtimePods = mul $q.concurrentWork 3 }}
+{{- end }}
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -11,6 +20,6 @@ metadata:
     {{- include "devailoop-worker.labels" . | nindent 4 }}
 spec:
   hard:
-    limits.memory: {{ add (mul (mul $q.concurrentWork 2) .Values.runner.agent.memoryGi) $q.otherMemoryGi }}Gi
-    pods: {{ add (mul $q.concurrentWork 2) $q.otherPods | quote }}
+    limits.memory: {{ add (mul (mul $q.concurrentWork 2) .Values.runner.agent.memoryGi) $q.otherMemoryGi $runtimeGi }}Gi
+    pods: {{ add (mul $q.concurrentWork 2) $q.otherPods $runtimePods | quote }}
 {{- end }}

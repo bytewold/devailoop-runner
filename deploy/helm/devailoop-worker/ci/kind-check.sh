@@ -28,6 +28,7 @@ session_account_rule="a session pod runs as the session ServiceAccount"
 host_rule="a pod may not use the host's network, process or IPC namespace"
 privileged_rule="a container may not be privileged"
 volume_rule="a pod's volumes are emptyDir, or the worker's data claim"
+capability_rule="a container may not add capabilities"
 mount_rule="a pod mounts only a subPath of the worker's volume"
 
 # A pod as the runner makes it: its own name, the session ServiceAccount, no token, a volume it may have. It passes every rule,
@@ -131,6 +132,10 @@ refused "a pod that mounts the data volume without a subPath" "$mount_rule" crea
 refused "a pod that mounts the data volume with a subPath outside the Projects" "$mount_rule" create --dry-run=server -f <(pod devailoop-session-0123456789ab \
   "[{name: d, persistentVolumeClaim: {claimName: $claim}}]" "[{name: d, mountPath: /d, subPath: github-app}]")
 refused "a pod with the name of the worker's" "$own_name_rule" create --dry-run=server -f <(pod "$worker_pod")
+# With runner.containerRuntime on, what its daemon has is still no other pod's.
+refused "a session pod that adds SETUID" "$capability_rule" create --dry-run=server -f <(pod devailoop-session-0123456789ab | sed 's/drop: \[ALL\]/drop: [ALL], add: [SETUID]/')
+refused "a session pod with the host's /dev/net/tun" "$volume_rule" create --dry-run=server -f <(pod devailoop-session-0123456789ab \
+  "[{name: scratch, emptyDir: {}}, {name: tun, hostPath: {path: /dev/net/tun, type: CharDevice}}]")
 refused "a privileged pod" "$privileged_rule" create --dry-run=server -f <(pod devailoop-session-0123456789ab | sed -e 's/^spec:/spec:\n  hostUsers: false/' -e 's/allowPrivilegeEscalation: false/privileged: true/')
 refused "a pod on the host's network" "$host_rule" create --dry-run=server -f <(pod devailoop-session-0123456789ab | sed 's/^spec:/spec:\n  hostNetwork: true/')
 refused "a pod with the default ServiceAccount" "$session_account_rule" create --dry-run=server -f <(pod devailoop-session-0123456789ab | sed "s/serviceAccountName: .*/serviceAccountName: default/")
@@ -159,10 +164,10 @@ spec:
   containers:
     - name: main
       image: busybox:1.37
-      command: [sh, -c, "mkdir -p /data/projects/KIND/working-copies/KIND-1 /data/projects/KIND/working-copies/KIND-3 /data/projects/KIND/home /data/projects/KIND/transfer /data/projects/KIND/staging && ln -s ../../OTHER /data/projects/KIND/working-copies/KIND-2"]
+      command: [sh, -c, "mkdir -p /data/projects/KIND/working-copies/KIND-1 /data/projects/KIND/working-copies/KIND-3 /data/projects/KIND/home /data/projects/KIND/transfer /data/projects/KIND/staging /data/projects/KIND/homes/KIND-1 && touch /data/projects/KIND/homes/KIND-1/own-home-marker && ln -s ../../OTHER /data/projects/KIND/working-copies/KIND-2 && for t in 1 3; do d=/data/claude-configs/KIND/projects/-data-projects-KIND-working-copies-KIND-\$t; mkdir -p \$d && touch \$d/earlier.jsonl; done"]
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
       resources: {limits: {memory: 64Mi}}
-      volumeMounts: [{name: d, mountPath: /data/projects/KIND, subPath: projects/KIND}]
+      volumeMounts: [{name: d, mountPath: /data/projects/KIND, subPath: projects/KIND}, {name: d, mountPath: /data/claude-configs/KIND, subPath: claude-configs/KIND}]
   volumes: [{name: d, persistentVolumeClaim: {claimName: $claim}}]
 YAML
 )
@@ -193,7 +198,7 @@ tries=devailoop-engine-ffffffffffff
 allowed "the creation of the pod that tries the changes" create -f "$manifests/mount-tries.json"
 if kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$tries" --timeout=180s > /dev/null; then pass "the script ran to the end"; else fail "the script did not run to the end"; fi
 codes=$(kubectl -n "$ns" logs "$tries" 2>/dev/null)
-for name in see_other_copy make_other_copy make_entry rename_own_copy remove_own_copy rename_working_copies remove_working_copies rename_over_working_copies write_transfer rename_transfer rename_home make_staging stat_staging; do
+for name in see_other_copy make_other_copy make_entry rename_own_copy remove_own_copy rename_working_copies remove_working_copies rename_over_working_copies write_transfer rename_transfer rename_home make_staging stat_staging see_homes; do
   code=$(sed -n "s/^$name=//p" <<<"$codes")
   if [[ $code =~ ^[1-9][0-9]*$ ]]; then pass "$name fails (exit $code)"; else fail "$name: exit '$code'"; fi
 done
@@ -201,6 +206,34 @@ for name in write_own_copy write_home; do
   if [[ $(sed -n "s/^$name=//p" <<<"$codes") == 0 ]]; then pass "$name works"; else fail "$name does not work"; fi
 done
 cleanup $tries
+
+echo "== a session with its Ticket's own home has homes/<Ticket> where the Project's home is (docs/agent-security.md)"
+own_home=devailoop-engine-999999999999
+allowed "the creation of the pod with the Ticket's own home" create -f "$manifests/mount-tries-own-home.json"
+if kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$own_home" --timeout=180s > /dev/null; then pass "the script ran to the end"; else fail "the script did not run to the end"; fi
+codes=$(kubectl -n "$ns" logs "$own_home" 2>/dev/null)
+for name in see_homes rename_home; do
+  code=$(sed -n "s/^$name=//p" <<<"$codes")
+  if [[ $code =~ ^[1-9][0-9]*$ ]]; then pass "$name fails (exit $code)"; else fail "$name: exit '$code'"; fi
+done
+for name in sees_own_home write_home; do
+  if [[ $(sed -n "s/^$name=//p" <<<"$codes") == 0 ]]; then pass "$name works"; else fail "$name does not work"; fi
+done
+cleanup $own_home
+
+echo "== a session that asks for its own transcripts has no other Ticket's (runner protocol 14)"
+transcripts=devailoop-session-888888888888
+allowed "the creation of the pod with its own transcripts" create -f "$manifests/own-transcripts.json"
+if kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$transcripts" --timeout=180s > /dev/null; then pass "the script ran to the end"; else fail "the script did not run to the end"; fi
+codes=$(kubectl -n "$ns" logs "$transcripts" 2>/dev/null)
+for name in see_other_transcripts; do
+  code=$(sed -n "s/^$name=//p" <<<"$codes")
+  if [[ $code =~ ^[1-9][0-9]*$ ]]; then pass "$name fails (exit $code)"; else fail "$name: exit '$code'"; fi
+done
+for name in see_own_transcript write_own_transcript write_config_dir; do
+  if [[ $(sed -n "s/^$name=//p" <<<"$codes") == 0 ]]; then pass "$name works"; else fail "$name does not work"; fi
+done
+cleanup $transcripts
 
 echo "== what the runner must not reach"
 refused "the deletion of the worker pod" "$own_name_rule" delete pod "$worker_pod" --dry-run=server

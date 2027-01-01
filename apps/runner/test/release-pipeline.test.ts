@@ -138,10 +138,17 @@ describe.skipIf(!available)('the version of a release', () => {
 });
 
 describe.skipIf(!available)('the runner version against the code', () => {
-  const files = (core: string, worker: string, rel: string) => ({
-    core: `export const RECOMMENDED_RUNNER_VERSION = '${core}';`,
+  const files = (core: string, worker: string, rel: string, protocol = 11) => ({
+    core: `export const RECOMMENDED_RUNNER_VERSION = '${core}';\nexport const RECOMMENDED_RUNNER_PROTOCOL = 11;`,
+    protocol: `export const RUNNER_PROTOCOL_VERSION = ${protocol};`,
     worker: `    image: ghcr.io/x/devailoop-runner:${worker}@sha256:${'0'.repeat(64)}`,
     release: `    image: ghcr.io/x/devailoop-runner:${rel}@sha256:${'0'.repeat(64)}`,
+  });
+
+  it('refuses a release whose protocol the server does not name, which the Workers page relies on', () => {
+    const message = release.checkRunnerCode('0.9.2', files('0.9.2', '0.9.2', '0.9.2', 13)) ?? '';
+    expect(message).toContain('RECOMMENDED_RUNNER_PROTOCOL');
+    expect(message).toContain('is 11, and the runner speaks 13');
   });
 
   it('accepts a version all three name', () => {
@@ -158,7 +165,14 @@ describe.skipIf(!available)('the runner version against the code', () => {
   it('reads the real files', () => {
     const core = read('packages/core/src/runner-version.ts');
     const version = /RECOMMENDED_RUNNER_VERSION = '([^']+)'/.exec(core)?.[1] ?? '';
-    const files = { core, worker: read('deploy/worker/compose.yaml'), release: read('docker-compose.release.yml') };
+    // The protocol in the source runs ahead of the recommended release's until the next one is prepared.
+    const named = /RECOMMENDED_RUNNER_PROTOCOL = (\d+)/.exec(core)?.[1] ?? '';
+    const files = {
+      core,
+      protocol: `export const RUNNER_PROTOCOL_VERSION = ${named};`,
+      worker: read('deploy/worker/compose.yaml'),
+      release: read('docker-compose.release.yml'),
+    };
     expect(release.checkRunnerCode(version, files)).toBeUndefined();
   });
 });
@@ -782,6 +796,10 @@ describe.skipIf(!available)('the plan, run in a repository', () => {
       mkdirSync(dirname(join(work, file)), { recursive: true });
       writeFileSync(join(work, file), read(file));
     }
+    // As prepared for a release: the runner speaks the protocol the server names.
+    const named = /RECOMMENDED_RUNNER_PROTOCOL = (\d+)/.exec(read('packages/core/src/runner-version.ts'))?.[1] ?? '';
+    mkdirSync(join(work, 'apps/runner/src'), { recursive: true });
+    writeFileSync(join(work, 'apps/runner/src/protocol.ts'), `export const RUNNER_PROTOCOL_VERSION = ${named};\n`);
     git(work, 'tag', 'v0.2.0');
     sha = git(work, 'rev-parse', 'HEAD');
   });

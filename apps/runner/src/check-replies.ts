@@ -31,7 +31,7 @@ export type CheckPlatform = 'docker' | 'kubernetes';
  */
 function kubernetesAdvice(stderr: string, limits: AgentContainerSettings): string {
   if (/nested userns|setgroups/i.test(stderr))
-    return 'The node refuses the nested user namespace that the sandbox makes inside the pod. Ubuntu 26.04 nodes are unsupported for now: use nodes on Ubuntu 24.04. See docs/install.md, "Ubuntu 26.04 hosts".';
+    return 'The node refuses the nested user namespace that the sandbox makes inside the pod. Ubuntu 26.04 nodes are not supported: use nodes on Ubuntu 24.04. See docs/install.md, "Ubuntu 26.04 hosts".';
   if (/can'?t mount proc/i.test(stderr))
     return 'The pod runs in a user namespace with /proc unmasked already, so there is nothing to switch on: the node or its runtime does not support that. It needs Kubernetes 1.33+, containerd 2.0+ or CRI-O 1.25+, and Linux 6.3+ on the node.';
   if (

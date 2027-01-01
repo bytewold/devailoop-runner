@@ -1,10 +1,17 @@
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { DEFAULT_PORT_RANGE, PORT_FORWARD_HEADER_BYTES, decodePortHeader, type PortRange } from './protocol';
 
-export interface PortForwarderOptions {
-  /** The one address it dials: the sidecar's, pinned by the runner at session start. Never a name, never from the client. */
-  target: string;
+/**
+ * Where an accepted port leads. `target` is the one address it dials: the sidecar's, pinned by the runner at session start; never a
+ * name, never from the client. On Kubernetes the way there is the runtime pod's gate, so `dial` opens it (`egress/runtime-gate.ts`).
+ * The socket `dial` returns must allow a half-open connection, so that each side's end is passed on by itself.
+ */
+export type PortForwarderOptions = PortForwarderSettings & ({ target: string } | { dial: (port: number) => Socket });
+
+interface PortForwarderSettings {
   range?: PortRange;
+  /** Caps the kernel buffers of each socket dialled (`egress/socket-buffers.ts`); the accepted ones are unix sockets, which hold little. */
+  limit?: (socket: Socket) => void;
   maxConnections?: number;
   headerTimeoutMs?: number;
   idleTimeoutMs?: number;
@@ -24,13 +31,20 @@ export const FORWARDER_DEFAULTS = {
 
 const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 
+/** Dials `target`, which must be an address: a name could be made to point elsewhere. */
+function dialAddress(target: string): (port: number) => Socket {
+  if (!IPV4.test(target)) throw new Error(`the port forwarder's target must be an IPv4 address, not a name: ${target}`);
+  return (port) => connect({ host: target, port, allowHalfOpen: true });
+}
+
 /**
- * The server for the forward's socket. It carries TCP to `target` on the range only, for whoever connects to its socket, which is
+ * The server for the forward's socket. It carries TCP to where the options lead, on the range only, for whoever connects to its socket, which is
  * the session's own. A connection that does not start with a good header, or that would be the 129th, is closed at once.
+ * A half-close is passed on either way, and the other direction is carried until it finishes too (DAIL-3592). A client that has closed
+ * altogether looks the same as one that has half-closed, until something is written to it: the timers end what waits for a silent service.
  */
 export function createPortForwarder(options: PortForwarderOptions): Server {
-  const { target } = options;
-  if (!IPV4.test(target)) throw new Error(`the port forwarder's target must be an IPv4 address, not a name: ${target}`);
+  const dial = 'dial' in options ? options.dial : dialAddress(options.target);
   const range = options.range ?? DEFAULT_PORT_RANGE;
   const max = options.maxConnections ?? FORWARDER_DEFAULTS.maxConnections;
   const headerTimeout = options.headerTimeoutMs ?? FORWARDER_DEFAULTS.headerTimeoutMs;
@@ -54,7 +68,7 @@ export function createPortForwarder(options: PortForwarderOptions): Server {
     skipped = 0;
   };
 
-  return createServer((client) => {
+  return createServer({ allowHalfOpen: true }, (client) => {
     if (open >= max) return refuse(client, 'too many connections');
     open += 1;
     let upstream: Socket | undefined;
@@ -68,8 +82,22 @@ export function createPortForwarder(options: PortForwarderOptions): Server {
       client.destroy();
       upstream?.destroy();
     };
-    client.on('error', end);
-    client.on('close', end);
+    // An error is followed by the close.
+    client.on('error', () => undefined);
+    // What the client sent last may still be queued for the service: it goes first, and what the service still sends is dropped. The
+    // timers run on until `end`, with the service's idle timer on again: the client's went with its socket.
+    client.on('close', () => {
+      if (upstream?.writableEnded && !upstream.writableFinished && !upstream.destroyed) {
+        upstream.once('finish', end);
+        upstream.setTimeout(idleTimeout, end);
+        upstream.unpipe(client);
+        upstream.resume();
+      } else end();
+    });
+    // A client that finishes before it has sent a whole header has no use for a connection.
+    client.once('end', () => {
+      if (!upstream) end();
+    });
 
     const chunks: Buffer[] = [];
     let have = 0;
@@ -93,9 +121,21 @@ export function createPortForwarder(options: PortForwarderOptions): Server {
         return end();
       }
       const rest = all.subarray(PORT_FORWARD_HEADER_BYTES);
-      upstream = connect({ host: target, port: header.port });
-      upstream.on('error', end);
-      upstream.on('close', end);
+      upstream = dial(header.port);
+      options.limit?.(upstream);
+      // The service has finished its side, which the pipe passes on. A slow client may take the rest for longer than the service
+      // says nothing, so from here only the client's idle timer counts: it sees what goes either way.
+      upstream.on('end', () => upstream?.setTimeout(0));
+      // Reported by the close that follows.
+      upstream.on('error', () => undefined);
+      // A service that is gone altogether, not only finished: what the client still sends is read and dropped. Its connection is
+      // left to close when the client does, or by the timers: destroyed with something unread, or sent something once it is, the
+      // kernel would reset it and discard what a slow client has yet to receive (DAIL-3615).
+      upstream.on('close', () => {
+        if (!upstream?.readableEnded || client.destroyed) return end();
+        client.unpipe(upstream);
+        client.resume();
+      });
       upstream.once('connect', () => {
         if (ended) return;
         if (rest.length > 0) upstream?.write(rest);

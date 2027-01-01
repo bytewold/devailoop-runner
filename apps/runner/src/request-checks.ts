@@ -16,6 +16,32 @@ export const DATA_DIR = '/data';
 /** The working directory of a chat that has no working copy. A container gets an empty read-only one of its own, never this directory of the volume, which every Project shares. */
 export const CHAT_DIR = `${DATA_DIR}/${CHAT_WITHOUT_WORKING_COPY_DIR}`;
 
+/**
+ * Why a request's `ticketHome` is refused, or null. It goes only with a Ticket's working copy: a request that asks for the
+ * Ticket's own home is never given the Project's in its place. `cwd` has passed `cwdProblem`.
+ */
+export function ticketHomeProblem(ticketHome: unknown, cwd: string): string | null {
+  if (ticketHome === undefined || ticketHome === false) return null;
+  if (ticketHome !== true) return 'ticketHome must be true or false';
+  if (WORKING_COPY_PATTERN.test(cwd)) return null;
+  return `a Ticket's own home needs its working copy as the working directory, not ${cwd}`;
+}
+
+/** What a session asks to be given of its Project's transcripts (protocol 14): those of its working directory, or none. */
+export type SessionTranscripts = 'own' | 'none';
+
+/**
+ * Why a request's `transcripts` is refused, or null. `own` goes only with a Ticket's working copy, whose folder the runner
+ * names itself: a request that asks for its own is never given the Project's directory in its place. `cwd` has passed
+ * `cwdProblem`.
+ */
+export function transcriptsProblem(transcripts: unknown, cwd: string): string | null {
+  if (transcripts === undefined || transcripts === 'none') return null;
+  if (transcripts !== 'own') return 'transcripts must be "own" or "none"';
+  if (isWorkingCopy(cwd)) return null;
+  return `a session's own transcripts need a Ticket's working copy as the working directory, not ${cwd}`;
+}
+
 /** Why the allowed domains of a sandbox are refused, or null. */
 function domainsProblem(allowedDomains: unknown): string | null {
   if (
@@ -43,16 +69,21 @@ export function allowedEnv(env: Record<string, string>, profile: EngineProfile =
   return kept;
 }
 
+// The name is a Ticket Number, or `<code>-B<id>` for a branch merge's (`branchWorkingCopyName`), which is treated as a
+// Ticket's in every way: its own home and its own transcripts.
 const WORKING_COPY_PATTERN = new RegExp(
-  `^${DATA_DIR}/${PROJECTS_DIR}/([A-Z][A-Z0-9]*)/${WORKING_COPIES_DIR}/([A-Z][A-Z0-9]*)-[1-9][0-9]*$`,
+  `^${DATA_DIR}/${PROJECTS_DIR}/([A-Z][A-Z0-9]*)/${WORKING_COPIES_DIR}/([A-Z][A-Z0-9]*)-B?[1-9][0-9]*$`,
 );
 
 const RELEVANCE_CHECK_PATTERN = new RegExp(`^${DATA_DIR}/${RELEVANCE_CHECKS_DIR}/([A-Z][A-Z0-9]*)/[1-9][0-9]*$`);
 
+/** Whether `cwd` is the working copy of a Ticket or a branch merge, itself and not a folder in it. */
+export const isWorkingCopy = (cwd: string): boolean => WORKING_COPY_PATTERN.test(cwd);
+
 /**
  * Why a session's working directory is refused, or null. It is all its container gets of the
  * data volume besides what Claude Code itself needs, so it may only be a working copy of a
- * Ticket of the session's own Project (`project`, a code already checked), in that Project's
+ * Ticket or a branch merge of the session's own Project (`project`, a code already checked), in that Project's
  * directory, a relevance check's checkout of the default branch, or the empty
  * directory a chat on a Ticket without a working copy is answered from.
  */
@@ -70,7 +101,7 @@ export function cwdProblem(cwd: unknown, project: string): string | null {
   }
   const found = WORKING_COPY_PATTERN.exec(cwd);
   if (!found) {
-    return `the working directory must be a Ticket's working copy, ${DATA_DIR}/${PROJECTS_DIR}/<code>/${WORKING_COPIES_DIR}/<Ticket Number>, ${DATA_DIR}/${RELEVANCE_CHECKS_DIR}/<code>/<question id>, or ${DATA_DIR}/${CHAT_WITHOUT_WORKING_COPY_DIR}`;
+    return `the working directory must be a Ticket's working copy, ${DATA_DIR}/${PROJECTS_DIR}/<code>/${WORKING_COPIES_DIR}/<Ticket Number> (or <code>-B<id> for a branch merge), ${DATA_DIR}/${RELEVANCE_CHECKS_DIR}/<code>/<question id>, or ${DATA_DIR}/${CHAT_WITHOUT_WORKING_COPY_DIR}`;
   }
   const [, homeProject, ticketProject] = found;
   if (homeProject !== ticketProject)

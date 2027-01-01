@@ -17,6 +17,7 @@ export const MUST_FAIL = [
   'rename_home',
   'make_staging',
   'stat_staging',
+  'see_homes',
 ];
 export const MUST_SUCCEED = ['write_own_copy', 'write_home'];
 
@@ -40,6 +41,24 @@ t rename_transfer mv $D/transfer $D/moved
 t rename_home mv $D/home $D/moved
 t make_staging mkdir $D/staging
 t stat_staging stat $D/staging
+t see_homes stat $D/homes
 t write_own_copy touch $D/working-copies/${own}/file
 t write_home touch $D/home/file
+`;
+
+/** The same for the transcripts (runner protocol 14), in a session that asked for its own. */
+export const TRANSCRIPTS_MUST_FAIL = ['see_other_transcripts'];
+export const TRANSCRIPTS_MUST_SUCCEED = ['see_own_transcript', 'write_own_transcript', 'write_config_dir'];
+
+/**
+ * `dir` is the Project's Claude Code directory, `own` the transcript folder of the container's working copy, which holds
+ * `earlier.jsonl`, `other` that of another Ticket.
+ */
+export const transcriptTries = (dir: string, own: string, other: string): string => `
+t() { n=$1; shift; "$@" >/dev/null 2>&1; echo "$n=$?"; }
+D=${dir}
+t see_other_transcripts stat $D/projects/${other}
+t see_own_transcript test -f $D/projects/${own}/earlier.jsonl
+t write_own_transcript touch $D/projects/${own}/later.jsonl
+t write_config_dir touch $D/.claude.json
 `;

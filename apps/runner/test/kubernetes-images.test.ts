@@ -583,6 +583,85 @@ describe('images in a registry', () => {
     ).toMatch(/another DevAILoop instance/);
   });
 
+  describe('a registry that cannot be read when the runner is bound', () => {
+    /** Another instance's Environment image is in the path, and the registry fails while `down` says so. */
+    function sharedPath(call: 'repositories' | 'tags' | 'manifest' | 'labels' = 'repositories') {
+      const reg = fakeRegistry();
+      reg.put('dl/inst/devailoop-env-7', 'abc', { 'devailoop.instance': 'instance-a', 'devailoop.owner': 'owner-1' });
+      const registry = { down: true };
+      const real = reg.client[call] as (...args: unknown[]) => Promise<unknown>;
+      reg.client[call] = (async (...args: unknown[]) => {
+        if (registry.down) throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') });
+        return real(...args);
+      }) as never;
+      const warned: string[] = [];
+      const t = setup(reg, undefined, { instance: () => 'instance-b', warn: (line) => void warned.push(line) });
+      return { ...t, registry, warned };
+    }
+
+    it.each(['repositories', 'tags', 'manifest', 'labels'] as const)(
+      'warns, once, that the check was not made when %s fails',
+      async (call) => {
+        const t = sharedPath(call);
+        expect(await t.images.otherInstances('instance-b')).toEqual([]);
+        await t.images.otherInstances('instance-b');
+        expect(t.warned).toHaveLength(1);
+        expect(t.warned[0]).toContain('reg:5000 could not be checked');
+        expect(t.warned[0]).toContain('connect ECONNREFUSED');
+      },
+    );
+
+    it('warns that a registry which does not list its repositories cannot be checked', async () => {
+      const t = sharedPath();
+      t.registry.down = false;
+      t.reg.client.repositories = async () => null;
+      expect(await t.images.otherInstances('instance-b')).toEqual([]);
+      expect(t.warned).toEqual([expect.stringContaining('does not list its repositories')]);
+    });
+
+    it('checks again before a build, and refuses it when another instance is there', async () => {
+      const t = sharedPath();
+      await t.images.otherInstances('instance-b');
+      t.registry.down = false;
+      const reply = await t.images.ensureAgentBase(sdk, t.context);
+      expect(reply).toMatchObject({ built: false, reason: expect.stringContaining('instance-a') });
+      expect(t.buildctl.calls).toHaveLength(0);
+      expect(t.warned.at(-1)).toContain('instance-a');
+    });
+
+    it('checks again before pruning, and removes nothing when another instance is there', async () => {
+      const t = sharedPath();
+      await t.images.otherInstances('instance-b');
+      t.registry.down = false;
+      expect(await t.images.pruneEnvironmentImages({})).toEqual({ removed: [] });
+      expect(t.reg.removed).toEqual([]);
+    });
+
+    it('builds again once the other instance’s images are gone', async () => {
+      const t = sharedPath();
+      t.registry.down = false;
+      expect((await t.images.ensureAgentBase(sdk, t.context))?.built).toBe(false);
+      t.reg.repos.delete('dl/inst/devailoop-env-7');
+      expect((await t.images.ensureAgentBase(sdk, t.context))?.built).toBe(true);
+    });
+
+    it('does not hold up a build while the check still cannot be made', async () => {
+      const t = sharedPath();
+      await t.images.otherInstances('instance-b');
+      expect((await t.images.ensureAgentBase(sdk, t.context))?.built).toBe(true);
+      expect(t.warned).toHaveLength(1);
+    });
+
+    it('looks only until the path was once read in full', async () => {
+      const reg = fakeRegistry();
+      const listed = vi.spyOn(reg.client, 'repositories');
+      const t = setup(reg, undefined, { instance: () => 'instance-b' });
+      await t.images.otherInstances('instance-b');
+      await t.images.ensureAgentBase(sdk, t.context);
+      expect(listed).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('leaves the image alone when the sandbox check fails', async () => {
     const t = setup(undefined, undefined, { checkSandbox: async () => ({ available: false, reason: 'no bwrap' }) });
     const reply = await t.images.ensureAgentBase(sdk, t.context);
@@ -823,6 +902,20 @@ describe('the registry client', () => {
     });
     expect(await client.tags('a/b')).toEqual(['x', 'y']);
     expect(await client.repositories()).toEqual(['r1', 'r2']);
+  });
+
+  it('does not read a registry that fails as one with no labels or no list', async () => {
+    const client = createRegistryClient({
+      host: 'r',
+      fetch: async (url) => new Response('', { status: url.includes('_catalog') ? 429 : 500 }),
+    });
+    const manifest = {
+      body: Buffer.from(JSON.stringify({ config: { digest: `sha256:${'0'.repeat(64)}` } })),
+      mediaType: 'application/vnd.oci.image.manifest.v1+json',
+      digest: '',
+    };
+    await expect(client.labels('a', manifest)).rejects.toThrow('answered 500');
+    await expect(client.repositories()).rejects.toThrow('answered 429');
   });
 
   it('works out a digest from the bytes and tells deleting is not allowed', async () => {

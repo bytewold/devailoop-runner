@@ -1,5 +1,4 @@
-// The worker's entrypoint, built into the image that deploy/worker/compose.yaml builds on the
-// customer's PC (the compose file carries a copy of this file; a test keeps them equal). It enrols
+// The worker's entrypoint, built into the worker's image. It enrols
 // the worker if need be, fetches the worker bundle from the server, installs the Agent SDK from
 // npm at the version the bundle's manifest names, and runs the bundle. Nothing here is secret.
 // The bundle is run only when the release's signature on it verifies against the public keys pinned below (or the
@@ -31,13 +30,13 @@ const exporting = process.argv[2] === 'setup-github' && process.argv.includes('-
 const bundlesDir = exporting ? mkdtempSync(join(tmpdir(), 'devailoop-export-')) : join(runtimeDir, 'bundle');
 const credentialFile = join(secretsDir, 'worker-credential', 'credential.json');
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
-// The release keys that sign worker-release.json (deploy/worker/signing-keys.json; a test keeps every copy equal to it).
+// The release keys that sign worker-release.json: DevAILoop's own, used unless DEVAILOOP_BUNDLE_PUBLIC_KEYS gives others.
 const PINNED_KEYS = [{"keyId":"a4926c25e7630ae8","publicKey":"MCowBQYDK2VwAyEAQ/UqmNZPEEqqhE0zYx9kuSHYb5HqMhQQDdXeSWj1Mz8="},{"keyId":"2e982e381c7f7b1b","publicKey":"MCowBQYDK2VwAyEAYlQAwiFcVRmJ31Lga/CYFB4Ruq+s/f/kFuswqU8JCb0="}]; // devailoop-pinned-keys
 const SIGNED_CONTEXT = 'devailoop-worker-release-v1\n';
 const checkOff = env.DEVAILOOP_BUNDLE_SIGNATURE?.trim() === 'off';
 const floorFile = join(secretsDir, 'worker-bundle-floor');
 const REFUSALS = {
-  'no-pinned-keys': 'this worker trusts no release key (set DEVAILOOP_BUNDLE_PUBLIC_KEYS for a fork, or DEVAILOOP_BUNDLE_SIGNATURE=off for development).',
+  'no-pinned-keys': "this worker trusts no release key (DEVAILOOP_BUNDLE_PUBLIC_KEYS must list the public keys that verify your server's worker code; leave it unset to trust DevAILoop's own).",
   'no-signature': 'the server sent no signature for the worker code.',
   'unknown-key': 'the worker code is signed with a key this worker does not trust.',
   'bad-signature': 'the signature on the worker code does not verify.',

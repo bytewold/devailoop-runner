@@ -19,17 +19,18 @@ export type EnvironmentBuildState = (typeof ENVIRONMENT_BUILD_STATES)[number];
 /*
  * The check below reads a Dockerfile as BuildKit's parser does (frontend/dockerfile/parser): wherever the two read it
  * differently, a second FROM or a parser directive can be hidden from the check.
+ * The exports here are copied into apps/web/src/lib/environment-risks.ts.
  */
 
 /** What BuildKit trims from the start of a line (Go's unicode.IsSpace). trim() takes U+FEFF too, and leaves U+0085. */
 const SPACE = '[\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
-const LEADING_SPACE = new RegExp(`^${SPACE}+`);
-const BLANK_OR_COMMENT = new RegExp(`^${SPACE}*(?:#|$)`);
+export const LEADING_SPACE = new RegExp(`^${SPACE}+`);
+export const BLANK_OR_COMMENT = new RegExp(`^${SPACE}*(?:#|$)`);
 /** A line ending in one backslash, then at most spaces and tabs, is continued. After two backslashes or more it is not. */
-const CONTINUATION = /(^|[^\\])\\[ \t]*$/;
+export const CONTINUATION = /(^|[^\\])\\[ \t]*$/;
 
 /** The lines as BuildKit splits them: at each "\n", with the "\r"s before it dropped, and without a byte-order mark. */
-function linesOf(dockerfile: string): string[] {
+export function linesOf(dockerfile: string): string[] {
   // The lookbehind tries each run of "\r" once, so that a long one cannot make the check slow.
   return dockerfile
     .replace(/^\uFEFF/, '')
@@ -182,10 +183,24 @@ export function agentHomeOf(dataDir: string, projectCode: string): string {
   return `${projectDirOf(dataDir, projectCode)}/${HOME_DIR}`;
 }
 
+/** Where each Ticket's own Agent home is, in its Project's directory: `projects/<code>/homes/<Ticket Number>`. */
+export const TICKET_HOMES_DIR = 'homes';
+
+/** The Agent homes of a Project's Tickets, given the data directory. */
+export function ticketHomesOf(dataDir: string, projectCode: string): string {
+  return `${projectDirOf(dataDir, projectCode)}/${TICKET_HOMES_DIR}`;
+}
+
+/** A Ticket's own Agent home, given the data directory: what only that Ticket's sessions and commands may change. */
+export function ticketHomeOf(dataDir: string, ticketNumber: string): string {
+  return `${ticketHomesOf(dataDir, projectCodeOfTicket(ticketNumber))}/${assertPathSegment(ticketNumber, 'The Ticket Number')}`;
+}
+
 /**
  * Where each Project's Claude Code directory is, in the data directory: `claude-configs/<code>`.
  * It is Claude Code's CLAUDE_CONFIG_DIR in the Project's sessions, holding their transcripts, so
- * no session of one Project has another's transcripts anywhere it can reach.
+ * no session of one Project has another's transcripts anywhere it can reach. A session's container
+ * has only the transcript folder of its own working directory in it (runner protocol 14).
  */
 export const CLAUDE_CONFIGS_DIR = 'claude-configs';
 
@@ -193,6 +208,20 @@ export const CLAUDE_CONFIGS_DIR = 'claude-configs';
 export function claudeConfigOf(dataDir: string, projectCode: string): string {
   return `${dataDir.replace(/\/+$/, '')}/${CLAUDE_CONFIGS_DIR}/${assertPathSegment(projectCode, 'The Project code')}`;
 }
+
+/** The folder of a Claude Code directory that holds the transcripts, one folder in it for each working directory. */
+export const TRANSCRIPTS_DIR = 'projects';
+
+/**
+ * How Claude Code names the folder of a session's transcript in `projects`: after its working directory, every other
+ * character a dash. A name past 200 characters it would shorten, which a working directory of the runner's never reaches.
+ * A test of the worker's runs Claude Code to keep this so.
+ */
+export const transcriptFolderName = (cwd: string): string => cwd.replace(/[^a-zA-Z0-9]/g, '-');
+
+/** The folder of the transcripts of sessions working in `cwd`, in the Claude Code directory `claudeDir`. */
+export const transcriptFolderOf = (claudeDir: string, cwd: string): string =>
+  `${claudeDir}/${TRANSCRIPTS_DIR}/${transcriptFolderName(cwd)}`;
 
 /**
  * Where every Project's sessions kept Claude Code's directory before each Project had its own.
@@ -208,6 +237,14 @@ export const HOME_DIR = 'home';
 
 /** Where the worker leaves what the Project's sessions may read but not write, in its Project's directory. */
 export const TRANSFER_DIR = 'transfer';
+
+/**
+ * The working copy of a branch merge: a name no Ticket has (a Ticket Number ends in a number, this in `B<id>`), which
+ * still belongs to the Project, so that the working copy, the sandboxed git's directory and the bundles made for it are
+ * the Project's own and no other Project's merge can read them. The runner accepts it as a working directory
+ * (`WORKING_COPY_PATTERN` in its request-checks.ts): a change of the name needs a change there and a runner release.
+ */
+export const branchWorkingCopyName = (projectCode: string, branchId: number) => `${projectCode}-B${branchId}`;
 
 /** The code of the Project a Ticket Number belongs to: everything before the last dash. */
 export function projectCodeOfTicket(ticketNumber: string): string {

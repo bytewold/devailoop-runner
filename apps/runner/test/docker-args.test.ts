@@ -706,13 +706,14 @@ describe("what a session container may rename in its Project's directory (DAIL-2
     const chat = mountsFor('/data/chat-without-working-copy');
     expect(chat).toEqual([
       'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
-      'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
+      // It keeps no transcript, so it has none of the Project's (protocol 14).
+      'type=tmpfs,target=/data/claude-configs/SHOP,tmpfs-size=256m,tmpfs-mode=1777',
       'type=volume,source=v,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
       'type=tmpfs,target=/data/chat-without-working-copy,tmpfs-size=1m,tmpfs-mode=0555,readonly',
     ]);
     expect(mountsFor('/data/relevance-checks/SHOP/abc')).toEqual([
       'type=tmpfs,target=/data,tmpfs-size=1m,tmpfs-mode=0555',
-      'type=volume,source=v,target=/data/claude-configs/SHOP,volume-subpath=claude-configs/SHOP,volume-nocopy',
+      'type=tmpfs,target=/data/claude-configs/SHOP,tmpfs-size=256m,tmpfs-mode=1777',
       'type=volume,source=v,target=/data/projects/SHOP/home,volume-subpath=projects/SHOP/home,volume-nocopy',
       'type=volume,source=v,target=/data/relevance-checks/SHOP/abc,volume-subpath=relevance-checks/SHOP/abc,volume-nocopy',
     ]);

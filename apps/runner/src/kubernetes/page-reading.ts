@@ -12,6 +12,15 @@ import { type PodSettings, egressPod } from './pod-spec';
 
 /** How long the proxy has to begin listening, and the self-test to answer. */
 const PROXY_START_MS = 20_000;
+/** What a session pod's bridge is given once it runs: the runtime's gate, the token it asks for, and the runtime's proxy. */
+export interface RuntimeKey {
+  gate: string;
+  token: string;
+  proxy: string;
+  /** Published ports are forwarded: the bridge makes their socket, and the session gets the forward's variables. */
+  ports: boolean;
+}
+
 export const PROBE_LIMIT_MS = 30_000;
 
 const SEE_DOCS = 'see docs/kubernetes-worker.md';
@@ -48,11 +57,14 @@ export interface KubernetesPageReadingDeps {
     pod(input: { name: string; spec: SessionSpec | CommandSpec; proxy: string }): V1Pod | { problem: string };
     /** The Secret the runtime pod's gate reads its token from (named like the pod). */
     secret(name: string, token: string): V1Secret;
-    /** Waits until the runtime pod's sidecar answers and its gate runs; its address, or why it did not start (or null when `stopped`). */
+    /**
+     * Waits until the runtime pod's sidecar answers and its gate runs; its address (and why its published ports are not forwarded,
+     * when they are not), or why it did not start (or null when `stopped`).
+     */
     started(
       name: string,
       stopped: () => boolean,
-    ): Promise<{ ip: string } | { problem: string; refusal?: ContainerRuntimeRefusal } | null>;
+    ): Promise<{ ip: string; portForwardOff?: string } | { problem: string; refusal?: ContainerRuntimeRefusal } | null>;
   };
   /**
    * Starts the pod of a session or of a command (a Test step's), with the proxy variables in its environment; `name` is the name
@@ -66,7 +78,7 @@ export interface KubernetesPageReadingDeps {
       net: PageReadingNetwork;
       env: Record<string, string>;
       spec: SessionSpec | CommandSpec;
-      runtime?: { gate: string; token: string };
+      runtime?: RuntimeKey;
     },
     events: RunEvents,
   ): RunningContainer;
@@ -336,7 +348,7 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
       // own API key, a child could post the working copy there; with a Local LLM, the address check is skipped for it). The runtime
       // pod's policy reaches a proxy with the Project's site list and no model endpoint, and the session pod reaches the runtime
       // only through its gate, which asks for a token only this session's pod is given (DAIL-2649).
-      let runtimeKey: { gate: string; token: string } | undefined;
+      let runtimeKey: RuntimeKey | undefined;
       if (spec.containerRuntime && deps.runtime) {
         const runtimeSetupFailed = (detail: string) =>
           refuse('not-configured', `Not configured: the container runtime's network could not be set up: ${detail}`);
@@ -368,6 +380,8 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
             env: {
               DEVAILOOP_EGRESS_PROXY: runtimeProxy.address,
               DEVAILOOP_EGRESS_MODEL: '',
+              // Its pods may ask the cluster's DNS, which the daemon's child containers use (the chart's policy).
+              DEVAILOOP_EGRESS_DNS: 'open',
               DEVAILOOP_EGRESS_FORBIDDEN: [net.proxy, ...(deps.forbidden ?? [])].join(','),
               ...(refused ? { DEVAILOOP_EGRESS_REFUSED: refused } : {}),
             },
@@ -413,7 +427,24 @@ export function createKubernetesPageReading(deps: KubernetesPageReadingDeps) {
               up ? up.refusal : { code: 'container-runtime-unavailable', reason: 'failed' },
             ),
           );
-        runtimeKey = { gate: `${up.ip}:${RUNTIME_GATE_PORT}`, token };
+        // The runtime works without the forward: the Run is told why it has none, as on a Docker worker.
+        const { portForwardOff } = up;
+        if (portForwardOff !== undefined) {
+          log(`${sessionName}: the port forward is off: ${portForwardOff}`);
+          if (command)
+            events.stderr(
+              Buffer.from(
+                `Published ports are not reachable from the shell: ${portForwardOff}; run clients inside a container instead\n`,
+              ),
+            );
+          else events.notice?.({ kind: 'port-forward-unavailable', reason: portForwardOff });
+        }
+        runtimeKey = {
+          gate: `${up.ip}:${RUNTIME_GATE_PORT}`,
+          token,
+          proxy: runtimeProxy.address,
+          ports: portForwardOff === undefined,
+        };
       }
 
       log(`${sessionName}: page reading through the proxy pod ${proxyName} at ${started.address}`);

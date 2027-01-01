@@ -1,6 +1,7 @@
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { createMirrorFront } from './mirror-front';
+import { RELAY_SOCKET_BUFFER_BYTES, loadSocketBuffers } from './socket-buffers';
 
 // The mirror's front as a program, run in its own container of the runner's image, one for each session. Its settings are in the environment:
 //   DEVAILOOP_MIRROR_SESSION   the session, named in every log line
@@ -32,7 +33,10 @@ if (
   process.exit(2);
 }
 
+// The addon is beside the program in the runner's image.
+const buffers = loadSocketBuffers(new URL('./socket-buffers.node', import.meta.url));
 const server = createMirrorFront({
+  ...(buffers ? { limit: buffers.limit(RELAY_SOCKET_BUFFER_BYTES) } : {}),
   session: DEVAILOOP_MIRROR_SESSION,
   upstream: { host: upstreamHost, port: Number(upstreamPort) },
   ratePerSecond: rate,

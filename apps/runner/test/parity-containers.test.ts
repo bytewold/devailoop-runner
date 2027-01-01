@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { allowedEnv, sessionRunArgs } from '../src/docker-args';
 
-// Checklist item 1, 2, 3 and 5 with the runner on (docs/agent-security.md): what a session's container is given,
+// Checklist item 1, 2, 3 and 5 with the runner on (docs/agent-security-internals.md): what a session's container is given,
 // whatever engine runs in it. The opt-in end-to-end run is DEVAILOOP_PARITY_RUNNER=1 (apps/worker/test/parity).
 describe('what a session container holds, for the checklist', () => {
   const args = sessionRunArgs({

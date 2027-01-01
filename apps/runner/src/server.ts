@@ -16,6 +16,9 @@ import {
   allowedEnv,
   commandListsProblem,
   cwdProblem,
+  ticketHomeProblem,
+  transcriptsProblem,
+  isWorkingCopy,
   localLlmCheckProblem,
   urlCheckProblem,
 } from './request-checks';
@@ -217,7 +220,10 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     if (typeof request.project !== 'string' || !PROJECT_CODE_PATTERN.test(request.project)) {
       return refuse('a session must name its Project by its code');
     }
-    const problem = cwdProblem(request.cwd, request.project);
+    const problem =
+      cwdProblem(request.cwd, request.project) ??
+      ticketHomeProblem(request.ticketHome, request.cwd) ??
+      transcriptsProblem(request.transcripts, request.cwd);
     if (problem || !Array.isArray(request.args) || request.args.some((arg) => typeof arg !== 'string')) {
       return refuse(problem ?? 'the arguments must be a list of strings');
     }
@@ -241,6 +247,8 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         args: request.args,
         profile,
         readOnly: request.readOnly === true,
+        ...(request.ticketHome ? { ticketHome: true } : {}),
+        ...(request.transcripts ? { transcripts: request.transcripts } : {}),
         ...(request.pageReading ? { pageReading: { sites: request.pageReading.sites } } : {}),
         ...(request.containerRuntime ? { containerRuntime: containerRuntimeOf(request.containerRuntime) } : {}),
       },
@@ -261,6 +269,12 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         },
       },
     );
+
+    if (request.transcripts === undefined && isWorkingCopy(request.cwd)) {
+      log(
+        `${run.name}: the request says nothing of transcripts, so the session has the Project's whole Claude Code directory; update the worker`,
+      );
+    }
 
     const onFrame = (type: number, payload: Buffer) => {
       if (type === Frame.stdin) run.write(payload);
@@ -291,7 +305,10 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     const refuse = (message: string) => refuseWith(socket, message);
     if (typeof request.project !== 'string' || !PROJECT_CODE_PATTERN.test(request.project))
       return refuse('a command must name its Project by its code');
-    const problem = cwdProblem(request.cwd, request.project) ?? commandListsProblem(request);
+    const problem =
+      cwdProblem(request.cwd, request.project) ??
+      ticketHomeProblem(request.ticketHome, request.cwd) ??
+      commandListsProblem(request);
     if (problem) return refuse(problem);
     {
       const wanted = pageReadingRequestProblem(request) ?? containerRuntimeRequestProblem(request);
@@ -310,6 +327,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
         allowedDomains: request.allowedDomains,
         denyRead: request.denyRead,
         ...(request.denyWrite ? { denyWrite: request.denyWrite } : {}),
+        ...(request.ticketHome ? { ticketHome: true } : {}),
         ...(request.pageReading ? { pageReading: { sites: request.pageReading.sites } } : {}),
         ...(request.containerRuntime ? { containerRuntime: containerRuntimeOf(request.containerRuntime) } : {}),
       },
@@ -371,6 +389,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
       return refuse('a container must name its Project by its code');
     const problem =
       cwdProblem(request.cwd, request.project) ??
+      ticketHomeProblem(request.ticketHome, request.cwd) ??
       (typeof request.readOnly === 'boolean' ? null : 'readOnly must be true or false');
     if (problem) return refuse(problem);
     if (!(await imageAllowed(socket, request))) return;
@@ -386,7 +405,13 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     };
     socket.on('close', release);
     const started = await backend.startEngineContainer(
-      { project: request.project, image: request.image || undefined, cwd: request.cwd, readOnly: request.readOnly },
+      {
+        project: request.project,
+        image: request.image || undefined,
+        cwd: request.cwd,
+        readOnly: request.readOnly,
+        ...(request.ticketHome ? { ticketHome: true } : {}),
+      },
       abort.signal,
       ({ outOfMemory, machineMemory }) => {
         engineContainers.delete(handle);
@@ -624,7 +649,9 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
           request.kind === 'engine-container' ||
           request.kind === 'build-image' ||
           request.kind === 'check-local-llm' ||
-          request.kind === 'check-url';
+          request.kind === 'check-url' ||
+          // The base image's name is shared too. An older worker asks for it before it has said its instance.
+          (request.kind === 'ensure-base-image' && (request as { instance?: unknown }).instance !== undefined);
         if (makes) {
           // What the worker sends while the instance is looked at is held, then handed to whatever serves the request.
           const held: [number, Buffer][] = [];
@@ -660,8 +687,8 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
                 updates: updater.updates(),
                 backend: backend.kind,
                 containerRuntimeMode: (() => {
-                  // A Kubernetes runner gives no runtime, whatever is set (see `NO_CONTAINER_RUNTIME`).
-                  if (backend.kind === 'kubernetes') return 'none';
+                  // The Kubernetes runner has conditions of its own (the chart's), and has no privileged runtime.
+                  if (backend.kind === 'kubernetes') return backend.containerRuntimeMode ?? 'none';
                   const found = containerRuntimeSettings(process.env);
                   return 'settings' in found ? found.settings.mode : 'none';
                 })(),

@@ -3,12 +3,14 @@ import { fileURLToPath } from 'node:url';
 import {
   HOME_DIR,
   PROJECTS_DIR,
+  TICKET_HOMES_DIR,
   TRANSFER_DIR,
   WORKING_COPIES_DIR,
   agentHomeOf,
   homeDenyWrite,
   claudeConfigOf,
   projectDirOf,
+  transcriptFolderOf,
   URL_CHECK_SCRIPT,
 } from '@devailoop/runner-shared';
 import { DEFAULT_NPM_REGISTRY, mirrorSettings, type BaseSources } from './mirrors';
@@ -21,6 +23,7 @@ import {
   cwdProblem,
   localLlmCheckProblem,
   urlCheckProblem,
+  type SessionTranscripts,
 } from './request-checks';
 
 export { DATA_DIR, allowedEnv, commandListsProblem, cwdProblem, localLlmCheckProblem, urlCheckProblem };
@@ -220,6 +223,10 @@ function fixedOptions(
 /** The Project's Agent home as a part of the data volume, which every session of the Project mounts read-write. */
 export const homePartOf = (project: string): string => `${PROJECTS_DIR}/${project}/${HOME_DIR}`;
 
+/** A Ticket's own Agent home as a part of the data volume. */
+export const ticketHomePartOf = (project: string, ticket: string): string =>
+  `${PROJECTS_DIR}/${project}/${TICKET_HOMES_DIR}/${ticket}`;
+
 /**
  * What a session sees of its Project's directory (DAIL-2764), as paths below the data directory, parent before child: the
  * Agent home read-write, `transfer` (what the worker leaves for the session to read) and `working-copies` read-only, and the
@@ -230,12 +237,17 @@ export const homePartOf = (project: string): string => `${PROJECTS_DIR}/${projec
  * the working copy, which under `srt` (it binds the two separately) it always was, so installs copy and nothing is lost.
  * `cwd` must be a Ticket's working copy or a folder in it; any other place in the Project's directory is refused, never given
  * the Project's directory whole. Null for a `cwd` outside the Project's directory.
+ *
+ * With `ticketHome` (protocol 13) the home is the working copy's Ticket's own (`source`), mounted where the Project's home
+ * is (`path`): HOME, the sandbox's rules and what tools wrote down about their home (pnpm's store path) stay valid, and no
+ * other Ticket's session can change what this one finds there.
  */
 export function projectParts(
   project: string,
   cwd: string,
   readOnly: boolean,
-): { path: string; readOnly: boolean; empty?: true }[] | null {
+  ticketHome = false,
+): { path: string; source?: string; readOnly: boolean; empty?: true }[] | null {
   const dir = projectDirOf(DATA_DIR, project);
   if (cwd !== dir && !cwd.startsWith(`${dir}/`)) return null;
   const rel = cwd.slice(dir.length + 1).split('/');
@@ -245,7 +257,11 @@ export function projectParts(
     );
   const below = (path: string) => `${PROJECTS_DIR}/${project}/${path}`;
   return [
-    { path: homePartOf(project), readOnly: false },
+    {
+      path: homePartOf(project),
+      ...(ticketHome ? { source: ticketHomePartOf(project, rel[1]) } : {}),
+      readOnly: false,
+    },
     { path: below(TRANSFER_DIR), readOnly: true },
     // An empty directory, never the volume's `working-copies`: the session sees no other Ticket's working copy (DAIL-2776).
     { path: below(WORKING_COPIES_DIR), readOnly: true, empty: true },
@@ -253,14 +269,42 @@ export function projectParts(
   ];
 }
 
+/** The size limit of the temporary Claude Code directory of a container; a session leaves a few kilobytes in it. */
+export const CLAUDE_DIR_SCRATCH_SIZE = '256m';
+
+/**
+ * What a container gets of its Project's Claude Code directory, as paths below the data directory. `whole` is the Project's
+ * directory, with every Ticket's transcripts: only for a session in a working copy whose request says nothing of them, from a
+ * worker older than protocol 14. Every other container gets an empty temporary directory in its place, and in that one
+ * `folder`, the transcripts of its working directory, when it asked for its own.
+ */
+export function claudeDirParts(input: {
+  configDir: string;
+  project: string;
+  cwd: string;
+  transcripts: SessionTranscripts | undefined;
+  /** Whether `cwd` is in a working copy of the Project's (`projectParts`). */
+  inWorkingCopy: boolean;
+}): { dir: string; whole: boolean; folder?: string } {
+  const dir = `${input.configDir}/${input.project}`;
+  if (input.transcripts === 'own') {
+    // Never the Project's directory where the session's own transcripts were asked for.
+    if (!input.inWorkingCopy)
+      throw new Error(`A session's own transcripts need a Ticket's working copy, not ${input.cwd}.`);
+    return { dir, whole: false, folder: transcriptFolderOf(dir, input.cwd) };
+  }
+  return { dir, whole: input.transcripts === undefined && input.inWorkingCopy };
+}
+
 /**
  * What a session sees of the data volume: an empty, read-only tmpfs over all of it, and on it
- * only the Project's own Claude Code directory (its transcripts, which the sandbox closes to the
- * Agent's commands) and the Project's own parts (`projectParts`). Its sandbox lets the session write only in the
- * home and its own working copy. No other Project's transcripts, home or working copy, no mirror, nothing else. Each is at
- * the same path as in the worker: session resume depends on stable paths. HOME and CLAUDE_CONFIG_DIR are set to the
- * Project's own here, so the worker cannot choose others. With `readOnly` (a code review) the working copy is read-only, as a
- * second layer under the sandbox's own `denyWrite`; the home stays writable.
+ * only its part of the Project's own Claude Code directory (`claudeDirParts`: the transcripts of its own working copy, which
+ * the sandbox closes to the Agent's commands) and the Project's own parts (`projectParts`). Its sandbox lets the session write
+ * only in the home and its own working copy. No other Project's transcripts, home or working copy, no other Ticket's
+ * transcripts, no mirror, nothing else. Each is at the same path as in the worker (session resume depends on stable paths),
+ * but for a Ticket's own home (`ticketHome`), stored in `homes/<Ticket Number>` and mounted where the Project's is. HOME and
+ * CLAUDE_CONFIG_DIR are set to the Project's own here, so the worker cannot choose others. With `readOnly` (a code review) the working copy is read-only, as a second layer under
+ * the sandbox's own `denyWrite`; the home stays writable.
  */
 function sessionDataOptions(
   dataVolume: string,
@@ -268,16 +312,35 @@ function sessionDataOptions(
   cwd: string,
   profile: EngineProfile = profileOf(),
   readOnly = false,
+  ticketHome = false,
+  // No default: a session's absent `transcripts` is not the same as `none`.
+  transcripts: SessionTranscripts | undefined,
 ): string[] {
-  const part = (path: string, ro = false) => [
+  const part = (path: string, ro = false, source = path) => [
     '--mount',
-    `type=volume,source=${dataVolume},target=${DATA_DIR}/${path},volume-subpath=${path},volume-nocopy${ro ? ',readonly' : ''}`,
+    `type=volume,source=${dataVolume},target=${DATA_DIR}/${path},volume-subpath=${source},volume-nocopy${ro ? ',readonly' : ''}`,
   ];
-  const parts = cwd === CHAT_DIR ? null : projectParts(project, cwd, readOnly);
+  const parts = cwd === CHAT_DIR ? null : projectParts(project, cwd, readOnly, ticketHome);
+  // Never the Project's home where the Ticket's own was asked for.
+  if (ticketHome && !parts) throw new Error(`A Ticket's own home needs its working copy, not ${cwd}.`);
+  const claude = claudeDirParts({
+    configDir: profile.configDir,
+    project,
+    cwd,
+    transcripts,
+    inWorkingCopy: parts !== null,
+  });
   return [
     '--mount',
     `type=tmpfs,target=${DATA_DIR},tmpfs-size=1m,tmpfs-mode=0555`,
-    ...part(`${profile.configDir}/${project}`),
+    ...(claude.whole
+      ? part(claude.dir)
+      : [
+          // Writable to the Agent's user, which Claude Code runs as: it keeps its own settings and state there.
+          '--mount',
+          `type=tmpfs,target=${DATA_DIR}/${claude.dir},tmpfs-size=${CLAUDE_DIR_SCRATCH_SIZE},tmpfs-mode=1777`,
+          ...(claude.folder ? part(claude.folder) : []),
+        ]),
     // A chat or a relevance check has no working copy of the Project's, but HOME is its home: that, and no more of the Project's directory.
     ...(parts ? [] : part(homePartOf(project))),
     // A chat without a working copy gets an empty read-only directory of its own, never the volume's, which every Project shares.
@@ -287,7 +350,7 @@ function sessionDataOptions(
         ? parts.flatMap((p) =>
             p.empty
               ? ['--mount', `type=tmpfs,target=${DATA_DIR}/${p.path},tmpfs-size=1m,tmpfs-mode=0555,readonly`]
-              : part(p.path, p.readOnly),
+              : part(p.path, p.readOnly, p.source),
           )
         : part(cwd.slice(DATA_DIR.length + 1), readOnly)),
     '--env',
@@ -313,7 +376,7 @@ export function dockerVersionProblem(version: string): string | null {
  * the host; `DOCKER_CONFIG` would take the runner's own configuration away). They are given on the command line instead; none
  * is a secret. `realDocker.spawn` leaves them out of the client's environment.
  */
-export const DOCKER_CLIENT_ENV = ['DOCKER_HOST', 'DOCKER_CONFIG'];
+export const DOCKER_CLIENT_ENV = ['DOCKER_HOST', 'DOCKER_CONFIG', 'BUILDX_CONFIG'];
 
 /** `--env` for each variable of a session, by name so values stay off the command line, except those the docker client reads. */
 export const envOptions = (env: Record<string, string>): string[] =>
@@ -343,10 +406,14 @@ export function sessionRunArgs(input: {
   profile?: EngineProfile;
   /** The working directory is mounted read-only (a code review). */
   readOnly?: boolean;
+  /** The home is the working copy's Ticket's own (protocol 13). */
+  ticketHome?: boolean;
   /** A page-reading session: the network it runs on, whose only other member is its egress proxy. */
   pageReading?: PageReadingNetwork;
   /** A container runtime's bridge socket (protocol 9): its volume, mounted read-only. */
   runtimeSocket?: string;
+  /** What the session asked for of its transcripts (protocol 14); absent from an older worker. */
+  transcripts?: SessionTranscripts;
 }): string[] {
   return [
     'run',
@@ -355,7 +422,15 @@ export function sessionRunArgs(input: {
     input.name,
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
     ...(input.pageReading ? pageReadingNetworkOptions(input.pageReading) : []),
-    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, input.profile, input.readOnly),
+    ...sessionDataOptions(
+      input.dataVolume,
+      input.project,
+      input.cwd,
+      input.profile,
+      input.readOnly,
+      input.ticketHome,
+      input.transcripts,
+    ),
     ...runtimeSocketOptions(input.runtimeSocket),
     '--workdir',
     input.cwd,
@@ -456,6 +531,8 @@ export function commandRunArgs(input: {
   denyRead: string[];
   /** Paths the command may not change besides the home's protected ones (the Test command's working copy entries). */
   denyWrite?: string[];
+  /** The home is the working copy's Ticket's own (protocol 13). */
+  ticketHome?: boolean;
   /** A command behind the egress proxy (protocol 8): the network it runs on, and the variables that name the proxy and the sidecar (by name only). */
   pageReading?: PageReadingNetwork;
   env?: Record<string, string>;
@@ -470,7 +547,7 @@ export function commandRunArgs(input: {
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
     ...(input.pageReading ? pageReadingNetworkOptions(input.pageReading) : []),
     ...envOptions(input.env ?? {}),
-    ...sessionDataOptions(input.dataVolume, input.project, input.cwd),
+    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, undefined, false, input.ticketHome, 'none'),
     ...runtimeSocketOptions(input.runtimeSocket),
     '--workdir',
     input.cwd,
@@ -499,13 +576,23 @@ export function engineContainerRunArgs(input: {
   instance?: string;
   cwd: string;
   readOnly: boolean;
+  /** The home is the working copy's Ticket's own (protocol 13). */
+  ticketHome?: boolean;
 }): string[] {
   return [
     'run',
     '--name',
     input.name,
     ...fixedOptions(input.dataVolume, input.instance, input.limits),
-    ...sessionDataOptions(input.dataVolume, input.project, input.cwd, undefined, input.readOnly),
+    ...sessionDataOptions(
+      input.dataVolume,
+      input.project,
+      input.cwd,
+      undefined,
+      input.readOnly,
+      input.ticketHome,
+      'none',
+    ),
     '--workdir',
     input.cwd,
     '--entrypoint',
@@ -766,12 +853,16 @@ export function egressNetworkCreateArgs(input: { name: string; owner: string; in
 }
 
 /**
- * The memory of an egress proxy's container. 128 MiB serves an agent's own requests, but a container runtime pulling
- * several large images at once through it passes that: Node's buffers are not counted against its heap limit and are freed
- * only when the collector runs, so its resident size follows the throughput, not the heap. A session with a runtime gets more.
+ * The memory of an egress proxy's container. It holds what the kernel may queue in the proxy's sockets, which counts against the
+ * limit (`MAX_TUNNELS` in runner-shared's egress/proxy.ts has the figures), beside Node. Both proxies hold the same sockets, so
+ * they get the same memory; a container runtime's, which relays image pulls, also has the larger heap (`egressNodeFlags`): Node's
+ * buffers are not counted against its heap limit and are freed only when the collector runs, so its resident size follows the
+ * throughput, not the heap.
  */
-export const EGRESS_MEMORY_MIB = 128;
+export const EGRESS_MEMORY_MIB = 512;
 export const EGRESS_RUNTIME_MEMORY_MIB = 512;
+/** The memory of a self-test's container, which relays nothing. */
+export const EGRESS_PROBE_MEMORY_MIB = 128;
 
 /**
  * The Node flags that keep a relay's resident size well under its container's memory: a heap of a quarter of it and a
@@ -782,6 +873,10 @@ export const relayNodeFlags = (memoryMib: number): string[] => [
   `--max-old-space-size=${Math.floor(memoryMib / 4)}`,
   '--max-semi-space-size=1',
 ];
+
+/** The Node flags of an egress proxy. A session's own keeps the heap of a 128 MiB relay: it is its sockets that need the rest. */
+export const egressNodeFlags = (containerRuntime: boolean): string[] =>
+  relayNodeFlags(containerRuntime ? EGRESS_RUNTIME_MEMORY_MIB : 128);
 
 /** What a container of the runner's own image needs to run a program of it, as nobody and with nothing: shared by the proxy and the probe. */
 const egressContainerOptions = (input: {
@@ -803,9 +898,9 @@ const egressContainerOptions = (input: {
   '--security-opt',
   'no-new-privileges',
   '--memory',
-  `${input.memoryMib ?? EGRESS_MEMORY_MIB}m`,
+  `${input.memoryMib ?? EGRESS_PROBE_MEMORY_MIB}m`,
   '--memory-swap',
-  `${input.memoryMib ?? EGRESS_MEMORY_MIB}m`,
+  `${input.memoryMib ?? EGRESS_PROBE_MEMORY_MIB}m`,
   // Node's own threads and its resolver's pool are about 15; a connection is a socket, not a thread.
   '--pids-limit',
   '64',
@@ -839,7 +934,7 @@ export function egressProxyRunArgs(input: {
     '--entrypoint',
     'node',
     input.image,
-    ...relayNodeFlags(memoryMib),
+    ...egressNodeFlags(input.containerRuntime ?? false),
     '/app/dist/egress-proxy.js',
   ];
 }

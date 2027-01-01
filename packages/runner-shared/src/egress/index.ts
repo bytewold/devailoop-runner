@@ -7,4 +7,6 @@ export * from './proxy';
 export * from './probe';
 export * from './mirror-front';
 export * from './runtime-gate';
+export * from './socket-buffers';
+export * from './outside-buffers';
 export * from './network-wait';

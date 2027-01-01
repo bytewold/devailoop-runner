@@ -2,22 +2,32 @@
 {{- $r := .Values.runner }}
 {{- $host := include "devailoop-worker.runnerRegistry" . }}
 {{- $mirrorCa := $r.mirrorCa | default "" }}
-{{- if and $mirrorCa (contains "PRIVATE KEY-----" $mirrorCa) }}{{ fail "runner.mirrorCa holds a private key: give only the authority's certificate, never its key." }}{{ end }}
-{{- if and $mirrorCa (not (contains "-----BEGIN CERTIFICATE-----" $mirrorCa)) }}{{ fail "runner.mirrorCa must be the certificate as PEM text, not a path or base64: use --set-file runner.mirrorCa=ca.pem" }}{{ end }}
+{{- $registryCa := $r.registry.ca | default "" }}
+{{- $trustedCa := include "devailoop-worker.trustedCa" . }}
+{{- range $value, $pem := dict "runner.mirrorCa" $mirrorCa "runner.registry.ca" $registryCa }}
+{{- if and $pem (contains "PRIVATE KEY-----" $pem) }}{{ fail (printf "%s holds a private key: give only the authority's certificate, never its key." $value) }}{{ end }}
+{{- if and $pem (not (contains "-----BEGIN CERTIFICATE-----" $pem)) }}{{ fail (printf "%s must be the certificate as PEM text, not a path or base64: use --set-file %s=ca.pem" $value $value) }}{{ end }}
+{{- end }}
 {{- range $r.extraEnv }}
 {{- if eq .name "DEVAILOOP_MIRROR_CA" }}{{ fail "Remove DEVAILOOP_MIRROR_CA from runner.extraEnv and set runner.mirrorCa (--set-file runner.mirrorCa=ca.pem): BuildKit needs the certificate too, and extraEnv does not reach it." }}{{ end }}
+{{- if and $trustedCa (has .name (list "NODE_EXTRA_CA_CERTS" "SSL_CERT_DIR")) }}{{ fail (printf "Remove %s from runner.extraEnv: with runner.registry.ca or runner.mirrorCa set, the chart sets it. Put your authorities' certificates in those values." .name) }}{{ end }}
 {{- end }}
-{{- if $mirrorCa }}
-# The company's certificate authority for the mirrors (runner.mirrorCa): the runner builds it into devailoop-agent-base,
-# and BuildKit trusts it (buildkit.yaml). A certificate is public, so this is no Secret.
+{{- if $trustedCa }}
+# The company's certificate authorities (runner.registry.ca, runner.mirrorCa). Certificates are public, so this is no
+# Secret.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "devailoop-worker.runnerName" . }}-mirror-ca
+  name: {{ include "devailoop-worker.runnerName" . }}-ca
   labels:
     {{- include "devailoop-worker.labels" . | nindent 4 }}
 data:
-  ca.pem: {{ $mirrorCa | quote }}
+  # What the runner and BuildKit (buildkit.yaml) trust.
+  trusted.pem: {{ $trustedCa | quote }}
+  {{- with $mirrorCa }}
+  # What the runner builds into devailoop-agent-base: the mirrors' authority only.
+  mirrors.pem: {{ . | quote }}
+  {{- end }}
 ---
 {{- end }}
 # The runner's own identity: the only ServiceAccount with a token. Its Role is limited to this namespace.
@@ -116,7 +126,7 @@ metadata:
 spec:
   replicas: 1
   # One runner is also what keeps Projects' builds apart in the one BuildKit: the runner builds one at a time and clears
-  # BuildKit's cache when the owner changes (DAIL-2685), which two runners could not do between them.
+  # BuildKit's cache when the owner changes, which two runners could not do between them.
   # Two runners at once would delete each other's session pods as leftovers.
   strategy:
     type: Recreate
@@ -134,8 +144,8 @@ spec:
         {{- if not $r.registry.existingSecret }}
         checksum/secret: {{ include (print $.Template.BasePath "/runner-secret.yaml") . | sha256sum }}
         {{- end }}
-        {{- if $mirrorCa }}
-        checksum/mirror-ca: {{ $mirrorCa | sha256sum }}
+        {{- if $trustedCa }}
+        checksum/ca: {{ list $registryCa $mirrorCa | toJson | sha256sum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -233,8 +243,36 @@ spec:
             - name: DEVAILOOP_MIRROR_CA
               valueFrom:
                 configMapKeyRef:
-                  name: {{ include "devailoop-worker.runnerName" . }}-mirror-ca
-                  key: ca.pem
+                  name: {{ include "devailoop-worker.runnerName" . }}-ca
+                  key: mirrors.pem
+            {{- end }}
+            {{- if $trustedCa }}
+            # The registry's certificate: the runner's registry client (Node) reads what BuildKit pushed,
+            - name: NODE_EXTRA_CA_CERTS
+              value: /trusted-ca/trusted.pem
+            # and buildctl fetches the registry's tokens itself (Go reads this folder as well as the image's own bundle).
+            - name: SSL_CERT_DIR
+              value: /trusted-ca
+            {{- end }}
+            {{- with include "devailoop-worker.runtimeImage" . }}
+            # The container runtime (runner.containerRuntime): the image the admission policy allows its daemon to be.
+            - name: DEVAILOOP_CONTAINER_RUNTIME_IMAGE
+              value: {{ . | quote }}
+            - name: DEVAILOOP_CONTAINER_RUNTIME_MEMORY
+              value: "{{ $r.containerRuntime.memoryGi | default 4 }}g"
+            - name: DEVAILOOP_CONTAINER_RUNTIME_DISK
+              value: "{{ $r.containerRuntime.diskGi | default 20 }}g"
+            # Published ports forwarded to the Run's shell. On unless turned off; a release without the key has it on.
+            - name: DEVAILOOP_CONTAINER_RUNTIME_PORTS
+              value: {{ ternary "off" "on" (and (hasKey $r.containerRuntime "publishedPorts") (not $r.containerRuntime.publishedPorts)) | quote }}
+            {{- with $r.containerRuntime.cpus }}
+            - name: DEVAILOOP_CONTAINER_RUNTIME_CPUS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $r.containerRuntime.seccomp }}
+            - name: DEVAILOOP_CONTAINER_RUNTIME_SECCOMP
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
             - name: DEVAILOOP_AGENT_MEMORY
               value: "{{ $r.agent.memoryGi }}g"
@@ -273,6 +311,11 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/devailoop-runner
+            {{- if $trustedCa }}
+            - name: trusted-ca
+              mountPath: /trusted-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -284,6 +327,14 @@ spec:
             items:
               - key: config.json
                 path: config.json
+        {{- if $trustedCa }}
+        - name: trusted-ca
+          configMap:
+            name: {{ include "devailoop-worker.runnerName" . }}-ca
+            items:
+              - key: trusted.pem
+                path: trusted.pem
+        {{- end }}
       {{- if not (include "devailoop-worker.sharedClaim" .) }}
       affinity:
         # The worker's claim is ReadWriteOnce: next to the worker, so that session pods (on this node) can mount it.

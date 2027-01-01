@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bindInstanceInContainer, helloInContainer, runCommandInContainer } from '../src/client';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import type { KubeApi } from '../src/kubernetes/api';
-import { createKubernetesRunner } from '../src/kubernetes/start';
+import { createKubernetesRunner, kubernetesContainerRuntime } from '../src/kubernetes/start';
 
 const env = {
   DEVAILOOP_NAMESPACE: 'w',
@@ -200,24 +200,94 @@ describe('starting the Kubernetes runner with the network check', () => {
 });
 
 describe('a container runtime on the Kubernetes runner', () => {
-  const runtimeEnv = { DEVAILOOP_RUNNER_IMAGE: 'runner:1', DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'dind-rootless:1' };
+  const image = `docker:27.5-dind-rootless@sha256:${'a'.repeat(64)}`;
+  const runtimeEnv = {
+    DEVAILOOP_RUNNER_IMAGE: 'runner:1',
+    DEVAILOOP_CONTAINER_RUNTIME_IMAGE: image,
+    DEVAILOOP_NETWORK_POLICY: 'on',
+  };
   beforeEach(() => {
     vi.stubGlobal('fetch', async () => new Response('{}', { status: 404 }));
-    vi.stubEnv('DEVAILOOP_CONTAINER_RUNTIME_IMAGE', runtimeEnv.DEVAILOOP_CONTAINER_RUNTIME_IMAGE);
   });
   afterEach(() => {
     vi.unstubAllGlobals();
-    vi.unstubAllEnvs();
   });
 
-  it('is refused at once, with no pod made, even when the operator names its image', async () => {
+  const modeOf = async (change: Record<string, string>) => {
+    const found = await start(change, fakeApi({ accepted: true }));
+    if (!('server' in found)) throw new Error(found.problem);
+    await new Promise<void>((resolve) => found.server.listen(0, '127.0.0.1', resolve));
+    try {
+      const hello = await helloInContainer(`127.0.0.1:${(found.server.address() as AddressInfo).port}`);
+      return 'containerRuntimeMode' in hello ? hello.containerRuntimeMode : undefined;
+    } finally {
+      found.server.close();
+    }
+  };
+
+  it('is offered, rootless, where the chart turned it on', async () => {
+    expect(await modeOf(runtimeEnv)).toBe('rootless');
+    expect(await modeOf({ DEVAILOOP_RUNNER_IMAGE: 'runner:1' })).toBe('none');
+  });
+
+  it('forwards published ports only where the chart says so', () => {
+    const off = (value?: string) => {
+      const found = kubernetesContainerRuntime(
+        { ...runtimeEnv, ...(value === undefined ? {} : { DEVAILOOP_CONTAINER_RUNTIME_PORTS: value }) },
+        'on',
+      );
+      if (!('settings' in found)) throw new Error(found.off);
+      return found.settings.portForwardOff;
+    };
+    expect(off('on')).toBeUndefined();
+    expect(off('off')).toContain('runner.containerRuntime.publishedPorts');
+    // A chart older than the runner sets nothing: its policy would refuse the pod that reserves the ports.
+    expect(off()).toContain('update the chart');
+  });
+
+  it('takes its settings from the chart’s variables', () => {
+    expect(
+      kubernetesContainerRuntime(
+        {
+          ...runtimeEnv,
+          DEVAILOOP_CONTAINER_RUNTIME_MEMORY: '6g',
+          DEVAILOOP_CONTAINER_RUNTIME_SECCOMP: 'unconfined',
+        },
+        'on',
+      ),
+    ).toMatchObject({ settings: { image, memory: '6g', mode: 'rootless', unconfined: true } });
+  });
+
+  it('is off without the chart’s value, an image by digest, or NetworkPolicies', () => {
+    const off = (change: Record<string, string>, policy: 'on' | 'off' | 'unset' = 'on') => {
+      const found = kubernetesContainerRuntime({ ...runtimeEnv, ...change }, policy === 'unset' ? undefined : policy);
+      return 'off' in found ? found.off : null;
+    };
+    expect(off({ DEVAILOOP_CONTAINER_RUNTIME_IMAGE: '' })).toContain('runner.containerRuntime.enabled');
+    expect(off({ DEVAILOOP_CONTAINER_RUNTIME_IMAGE: 'docker:dind-rootless' })).toContain('by digest');
+    expect(off({}, 'off')).toContain('NetworkPolicies');
+    expect(off({}, 'unset')).toContain('NetworkPolicies');
+  });
+
+  it.each(['500m', '1500m', '0', 'two'])('is off with a CPU limit of %s, which would otherwise be no limit', (cpus) => {
+    expect(kubernetesContainerRuntime({ ...runtimeEnv, DEVAILOOP_CONTAINER_RUNTIME_CPUS: cpus }, 'on')).toEqual({
+      off: expect.stringContaining(`must be a number of CPUs above 0, such as 2 or 1.5, not "${cpus}"`),
+    });
+  });
+
+  it('takes a CPU limit given as a number', () => {
+    expect(kubernetesContainerRuntime({ ...runtimeEnv, DEVAILOOP_CONTAINER_RUNTIME_CPUS: '1.5' }, 'on')).toMatchObject({
+      settings: { cpus: '1.5' },
+    });
+  });
+
+  it('is refused at once, with no pod made, while it is off', async () => {
     const fake = fakeApi({ accepted: true });
-    const found = await start(runtimeEnv, fake);
+    const found = await start({ DEVAILOOP_RUNNER_IMAGE: 'runner:1' }, fake);
     if (!('server' in found)) throw new Error(found.problem);
     await new Promise<void>((resolve) => found.server.listen(0, '127.0.0.1', resolve));
     const address = `127.0.0.1:${(found.server.address() as AddressInfo).port}`;
     try {
-      expect(await helloInContainer(address)).toMatchObject({ backend: 'kubernetes', containerRuntimeMode: 'none' });
       await bindInstanceInContainer(address, 'instance-1');
       const result = await runCommandInContainer(
         address,
@@ -236,7 +306,7 @@ describe('a container runtime on the Kubernetes runner', () => {
       expect(result).toEqual({
         kind: 'failed',
         code: 'container-runtime-unavailable',
-        reason: expect.stringContaining('The container runtime is not available: Kubernetes workers cannot run one'),
+        reason: expect.stringContaining('it is not turned on for this Kubernetes worker'),
       });
       expect(fake.calls).not.toContain('createPod');
       expect(fake.calls).not.toContain('createSecret');

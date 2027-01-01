@@ -1,8 +1,8 @@
 {{- if .Values.seccompProfile }}
-{{- fail "seccompProfile was renamed in chart 0.2.0: use seccomp.type and seccomp.localhostProfile (see docs/kubernetes-worker.md, \"The sandbox\")" }}
+{{- fail "seccompProfile was renamed: use seccomp.type and seccomp.localhostProfile (see docs/kubernetes-worker.md, \"The sandbox\")" }}
 {{- end }}
 {{- if .Values.appArmorProfile }}
-{{- fail "appArmorProfile was renamed in chart 0.2.0: use appArmor.type and appArmor.localhostProfile (see docs/kubernetes-worker.md, \"The sandbox\")" }}
+{{- fail "appArmorProfile was renamed: use appArmor.type and appArmor.localhostProfile (see docs/kubernetes-worker.md, \"The sandbox\")" }}
 {{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -162,6 +162,11 @@ spec:
             {{- else }}
             - name: DEVAILOOP_RUNNER
               value: "off"
+            {{- end }}
+            {{- if include "devailoop-worker.runtimeImage" . }}
+            # The worker's opt-in to the container runtime its runner gives (runner.containerRuntime).
+            - name: DEVAILOOP_CONTAINER_RUNTIME
+              value: "yes"
             {{- end }}
             # Outside /data, so that no rename on the data volume can swap or detach them (docs/kubernetes-worker.md).
             - name: DEVAILOOP_RUNTIME_DIR

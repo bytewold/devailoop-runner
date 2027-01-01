@@ -1,7 +1,7 @@
 import type { V1Pod, V1Secret } from '@kubernetes/client-node';
 import type { Readable, Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import type { ContainerRuntimeSettings } from '../src/container-runtime';
+import { PORT_RANGE_SCRIPT, type ContainerRuntimeSettings, portForwardEnv } from '../src/container-runtime';
 import type { RunEvents } from '../src/backend';
 import { DEFAULT_CONTAINER_SETTINGS } from '../src/docker-args';
 import type { KubernetesImages } from '../src/kubernetes-images';
@@ -996,12 +996,26 @@ describe('the Kubernetes backend', () => {
     });
 
     const envOf = (pod: V1Pod) => Object.fromEntries(pod.spec!.containers[0]!.env!.map((e) => [e.name, e.value ?? '']));
-    const withRuntime = (probe = '{"failures":[]}\n', hooks: Hooks = {}) => {
-      const made = withProxy(probe, { containerRuntime: { settings: runtimeSettings } }, hooks);
+    /** What the daemon's namespaces say of its ports when the forward's range is set (`PORT_RANGE_SCRIPT`). */
+    const RANGE_SET = 'range=40000 40099 \nreserved=40000-40099\n';
+    const withRuntime = (
+      probe = '{"failures":[]}\n',
+      hooks: Hooks = {},
+      settings = {},
+      range = RANGE_SET,
+      extra: Partial<Parameters<typeof createKubernetesBackend>[0]> = {},
+    ) => {
+      const containerRuntime = { settings: { ...runtimeSettings, ...settings } };
+      const made = withProxy(probe, { containerRuntime, ...extra }, hooks);
       // The key is delivered by exec into the bridge, with the key on standard input.
       const delivered: { pod: string; container?: string; command: string[]; text: string }[] = [];
       const exec = made.cluster.api.exec;
       made.cluster.api.exec = async (pod, command, io) => {
+        if (io.container === 'container-runtime') {
+          made.cluster.execs.push({ pod, command });
+          io.stdout.write(Buffer.from(range));
+          return { exit: Promise.resolve(0), close: () => {} };
+        }
         if (io.container !== 'runtime-bridge') return exec(pod, command, io);
         let text = '';
         for await (const chunk of io.stdin!) text += chunk.toString();
@@ -1011,6 +1025,10 @@ describe('the Kubernetes backend', () => {
       return { ...made, delivered };
     };
     const runtimeSpec = { ...pageSpec, containerRuntime: { kind: 'docker-api' as const } };
+    const clientConfig = (proxy: string) =>
+      JSON.stringify({
+        proxies: { default: { httpsProxy: proxy, noProxy: 'localhost,127.0.0.1,::1' } },
+      });
 
     it('runs the container runtime in a pod of its own, with the bridge as the only part of it in the session pod', async () => {
       const { cluster, backend, created, delivered } = withRuntime();
@@ -1047,8 +1065,15 @@ describe('the Kubernetes backend', () => {
       expect(cluster.secrets.get(container.name)?.stringData).toMatchObject({
         DOCKER_HOST: 'unix:///run/devailoop-runtime/docker.sock',
         TESTCONTAINERS_RYUK_DISABLED: 'true',
+        DOCKER_CONFIG: '/run/devailoop-runtime/docker',
+        BUILDX_CONFIG: '/dev/shm/devailoop-buildx',
       });
-      expect(cluster.secrets.get(container.name)?.stringData).not.toHaveProperty('TESTCONTAINERS_HOST_OVERRIDE');
+      // The daemon was made to publish in the forward's range, and was asked whether it does: the session gets the forward.
+      expect(runtimePod.spec!.securityContext!.sysctls).toEqual([
+        { name: 'net.ipv4.ip_local_reserved_ports', value: '40000-40099' },
+      ]);
+      expect(cluster.execs.find((e) => e.pod === runtimePod.metadata!.name)?.command).toContain(PORT_RANGE_SCRIPT);
+      expect(cluster.secrets.get(container.name)?.stringData).toMatchObject(portForwardEnv());
 
       // The token is in the runtime pod's own Secret, delivered to the bridge on standard input, and nowhere else.
       const secret = cluster.secrets.get(runtimePod.metadata!.name!)!;
@@ -1060,7 +1085,8 @@ describe('the Kubernetes backend', () => {
       expect(delivered[0]).toMatchObject({
         pod: container.name,
         container: 'runtime-bridge',
-        text: `${token}\n10.9.9.9:2376\n`,
+        // The runtime's proxy (the second made), not the session's (10.1.2.3): containers and builds have no other way out.
+        text: `${token}\n10.9.9.9:2376\n${clientConfig('http://10.1.2.4:3128')}\nports\n`,
       });
       expect(delivered[0]!.command.join(' ')).not.toContain(token);
       const everywhereElse = JSON.stringify([
@@ -1080,6 +1106,111 @@ describe('the Kubernetes backend', () => {
       expect(await run.done).toMatchObject({ code: 0 });
       expect(cluster.pods.size).toBe(0);
       expect(cluster.secrets.size).toBe(0);
+    });
+
+    it.each([
+      [
+        'the daemon’s range is another',
+        {},
+        'range=32768 60999 \nreserved=40000-40099\n',
+        "dockerd's port range is 32768-60999, not 40000-40099",
+        true,
+      ],
+      [
+        'the chart does not turn it on',
+        { portForwardOff: 'the Helm chart does not turn it on' },
+        undefined,
+        'the Helm chart does not turn it on',
+        false,
+      ],
+    ])(
+      'runs the runtime without the port forward, and says why, when %s',
+      async (_why, settings, range, reason, asked) => {
+        const { cluster, backend, created, delivered } = withRuntime(undefined, {}, settings, range);
+        const notices: unknown[] = [];
+        const container = backend.runSession(runtimeSpec, {
+          ...recorder().events,
+          notice: (notice) => notices.push(notice),
+        });
+        await vi.waitFor(() => expect(delivered).toHaveLength(1));
+        expect(notices).toEqual([{ kind: 'port-forward-unavailable', reason }]);
+        const env = cluster.secrets.get(container.name)!.stringData!;
+        expect(env.DOCKER_HOST).toBe('unix:///run/devailoop-runtime/docker.sock');
+        for (const name of Object.keys(portForwardEnv())) expect(env).not.toHaveProperty(name);
+        // No ports' socket for the bridge to make.
+        expect(delivered[0]!.text.endsWith('\n\n')).toBe(true);
+        const runtimePod = created.find((pod) => pod.metadata!.name!.includes('-runtime-'))!;
+        // An older chart's policy refuses the sysctl: it is only there when the chart turned the forward on.
+        expect(runtimePod.spec!.securityContext!.sysctls !== undefined).toBe(asked);
+        expect(cluster.execs.some((e) => e.command.includes(PORT_RANGE_SCRIPT))).toBe(asked);
+        container.remove();
+      },
+    );
+
+    /** What the exec that reads the daemon's range does, when it is not to answer it. */
+    type RangeExec = () => ReturnType<KubeApi['exec']>;
+    const exited = (code: number | null, stderr = ''): KubeApi['exec'] => {
+      return async (_pod, _command, io) => {
+        io.stderr.write(Buffer.from(stderr));
+        return { exit: Promise.resolve(code), close: () => {} };
+      };
+    };
+    /** A session with a runtime whose range exec is `rangeExec`: it must start all the same, without the forward, and say why. */
+    const startsWithoutForward = async (rangeExec: KubeApi['exec'], reason: string) => {
+      const { cluster, backend, delivered } = withRuntime(undefined, {}, {}, undefined, { portRangeReadMs: 30 });
+      const exec = cluster.api.exec;
+      cluster.api.exec = async (pod, command, io) =>
+        io.container === 'container-runtime' ? rangeExec(pod, command, io) : exec(pod, command, io);
+      const notices: unknown[] = [];
+      const container = backend.runSession(runtimeSpec, {
+        ...recorder().events,
+        notice: (notice) => notices.push(notice),
+      });
+      await vi.waitFor(() => expect(cluster.attached.has(container.name)).toBe(true));
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      expect(notices).toEqual([
+        { kind: 'port-forward-unavailable', reason: `dockerd's port range could not be read (${reason})` },
+      ]);
+      const env = cluster.secrets.get(container.name)!.stringData!;
+      expect(env.DOCKER_HOST).toBe('unix:///run/devailoop-runtime/docker.sock');
+      for (const name of Object.keys(portForwardEnv())) expect(env).not.toHaveProperty(name);
+      expect(delivered[0]!.text.endsWith('\n\n')).toBe(true);
+      container.remove();
+    };
+
+    it.each([
+      ['the script fails', exited(1, 'dockerd is not running\nat somewhere'), 'dockerd is not running'],
+      ['the stream closes with no exit code', exited(null), 'no output'],
+      [
+        'the exec is refused',
+        async () => {
+          throw new Error('the connection was refused\nat somewhere');
+        },
+        'the connection was refused',
+      ],
+    ] satisfies [string, KubeApi['exec'], string][])(
+      'runs the runtime without the port forward when %s as the daemon’s range is read',
+      async (_why, rangeExec, reason) => startsWithoutForward(rangeExec, reason),
+    );
+
+    it('gives the read of the range up when it is not answered in time, and closes the exec', async () => {
+      const close = vi.fn();
+      const unanswered: RangeExec = async () => ({ exit: new Promise<number | null>(() => {}), close });
+      await startsWithoutForward(unanswered, 'no answer in time');
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+
+    it('closes an exec of the range that opens only after the read was given up', async () => {
+      const close = vi.fn();
+      let open!: () => void;
+      const late = new Promise<void>((resolve) => (open = resolve));
+      await startsWithoutForward(async () => {
+        await late;
+        return { exit: new Promise<number | null>(() => {}), close };
+      }, 'no answer in time');
+      expect(close).not.toHaveBeenCalled();
+      open();
+      await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
     });
 
     // DAIL-2649: a child container of the runtime is NATed to the address of the pod it runs in, and the proxy cannot tell it from
@@ -1127,7 +1258,23 @@ describe('the Kubernetes backend', () => {
         DEVAILOOP_EGRESS_MODEL: '',
         DEVAILOOP_EGRESS_REFUSED: 'api.anthropic.com:443',
         DEVAILOOP_EGRESS_FORBIDDEN: '10.1.2.3:3128',
+        // Its pod asks the cluster's DNS, so a name that resolves there is no finding; in the session's pod it is.
+        DEVAILOOP_EGRESS_DNS: 'open',
       });
+      expect(sessionProbe).not.toHaveProperty('DEVAILOOP_EGRESS_DNS');
+    });
+
+    it.each([
+      ['under the runner’s own seccomp profile', {}, { type: 'Localhost', localhostProfile: 'devailoop/agent.json' }],
+      ['with no system-call filter where the operator says so', { unconfined: true }, { type: 'Unconfined' }],
+    ])('starts the daemon %s', async (_how, settings, profile) => {
+      const { backend, created } = withRuntime(undefined, {}, settings);
+      const container = backend.runSession(runtimeSpec, recorder().events);
+      const daemon = () =>
+        created.flatMap((pod) => pod.spec!.initContainers ?? []).find((c) => c.name === 'container-runtime');
+      await vi.waitFor(() => expect(daemon()).toBeDefined());
+      expect(daemon()!.securityContext!.seccompProfile).toEqual(profile);
+      container.remove();
     });
 
     it('does not ask for the model endpoint to be refused when the Project’s own site list names it', async () => {
@@ -1237,6 +1384,8 @@ describe('the Kubernetes backend', () => {
         expect(env).toMatchObject({
           HTTPS_PROXY: 'http://10.1.2.3:3128',
           DOCKER_HOST: 'unix:///run/devailoop-runtime/docker.sock',
+          DOCKER_CONFIG: '/run/devailoop-runtime/docker',
+          BUILDX_CONFIG: '/dev/shm/devailoop-buildx',
         });
         expect(Object.keys(env).join(' ')).not.toMatch(/ANTHROPIC|TOKEN|KEY/);
         // Neither of its proxies, nor either self-test, has a model endpoint to reach or to refuse.
@@ -1247,12 +1396,16 @@ describe('the Kubernetes backend', () => {
           expect(envOf(pod)).not.toHaveProperty('DEVAILOOP_EGRESS_REFUSED');
         }
         expect(labelled('container-runtime').some((pod) => pod.metadata!.name!.includes('-runtime-'))).toBe(true);
-        expect(run.err()).toContain('Published ports are not reachable from the shell: Kubernetes runners');
+        expect(env).toMatchObject(portForwardEnv());
+        expect(run.err()).not.toContain('Published ports are not reachable');
 
         // The token goes to the bridge on standard input, and is nowhere in the command's pod, Secret or output.
         const runtimeName = [...cluster.pods.keys()].find((name) => name.includes('-runtime-'))!;
         const token = cluster.secrets.get(runtimeName)!.stringData!.DEVAILOOP_RUNTIME_TOKEN!;
-        expect(delivered[0]).toMatchObject({ pod: container.name, text: `${token}\n10.9.9.9:2376\n` });
+        expect(delivered[0]).toMatchObject({
+          pod: container.name,
+          text: `${token}\n10.9.9.9:2376\n${clientConfig('http://10.1.2.4:3128')}\nports\n`,
+        });
         expect(delivered[0]!.command.join(' ')).not.toContain(token);
         expect(JSON.stringify([env, commandPod, run.err(), run.out()])).not.toContain(token);
 
@@ -1260,6 +1413,17 @@ describe('the Kubernetes backend', () => {
         expect(await run.done).toMatchObject({ code: 0 });
         expect(cluster.pods.size).toBe(0);
         expect(cluster.secrets.size).toBe(0);
+      });
+
+      it('says on its stderr why published ports are not forwarded', async () => {
+        const { backend, delivered } = withRuntime(undefined, {}, { portForwardOff: 'turned off by the operator' });
+        const run = recorder();
+        const container = backend.runCommand(runtimeCommand, run.events);
+        await vi.waitFor(() => expect(delivered).toHaveLength(1));
+        expect(run.err()).toContain(
+          'Published ports are not reachable from the shell: turned off by the operator; run clients inside a container instead\n',
+        );
+        container.remove();
       });
 
       it('says "this command" when the runtime’s pod ends mid-command', async () => {
@@ -1398,6 +1562,16 @@ describe('the Kubernetes backend', () => {
         'a step that failed',
         [{ name: 'protected-paths', restarts: 0, terminated: { exitCode: 1 } }],
         'failed (exit 1)',
+      ],
+      [
+        'the step that writes the daemon’s sub-ids failing',
+        [{ name: 'sub-ids', restarts: 0, terminated: { exitCode: 1 } }],
+        "Preparing the daemon's user ids failed (exit 1)",
+      ],
+      [
+        'the step that writes the daemon’s sub-ids not starting',
+        [{ name: 'sub-ids', restarts: 0, waiting: { reason: 'CreateContainerError', message: 'no such file' } }],
+        "Preparing the daemon's user ids could not start: CreateContainerError: no such file",
       ],
       [
         'a protected path that is a link, with the reason the step gave',
@@ -1566,7 +1740,7 @@ describe('the Kubernetes backend', () => {
       cluster.status.set(proxy, { started: true, terminated: { exitCode: 137, signal: null, oomKilled: true } });
       cluster.pods.delete(proxy);
       await run.done;
-      expect(run.err()).toMatch(/egress proxy was killed: it ran out of memory \(its limit is 128 MiB\)/);
+      expect(run.err()).toMatch(/egress proxy was killed: it ran out of memory \(its limit is 512 MiB\)/);
     });
 
     it('keeps the session when the proxy log stream ends while the proxy pod still runs, and ends it with the pod', async () => {

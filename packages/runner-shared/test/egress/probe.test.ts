@@ -16,6 +16,14 @@ describe('the self-test probe', () => {
   it('passes a closed network', async () => {
     expect(await runProbe(proxy, model, closed)).toEqual({ failures: [] });
   });
+  it('lets a network resolve names only where it is said to', async () => {
+    const resolving = { ...closed, resolves: async () => true };
+    expect(await runProbe(proxy, model, resolving, [], [], true)).toEqual({ failures: [] });
+    const direct = { ...resolving, tcp: async (address: string) => address === '1.1.1.1' };
+    expect((await runProbe(proxy, model, direct, [], [], true)).failures).toEqual([
+      expect.objectContaining({ check: 'direct IPv4' }),
+    ]);
+  });
   it.each([
     ['direct IPv4', { tcp: async (a: string) => a === '1.1.1.1' }],
     ['direct IPv6', { tcp: async (a: string) => a.includes(':') }],

@@ -14,7 +14,7 @@ import { MIRROR_LABEL, mirrorNames, removeLeftoverMirror } from '../src/mirror';
 import { createPageReadingRunner, removeLeftoverEgressNetworks } from '../src/page-reading';
 import { DIAGNOSE_MS, START_MS, WAIT_MS, until, type WaitDiagnostic, type WaitSession } from './docker-wait';
 
-// The container runtime in real Docker (DAIL-2148; docs/agent-containers.md, "The spike"): the runner's own flow (internal network,
+// The container runtime in real Docker (DAIL-2148; docs/agent-containers-internals.md, "The spike"): the runner's own flow (internal network,
 // proxy, sidecar) with a stand-in session container that runs a shell script instead of Claude Code, on the network the session
 // would be on. The stand-in has no bubblewrap sandbox: what it proves is what the runner's network and the sidecar allow, and the
 // sandbox's own rules (the sidecar's host on any TCP port) are the worker's tests.
@@ -428,6 +428,21 @@ docker compose down -v
       });
     }, 600_000);
 
+    it('docker compose builds an image, though the client’s configuration is read-only', async () => {
+      const session = runner.start(`
+set -eo pipefail
+mkdir /b && cd /b
+printf 'FROM postgres:16-alpine\\nRUN echo 42 > /answer\\n' > Dockerfile
+printf 'services:\\n  built:\\n    build: .\\n    image: devailoop-test-built\\n' > compose.yaml
+docker compose build
+docker compose run --rm -T --no-deps --entrypoint cat built /answer | sed 's/^/built_answer=/'
+docker compose down -v --rmi all
+`);
+      const outcome = await session.done;
+      expect(outcome, session.stderr()).toEqual({ exit: 0 });
+      expect(seen(session.stdout())).toEqual({ built_answer: '42' });
+    }, 600_000);
+
     it('a Testcontainers test starts Postgres through the socket and queries it with container.exec (the shell reaches no published port)', async () => {
       const session = runner.start(
         `
@@ -483,6 +498,59 @@ dagger -c 'db=$(container | from postgres:16-alpine | with-env-variable POSTGRES
       900_000,
     );
   });
+
+  // DAIL-3538: the docker client gave every container HTTP_PROXY, so a call to another container by name went to the runtime's
+  // proxy, which serves HTTPS tunnels only and answered 405. BusyBox's own image has `httpd`; Alpine's BusyBox does not.
+  it('lets a container call another by its name over plain HTTP, on a network of its own and in a Compose project', async () => {
+    const session = runner.start(`
+mkdir /h && cd /h
+ASK='for i in $(seq 30); do wget -T5 -qO- http://web && exit 0; sleep 1; done; exit 1'
+SERVE='echo answered > /tmp/index.html && exec httpd -f -h /tmp'
+docker network create t >/dev/null
+docker run -d --name web --network t busybox:1.36 sh -c "$SERVE" >/dev/null
+echo "network=$(docker run --rm --network t alpine:3.20 sh -c "$ASK" 2>&1 | tail -n1)"
+docker rm -f web >/dev/null
+cat > compose.yaml <<EOF
+services:
+  web:
+    image: busybox:1.36
+    command: ["sh", "-c", "$SERVE"]
+  client:
+    image: alpine:3.20
+    profiles: [test]
+EOF
+docker compose up -d web >/dev/null 2>&1
+echo "compose=$(docker compose run --rm -T client sh -c "$ASK" 2>&1 | tail -n1)"
+docker compose down -v >/dev/null 2>&1
+docker network rm t >/dev/null
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toEqual({ network: 'answered', compose: 'answered' });
+  }, 600_000);
+
+  // What the change above must neither break nor open. `curl` and `apk` use the proxy for HTTPS (BusyBox's `wget` does not).
+  it('still downloads from a listed site over HTTPS in docker run and docker build, and nothing else gets out', async () => {
+    const session = runner.start(`
+mkdir /d && cd /d
+cat > probe.sh <<'EOF'
+apk add --no-cache curl >/dev/null 2>&1 && echo listed=downloaded || echo listed=failed
+echo "unlisted=$(curl -s -m10 -o /dev/null -w '%{http_connect}' https://example.com)"
+wget -T5 -qO /dev/null http://example.com 2>/dev/null && echo plain_http=reached || echo plain_http=blocked
+EOF
+printf 'FROM alpine:3.20\\nCOPY probe.sh /\\nRUN sh /probe.sh > /result\\n' > Dockerfile
+docker run --rm -i alpine:3.20 sh < probe.sh | sed 's/^/run_/'
+docker build -q -t probed . >/dev/null && docker run --rm probed cat /result | sed 's/^/build_/'
+`);
+    expect(await session.done, session.stderr()).toEqual({ exit: 0 });
+    expect(seen(session.stdout()), session.stderr()).toEqual({
+      run_listed: 'downloaded',
+      run_unlisted: '403',
+      run_plain_http: 'blocked',
+      build_listed: 'downloaded',
+      build_unlisted: '403',
+      build_plain_http: 'blocked',
+    });
+  }, 600_000);
 
   describe('what a child container may do', () => {
     it('reaches no network of its own: not an address, a name server or a registry the allowlist lacks', async () => {

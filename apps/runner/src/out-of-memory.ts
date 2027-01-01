@@ -25,7 +25,7 @@ export function outOfMemoryMessage(
       `${what} was stopped because the worker's machine ran out of memory. It had not reached its own limit${known ? ` of ${memoryForPeople(oom.limit)}` : ''}, so raising that limit would not help.`,
       ...(extra.after ? [extra.after] : []),
       'To fix it, do one of these:',
-      '- Lower Max active build Runs, so that fewer sessions share the machine.',
+      "- Lower the worker's Sessions on the Workers page, so that fewer sessions share the machine.",
       '- Use a bigger instance (or a machine with more memory). A worker needs about the per-session memory limit for each build Run at once, plus 2 GiB for the system, Docker and the runner.',
       ...(code === null ? [] : [`(exit code ${code}, OOM-killed)`]),
     ].join('\n');
@@ -43,7 +43,7 @@ export function outOfMemoryMessage(
     ...(extra.after ? [extra.after] : []),
     'To fix it, do one of these:',
     raise,
-    '- Lower Max active build Runs, so that fewer sessions share the memory.',
+    "- Lower the worker's Sessions on the Workers page, so that fewer sessions share the memory.",
     ...(code === null ? [] : [`(exit code ${code}, OOM-killed)`]),
   ].join('\n');
 }

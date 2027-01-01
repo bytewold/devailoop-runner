@@ -47,7 +47,7 @@ describe('page-reading docker arguments', () => {
     expect(args).toContain('--read-only');
     has('--cap-drop', 'ALL');
     has('--security-opt', 'no-new-privileges');
-    has('--memory', '128m');
+    has('--memory', '512m');
     has('--pids-limit', '64');
     has('--add-host', 'host.docker.internal:host-gateway');
     has('--entrypoint', 'node');
@@ -434,7 +434,7 @@ describe('a page-reading session', () => {
     h.proxy.emit('close', 137);
     await settle();
     const said = String(h.events.stderr.mock.calls[0]![0]);
-    expect(said).toContain('egress proxy was killed: it ran out of memory (its limit is 128 MiB)');
+    expect(said).toContain('egress proxy was killed: it ran out of memory (its limit is 512 MiB)');
     expect(said).not.toContain('Page reading');
     expect(h.started[0]!.container.remove).toHaveBeenCalled();
   });
@@ -556,7 +556,7 @@ describe('a page-reading session with a container runtime', () => {
       const [session, runtime] = h.spawned;
       // Not the session's proxy: it has no way to the host's Local LLM, and the memory of one that relays pulls.
       expect(session!.join(' ')).toContain('host.docker.internal:host-gateway');
-      expect(session!.join(' ')).toContain('--memory 128m');
+      expect(session!.join(' ')).toContain('--memory 512m');
       expect(runtime!.join(' ')).not.toContain('host.docker.internal');
       expect(runtime!.join(' ')).toContain('--memory 512m');
       expect(runtime![runtime!.indexOf('--network') + 1]).not.toBe(session![session!.indexOf('--network') + 1]);

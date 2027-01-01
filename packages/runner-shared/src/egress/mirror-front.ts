@@ -1,4 +1,5 @@
-import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
+import { Agent, createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
+import { type LimitSocket, sometimes } from './socket-buffers';
 
 /** The path of a registry API request a session may make: the version check, a manifest or a blob. Nothing else. */
 const NAME = '[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*';
@@ -21,6 +22,19 @@ const FORWARDED_RESPONSE_HEADERS = [
 
 const MIRROR = "the runner's Docker Hub mirror";
 
+/*
+ * What bounds the memory of a front (DAIL-3633). Its container has EGRESS_RUNTIME_MEMORY_MIB (the runner's mirror.ts), and the
+ * kernel counts what is queued in its sockets against that limit. So an answer is read from the registry only as fast as the
+ * session takes it, each socket's buffers are capped (both peers are on the same host, so no speed is lost), and the sockets are
+ * counted: each holds at most 512 KiB with both directions full, 72 MiB for all of the two limits below, beside Node (under
+ * 100 MiB). A request over MIRROR_MAX_REGISTRY_SOCKETS waits for a socket; the registry, which every session of the owner
+ * shares, so queues for no more than that many answers of one session.
+ */
+/** The session's connections at once; dockerd downloads three layers at a time. Further ones are closed. */
+export const MIRROR_MAX_CONNECTIONS = 128;
+/** The requests forwarded to the registry at once. */
+export const MIRROR_MAX_REGISTRY_SOCKETS = 16;
+
 export interface MirrorFrontOptions {
   /** Named in every log line. */
   session: string;
@@ -33,6 +47,10 @@ export interface MirrorFrontOptions {
   /** Bytes of answers a session may pull in all. */
   maxBytes: number;
   now?: () => number;
+  /** Caps the kernel buffers of each socket, to the session and to the registry (socket-buffers.ts). */
+  limit?: LimitSocket;
+  maxConnections?: number;
+  maxRegistrySockets?: number;
 }
 
 export interface Verdict {
@@ -89,6 +107,14 @@ export function createMirrorFront(options: MirrorFrontOptions): Server {
     return true;
   };
 
+  // Otherwise as Node's global agent, which has no limit on its sockets.
+  const agent = new Agent({
+    keepAlive: true,
+    scheduling: 'lifo',
+    timeout: 5000,
+    maxSockets: options.maxRegistrySockets ?? MIRROR_MAX_REGISTRY_SOCKETS,
+  });
+
   const server = createServer({ maxHeaderSize: 8192, headersTimeout: 10_000, requestTimeout: 0 }, (req, res) => {
     const method = req.method ?? '';
     const url = req.url ?? '';
@@ -139,7 +165,7 @@ export function createMirrorFront(options: MirrorFrontOptions): Server {
     }
     headers.host = `${options.upstream.host}:${options.upstream.port}`;
     const forwarded = httpRequest(
-      { host: options.upstream.host, port: options.upstream.port, method, path: url, headers },
+      { agent, host: options.upstream.host, port: options.upstream.port, method, path: url, headers },
       (answer) => {
         const status = answer.statusCode ?? 502;
         if (status >= 300 && status < 400 && status !== 304) {
@@ -176,8 +202,10 @@ export function createMirrorFront(options: MirrorFrontOptions): Server {
             res.destroy();
             return;
           }
-          res.write(chunk);
+          // The session reads more slowly than the registry sends: the registry waits, so the rest is not held here.
+          if (!res.write(chunk)) answer.pause();
         });
+        res.on('drain', () => answer.resume());
         answer.on('end', () => {
           finish();
           res.end();
@@ -193,9 +221,14 @@ export function createMirrorFront(options: MirrorFrontOptions): Server {
       if (res.headersSent) return void res.destroy();
       refuse({ ...verdict, allowed: false, reason: `${MIRROR} did not answer`, status: 502, code: 'UNAVAILABLE' });
     });
+    forwarded.on('socket', (socket) => options.limit?.(socket));
     res.on('close', () => forwarded.destroy());
     forwarded.end();
   });
   server.on('clientError', (_error, socket) => socket.destroy());
+  server.on('connection', (socket) => options.limit?.(socket));
+  server.maxConnections = options.maxConnections ?? MIRROR_MAX_CONNECTIONS;
+  server.on('drop', sometimes('too many connections at once: one was closed'));
+  server.on('close', () => agent.destroy());
   return server;
 }

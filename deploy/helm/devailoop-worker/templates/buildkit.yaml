@@ -1,6 +1,6 @@
 {{- if .Values.runner.enabled }}
 {{- $b := .Values.runner.buildkit }}
-{{- $mirrorCa := .Values.runner.mirrorCa | default "" }}
+{{- $trustedCa := include "devailoop-worker.trustedCa" . }}
 # Rootless BuildKit for the runner (docs/kubernetes-worker.md, "Images on Kubernetes"): the runner drives it with
 # buildctl. Only the runner reaches it (NetworkPolicy), and it has no ServiceAccount token.
 apiVersion: apps/v1
@@ -23,10 +23,10 @@ spec:
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or $mirrorCa .Values.podAnnotations }}
+      {{- if or $trustedCa .Values.podAnnotations }}
       annotations:
-        {{- if $mirrorCa }}
-        checksum/mirror-ca: {{ $mirrorCa | sha256sum }}
+        {{- if $trustedCa }}
+        checksum/ca: {{ $trustedCa | sha256sum }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -44,12 +44,12 @@ spec:
           # BuildKit prunes its cache (--oci-worker-gc-keepstorage: kept 2000 MB, no free-space rule, at most 75% of the state
           # volume) before the volume's own limit is reached, which would evict the pod and end the build in progress.
           args: ["--addr", "tcp://0.0.0.0:1234", "--oci-worker-no-process-sandbox", "--oci-worker-gc-keepstorage", "2000,0,{{ mul (int $b.state.sizeLimitGi) 768 }}"]
-          {{- if $mirrorCa }}
-          # Go reads this folder as well as the image's own bundle, so BuildKit trusts runner.mirrorCa for every
-          # registry it reaches.
+          {{- if $trustedCa }}
+          # Go reads this folder as well as the image's own bundle, so BuildKit trusts runner.registry.ca and
+          # runner.mirrorCa for every registry it reaches.
           env:
             - name: SSL_CERT_DIR
-              value: /mirror-ca
+              value: /trusted-ca
           {{- end }}
           ports:
             - containerPort: 1234
@@ -78,19 +78,22 @@ spec:
           volumeMounts:
             - name: state
               mountPath: /home/user/.local/share/buildkit
-            {{- if $mirrorCa }}
-            - name: mirror-ca
-              mountPath: /mirror-ca
+            {{- if $trustedCa }}
+            - name: trusted-ca
+              mountPath: /trusted-ca
               readOnly: true
             {{- end }}
       volumes:
         - name: state
           emptyDir:
             sizeLimit: {{ printf "%dGi" (int $b.state.sizeLimitGi) }}
-        {{- if $mirrorCa }}
-        - name: mirror-ca
+        {{- if $trustedCa }}
+        - name: trusted-ca
           configMap:
-            name: {{ include "devailoop-worker.runnerName" . }}-mirror-ca
+            name: {{ include "devailoop-worker.runnerName" . }}-ca
+            items:
+              - key: trusted.pem
+                path: trusted.pem
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

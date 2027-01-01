@@ -13,6 +13,15 @@ const selecting = (kind: string) =>
     new RegExp(`podSelector:\\n\\s+matchLabels:\\n\\s+devailoop.session: ${kind}\\n`).test(text),
   );
 
+// A list in the values replaces the chart's default, so no policy may leave this to privateCidrs (DAIL-3482).
+describe("the chart's NetworkPolicy rules that open the internet", () => {
+  it('each except the link-local range (the cloud metadata service) whatever the values hold', () => {
+    const opening = template.match(/cidr: 0\.0\.0\.0\/0\n/g)!;
+    const excepting = template.match(/cidr: 0\.0\.0\.0\/0\n +except:\n +- 169\.254\.0\.0\/16\n/g);
+    expect(excepting).toHaveLength(opening.length);
+  });
+});
+
 // The Helm template cannot be rendered here (no helm); these pin what the runner's pods rely on (DAIL-2649).
 describe("the chart's NetworkPolicies of the container runtime's pods", () => {
   const runtime = selecting(CONTAINER_RUNTIME_KIND).find((text) => /-container-runtimes\n/.test(text))!;
@@ -26,12 +35,14 @@ describe("the chart's NetworkPolicies of the container runtime's pods", () => {
     expect(section(runtime, 'ingress').match(/port: /g)).toHaveLength(1);
   });
 
-  it('lets the runtime pod reach its own proxy pods by address and nothing else: no DNS, no internet', () => {
+  it('lets the runtime pod reach its own proxy pods by address and the cluster’s DNS, and nothing else', () => {
     const egress = section(runtime, 'egress');
     expect(egress).toContain(`devailoop.session: ${CONTAINER_RUNTIME_PROXY_KIND}`);
     expect(egress).toContain('port: 3128');
-    expect(egress).not.toMatch(/ipBlock|dnsPeer|port: 53/);
-    expect(egress.match(/- to:/g)).toHaveLength(1);
+    expect(egress).toContain('devailoop-worker.dnsPeer');
+    expect(egress).not.toContain('ipBlock');
+    expect(egress.match(/- to:/g)).toHaveLength(2);
+    expect(egress.match(/port: \d+/g)).toEqual(['port: 3128', 'port: 53', 'port: 53']);
   });
 
   it('takes connections to the proxy pods from runtime pods only, and gives them no more than the page-reading proxies', () => {

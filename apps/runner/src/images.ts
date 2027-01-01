@@ -56,8 +56,13 @@ async function labelsOf(
   ids: string[],
   label: string,
 ): Promise<Map<string, string>> {
-  const owners = new Map<string, string>();
-  if (ids.length === 0) return owners;
+  return (await inspectLabels(docker, kind, ids, label)).labels;
+}
+
+/** As `labelsOf`, with what `docker inspect` said, for a caller that must know whether all of them were asked about. */
+async function inspectLabels(docker: Docker, kind: 'container' | 'image', ids: string[], label: string) {
+  const labels = new Map<string, string>();
+  if (ids.length === 0) return { labels, inspected: null };
   const inspected = await docker.exec([
     kind,
     'inspect',
@@ -66,10 +71,10 @@ async function labelsOf(
     ...ids,
   ]);
   for (const line of lines(inspected.stdout)) {
-    const [id, owner] = line.split('\t');
-    if (id) owners.set(id, owner === '<no value>' ? '' : (owner ?? ''));
+    const [id, value] = line.split('\t');
+    if (id) labels.set(id, value === '<no value>' ? '' : (value ?? ''));
   }
-  return owners;
+  return { labels, inspected };
 }
 
 /** Whether something is the runner's to remove: its owner label is the runner's, or it has none (from before the label). */
@@ -173,21 +178,47 @@ export async function baseImageId(docker: Docker, baseImage: string): Promise<st
   return inspected.code === 0 ? inspected.stdout.trim() || null : null;
 }
 
+/** Whether `docker inspect` failed only because some of what was listed is gone by now. */
+const onlyGone = (stderr: string) => {
+  const errors = lines(stderr);
+  return errors.length > 0 && errors.every((line) => /no such (container|image|object)/i.test(line));
+};
+
+/** Why a command's answer cannot be relied on. One that was killed for taking too long says nothing itself. */
+const failure = (command: string, stderr: string) =>
+  firstLine(stderr) ? `${command} failed: ${firstLine(stderr)}` : `${command} did not finish`;
+
+export interface OtherInstances {
+  /** Those found. They count, whatever else could not be read. */
+  others: string[];
+  /** Why the host could not be looked at in full, or null: only then does an empty list mean there are none. */
+  unchecked: string | null;
+}
+
 /**
  * The other DevAILoop instances (not `instance`) that have containers or Environment images on
  * this Docker host, by the instance label the runner stamps on what it makes. What predates the
  * label has none and is not counted.
  */
-export async function otherInstances(docker: Docker, instance: string): Promise<string[]> {
-  const containers = await docker.exec(['ps', '--all', '--quiet', '--no-trunc', '--filter', `label=${SESSION_LABEL}`]);
-  const images = await docker.exec(['image', 'ls', '--quiet', '--no-trunc', '--filter', `label=${ENVIRONMENT_LABEL}`]);
+export async function otherInstances(docker: Docker, instance: string): Promise<OtherInstances> {
   const found = new Set<string>();
-  for (const [kind, listed] of [
-    ['container', containers],
-    ['image', images],
+  let unchecked: string | null = null;
+  for (const [kind, command, list] of [
+    ['container', 'docker ps', ['ps', '--all']],
+    ['image', 'docker image ls', ['image', 'ls']],
   ] as const) {
-    const labels = await labelsOf(docker, kind, [...new Set(lines(listed.stdout))], INSTANCE_LABEL);
+    const listed = await docker.exec([
+      ...list,
+      '--quiet',
+      '--no-trunc',
+      '--filter',
+      `label=${kind === 'container' ? SESSION_LABEL : ENVIRONMENT_LABEL}`,
+    ]);
+    if (listed.code !== 0) unchecked ??= failure(command, listed.stderr);
+    const { labels, inspected } = await inspectLabels(docker, kind, [...new Set(lines(listed.stdout))], INSTANCE_LABEL);
+    if (inspected && inspected.code !== 0 && !onlyGone(inspected.stderr))
+      unchecked ??= failure(`docker ${kind} inspect`, inspected.stderr);
     for (const label of labels.values()) if (label !== '' && label !== instance) found.add(label);
   }
-  return [...found];
+  return { others: [...found], unchecked };
 }

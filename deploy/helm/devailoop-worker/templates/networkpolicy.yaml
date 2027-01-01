@@ -54,6 +54,8 @@ spec:
 {{- $n := .Values.runner.networkPolicy }}
 # What may talk to what (docs/kubernetes-worker.md, "Network policies"). They are enforced only by a network
 # plugin that supports NetworkPolicy (Calico, Cilium, ...). Egress rules that name no port open every port.
+# Each rule for 0.0.0.0/0 excepts the link-local range (the cloud metadata service) itself: a list in the values replaces the
+# default, so privateCidrs may not hold it.
 ---
 # Only the worker reaches the runner. The runner reaches DNS, BuildKit, and the registry, Docker Hub, npm and the
 # Kubernetes API (HTTPS, and what runner.networkPolicy.runnerPorts adds), on any address but the link-local range (the cloud
@@ -142,6 +144,7 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 169.254.0.0/16
               {{- range $n.privateCidrs }}
               - {{ . }}
               {{- end }}
@@ -185,6 +188,7 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 169.254.0.0/16
               {{- range (concat $n.privateCidrs $n.sessionExceptCidrs) }}
               - {{ . }}
               {{- end }}
@@ -270,6 +274,7 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 169.254.0.0/16
               {{- range (concat $n.privateCidrs $n.sessionExceptCidrs) }}
               - {{ . }}
               {{- end }}
@@ -278,10 +283,12 @@ spec:
             cidr: {{ . }}
         {{- end }}
 ---
-# A container runtime's pod (devailoop.session=container-runtime, DAIL-2649) holds the sidecar whose child containers are NATed to
+# A container runtime's pod (devailoop.session=container-runtime) holds the sidecar whose child containers are NATed to
 # the pod's address, so the pod is on a network of its own: it takes connections from page-reading session pods on the gate's port
-# only (the gate asks for a token) and reaches nothing but its own egress proxy, by address, so not even DNS. That proxy has the
-# Project's site list and no model endpoint, so a child cannot reach the model endpoint, the session's proxy or anything in the cluster.
+# only (the gate asks for a token; the daemon's own API, which asks for none, takes no connection from outside the pod) and reaches
+# its own egress proxy, by address, and the cluster's DNS, which the child containers ask. That proxy has the Project's site list
+# and no model endpoint, so a child cannot reach the model endpoint, the session's proxy or anything else in the cluster. It can
+# send data out inside DNS queries, which the site list does not cover.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -314,6 +321,13 @@ spec:
       ports:
         - protocol: TCP
           port: 3128
+    - to:
+        - {{- include "devailoop-worker.dnsPeer" . | nindent 10 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
 ---
 # A container runtime's egress proxy pod (devailoop.session=container-runtime-proxy) takes connections from container runtime pods
 # only, on its port. Otherwise it is as a page-reading proxy: DNS and public addresses only, and the Local LLM's address
@@ -353,6 +367,7 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 169.254.0.0/16
               {{- range (concat $n.privateCidrs $n.sessionExceptCidrs) }}
               - {{ . }}
               {{- end }}

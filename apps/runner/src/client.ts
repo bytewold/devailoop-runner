@@ -26,6 +26,7 @@ import {
   type ContainerRuntimeRequest,
   type NoticeFrame,
 } from './protocol';
+import type { SessionTranscripts } from './request-checks';
 
 import type { UrlCheckOutcome } from '@devailoop/runner-shared';
 
@@ -100,6 +101,10 @@ export class ContainerProcess extends EventEmitter {
       image?: string | null;
       engine?: string;
       readOnly?: boolean;
+      /** Protocol 13: the home is the working copy's Ticket's own; only for a runner that reports 13 or later. */
+      ticketHome?: boolean;
+      /** Protocol 14: what the session is given of its Project's transcripts; an older runner ignores it. */
+      transcripts?: SessionTranscripts;
       pageReading?: { sites: string[] };
       containerRuntime?: ContainerRuntimeRequest;
     },
@@ -666,3 +671,5 @@ function runInContainer(
     socket.write(requestFrame(address, request));
   });
 }
+
+export type { SessionTranscripts };

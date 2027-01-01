@@ -1,10 +1,19 @@
-import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
+import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type Server } from 'node:http';
+import { connect } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createMirrorFront, judgeRequest } from '../../src/egress/mirror-front';
+import {
+  MIRROR_MAX_CONNECTIONS,
+  type MirrorFrontOptions,
+  createMirrorFront,
+  judgeRequest,
+} from '../../src/egress/mirror-front';
 
 const servers: Server[] = [];
 afterEach(() => {
-  for (const server of servers.splice(0)) server.close();
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    server.close();
+  }
 });
 
 const DIGEST = `sha256:${'a'.repeat(64)}`;
@@ -236,5 +245,119 @@ describe('the mirror front', () => {
       expect(lines).toHaveLength(1);
       expect(lines[0]).toMatchObject({ allowed: true, bytes: 2 });
     });
+  });
+});
+
+describe('what the mirror front holds (DAIL-3633)', () => {
+  const MiB = 1024 * 1024;
+  const CHUNK = Buffer.alloc(64 * 1024, 1);
+  const BLOB = `/v2/library/alpine/blobs/${DIGEST}`;
+  const settle = (ms = 200) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** A front before a registry that answers with `size` bytes, sent no faster than they are taken. */
+  async function blobs(size: number, options: Partial<MirrorFrontOptions> = {}) {
+    const registry = { written: 0, requests: 0, port: 0 };
+    registry.port = await listen(
+      createServer((_req, res) => {
+        registry.requests++;
+        res.writeHead(200, { 'content-length': String(size) });
+        let left = size;
+        const write = () => {
+          while (left > 0) {
+            const chunk = CHUNK.subarray(0, Math.min(left, CHUNK.length));
+            left -= chunk.length;
+            registry.written += chunk.length;
+            if (!res.write(chunk)) return void res.once('drain', write);
+          }
+          res.end();
+        };
+        write();
+      }),
+    );
+    const lines: Record<string, unknown>[] = [];
+    const front = createMirrorFront({
+      session: 'S1',
+      upstream: { host: '127.0.0.1', port: registry.port },
+      ratePerSecond: 100,
+      maxBytes: 1024 * MiB,
+      log: (line) => lines.push(JSON.parse(line) as Record<string, unknown>),
+      ...options,
+    });
+    return { registry, front, lines, port: await listen(front) };
+  }
+
+  /** A request whose answer is not read until `read` is called, which gives the number of bytes it had. */
+  function stalled(port: number) {
+    const req = request({ host: '127.0.0.1', port, path: BLOB, agent: false });
+    const answer = new Promise<IncomingMessage>((resolve, reject) => {
+      req.on('response', resolve);
+      req.on('error', reject);
+    });
+    answer.catch(() => undefined);
+    req.end();
+    const read = async () => {
+      const res = await answer;
+      let bytes = 0;
+      res.on('data', (chunk: Buffer) => (bytes += chunk.length));
+      await new Promise((resolve, reject) => res.on('end', resolve).on('error', reject));
+      return bytes;
+    };
+    return { read, abort: () => req.destroy() };
+  }
+
+  it('takes from the registry only what a slow session takes from it', async () => {
+    const size = 256 * MiB;
+    const { registry, port, lines } = await blobs(size);
+    const pull = stalled(port);
+    await settle(1000);
+    // The kernel's buffers on loopback hold some MiB; the front itself holds no more than a few chunks.
+    expect(registry.written).toBeLessThan(64 * MiB);
+    expect(await pull.read()).toBe(size);
+    expect(lines).toEqual([expect.objectContaining({ allowed: true, bytes: size })]);
+  }, 60_000);
+
+  it('answers requests sent one behind another on a connection in full', async () => {
+    const size = 4 * MiB;
+    const { port } = await blobs(size);
+    const one = `GET ${BLOB} HTTP/1.1\r\nhost: x\r\n\r\n`;
+    const socket = connect(port, '127.0.0.1');
+    let received = 0;
+    await new Promise<void>((resolve, reject) => {
+      socket.on('error', reject);
+      socket.on('data', (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > 3 * size) resolve();
+      });
+      socket.write(one.repeat(3));
+    });
+    socket.destroy();
+  }, 30_000);
+
+  it('asks the registry for no more than so many answers at once, and frees a place when a session gives up', async () => {
+    const size = 64 * MiB;
+    const { registry, port } = await blobs(size, { maxRegistrySockets: 1 });
+    const first = stalled(port);
+    await settle();
+    const second = stalled(port);
+    await settle();
+    expect(registry.requests).toBe(1);
+    second.abort();
+    first.abort();
+    await settle();
+    expect(await stalled(port).read()).toBe(size);
+  }, 30_000);
+
+  it('caps the sockets on both sides, and counts the connections', async () => {
+    const capped: string[] = [];
+    const { registry, front, port } = await blobs(10, {
+      limit: (socket) => {
+        const note = () => capped.push(socket.remotePort === registry.port ? 'registry' : 'session');
+        if (socket.connecting) socket.once('connect', note);
+        else note();
+      },
+    });
+    expect(await stalled(port).read()).toBe(10);
+    expect(capped.sort()).toEqual(['registry', 'session']);
+    expect(front.maxConnections).toBe(MIRROR_MAX_CONNECTIONS);
   });
 });

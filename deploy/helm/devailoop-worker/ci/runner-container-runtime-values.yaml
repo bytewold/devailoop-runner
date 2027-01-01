@@ -1,0 +1,25 @@
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  anthropicApiKey: sk-ant-example
+runner:
+  enabled: true
+  image:
+    tag: "0.8.0"
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  registry:
+    host: registry.example.com
+    username: ci
+    password: secret
+    pullSecret: registry-pull
+  resourceQuota:
+    enabled: true
+  containerRuntime:
+    enabled: true
+    cpus: "2"
+    seccomp: unconfined
+seccompInstaller:
+  enabled: true

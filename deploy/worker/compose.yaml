@@ -3,19 +3,18 @@
 # the server only by outbound HTTPS. See docs/remote-worker.md. Never edit this file: it is the server's,
 # and a newer one replaces it. Your own changes go in compose.override.yaml beside it, which a plain
 # `docker compose ...` (no -f) reads together with it. Settings come from worker.env (or .env) beside
-# this file; .env.worker.example lists them. The worker is built on this PC from public base images
+# this file; worker.env.example lists them. The worker is built on this PC from public base images
 # (no docker login) and fetches its code from the server; the runner image is pulled
-# from ghcr.io. To build them from a source checkout instead, add -f compose.build.yaml. Once, before the first
-# start, `run --rm --no-deps -p 127.0.0.1:7071:7071 worker setup-github` makes the worker's GitHub App.
+# from ghcr.io. Once, before the first start,
+# `run --rm --no-deps -p 127.0.0.1:7071:7071 worker setup-github` makes the worker's GitHub App.
 name: devailoop-worker
 
 services:
   worker:
     image: devailoop-worker
     # Built here, from public base images, with no DevAILoop image to pull: the entrypoint fetches
-    # the worker's code from the server and Claude Code from npm. The script is
-    # docker/worker-entrypoint.mjs in the repository, and the whole block is docker/worker.Dockerfile
-    # (the image for Kubernetes, docs/kubernetes-worker.md); a test keeps them equal.
+    # the worker's code from the server and Claude Code from npm. The whole block is also
+    # worker/worker.Dockerfile of the distribution repository, the image for Kubernetes (docs/kubernetes-worker.md).
     build:
       dockerfile_inline: |
         FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
@@ -25,8 +24,7 @@ services:
          && useradd --uid 1001 --create-home --shell /bin/bash agent \
          && mkdir /data && chown agent:agent /data
         COPY --chmod=755 <<'EOF' /usr/local/bin/devailoop-entrypoint.mjs
-        // The worker's entrypoint, built into the image that deploy/worker/compose.yaml builds on the
-        // customer's PC (the compose file carries a copy of this file; a test keeps them equal). It enrols
+        // The worker's entrypoint, built into the worker's image. It enrols
         // the worker if need be, fetches the worker bundle from the server, installs the Agent SDK from
         // npm at the version the bundle's manifest names, and runs the bundle. Nothing here is secret.
         // The bundle is run only when the release's signature on it verifies against the public keys pinned below (or the
@@ -58,13 +56,13 @@ services:
         const bundlesDir = exporting ? mkdtempSync(join(tmpdir(), 'devailoop-export-')) : join(runtimeDir, 'bundle');
         const credentialFile = join(secretsDir, 'worker-credential', 'credential.json');
         const sha256 = (data) => createHash('sha256').update(data).digest('hex');
-        // The release keys that sign worker-release.json (deploy/worker/signing-keys.json; a test keeps every copy equal to it).
+        // The release keys that sign worker-release.json: DevAILoop's own, used unless DEVAILOOP_BUNDLE_PUBLIC_KEYS gives others.
         const PINNED_KEYS = [{"keyId":"a4926c25e7630ae8","publicKey":"MCowBQYDK2VwAyEAQ/UqmNZPEEqqhE0zYx9kuSHYb5HqMhQQDdXeSWj1Mz8="},{"keyId":"2e982e381c7f7b1b","publicKey":"MCowBQYDK2VwAyEAYlQAwiFcVRmJ31Lga/CYFB4Ruq+s/f/kFuswqU8JCb0="}]; // devailoop-pinned-keys
         const SIGNED_CONTEXT = 'devailoop-worker-release-v1\n';
         const checkOff = env.DEVAILOOP_BUNDLE_SIGNATURE?.trim() === 'off';
         const floorFile = join(secretsDir, 'worker-bundle-floor');
         const REFUSALS = {
-          'no-pinned-keys': 'this worker trusts no release key (set DEVAILOOP_BUNDLE_PUBLIC_KEYS for a fork, or DEVAILOOP_BUNDLE_SIGNATURE=off for development).',
+          'no-pinned-keys': "this worker trusts no release key (DEVAILOOP_BUNDLE_PUBLIC_KEYS must list the public keys that verify your server's worker code; leave it unset to trust DevAILoop's own).",
           'no-signature': 'the server sent no signature for the worker code.',
           'unknown-key': 'the worker code is signed with a key this worker does not trust.',
           'bad-signature': 'the signature on the worker code does not verify.',
@@ -617,9 +615,9 @@ services:
     # The worker's own container: what it may take from the host, and the system calls it may make.
     # Sessions run in the runner's containers, which have limits of their own; these matter most with
     # DEVAILOOP_RUNNER=off, when every session runs here, at once, in a sandbox that has to create
-    # namespaces, which Docker's own system-call filter (builtin) refuses. Then save apps/runner/seccomp/agent.json
-    # from the repository beside this file and set DEVAILOOP_WORKER_SECCOMP=./agent.json in .env (Compose
-    # reads it on this machine, so run it from this folder), or =unconfined if a host cannot use that profile.
+    # namespaces, which Docker's own system-call filter (builtin) refuses. Then save seccomp/agent.json of the
+    # distribution repository as agent.json beside this file and set DEVAILOOP_WORKER_SECCOMP=./agent.json in .env
+    # (Compose reads it on this machine, so run it from this folder), or =unconfined if a host cannot use that profile.
     # See docs/remote-worker.md.
     # With the runner off the sandbox also makes its own mounts, so, as for the runner's Agent containers,
     # there is no AppArmor profile (Docker's refuses the mounts on Ubuntu) and Docker's masks over /proc are
@@ -645,9 +643,9 @@ services:
         required: false
     environment:
       # The revision of this file, which the worker reports so that the Workers page can flag a file older than
-      # the one the server offers. Derived from the file's content (packages/core/src/compose-revision.ts); do not
-      # edit it by hand: the test in apps/server/test/compose-environment.test.ts names the value to set. Not interpolated, so .env cannot change it.
-      DEVAILOOP_COMPOSE_REVISION: "92035133ebf4"
+      # the one the server offers. Derived from the file's content; do not edit it by hand. Not interpolated, so .env
+      # cannot change it.
+      DEVAILOOP_COMPOSE_REVISION: "556e34e3de1e"
       DEVAILOOP_RUNNER: ${DEVAILOOP_RUNNER:-runner:7070}
     volumes:
       # Mirrors, working copies and the Agent's session transcripts. Keep it.
@@ -657,22 +655,21 @@ services:
       - runner
 
   # Holds the Docker socket, which is root on this machine; only the worker can ask it, over an internal network.
-  # The runner is the one part you update by hand: the worker's code follows the server, but the
-  # worker refuses to start with a runner older than it needs. To update, change the tag below,
+  # The runner is the one part you update by hand: the worker's code follows the server, but a worker
+  # whose runner is older than it needs takes no Runs until the runner is updated. To update, change the tag below,
   # or download this file again from the Workers page (it pins the version the server recommends,
   # and the page flags a runner older than that), then run `docker compose up -d`.
-  # The pin is the version and the digest of the image built from the public source, so a moved tag
+  # The pin is the version and the digest of the published image, so a moved tag
   # cannot change what runs here.
   runner:
-    # DIGEST PENDING: 0.10.0 fixes the runner on Kubernetes (DAIL-3394, DAIL-3396, DAIL-3429), checks an Environment's FROM lines more strictly
-    # (DAIL-3390) and can build from mirrors (DAIL-661, DAIL-3393). Tag runner-v0.10.0, then pin devailoop-runner:0.10.0@sha256:<digest of the
-    # index> here (docs/ci-cd.md, "Releasing the runner").
-    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.10.0
+    # DIGEST PENDING: 0.11.0 keeps each Ticket's Agent home and transcripts apart and bounds the memory of its proxies. Tag runner-v0.11.0,
+    # then pin devailoop-runner:0.11.0@sha256:<digest of the index> here.
+    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.11.0
     restart: unless-stopped
     environment:
       DEVAILOOP_DATA_VOLUME: ${DEVAILOOP_DATA_VOLUME:-}
-      # Empty: the runner accepts images signed by the devailoop repository of its image's owner. A fork published under
-      # another repository name sets that name here (docs/remote-worker.md, "Updating the runner").
+      # Empty: the runner accepts images signed by the devailoop repository of its image's owner. A runner image published
+      # by another repository needs that repository's name here (docs/remote-worker.md, "Updating the runner").
       DEVAILOOP_SIGNING_REPOSITORY: ${DEVAILOOP_SIGNING_REPOSITORY:-}
       # What each Agent container may take from the host (docs/agent-containers.md, "What a
       # container may take"). Empty means the default: 3g for each session and command container (8g
@@ -697,13 +694,19 @@ services:
       DEVAILOOP_CONTAINER_RUNTIME_PIDS: ${DEVAILOOP_CONTAINER_RUNTIME_PIDS:-}
       DEVAILOOP_CONTAINER_RUNTIME_CPUS: ${DEVAILOOP_CONTAINER_RUNTIME_CPUS:-}
       DEVAILOOP_CONTAINER_RUNTIME_SESSIONS: ${DEVAILOOP_CONTAINER_RUNTIME_SESSIONS:-}
+      # The most a Ticket's image cache may hold; empty means 20g.
+      DEVAILOOP_CONTAINER_RUNTIME_DISK: ${DEVAILOOP_CONTAINER_RUNTIME_DISK:-}
       # Optional Docker Hub pull-through mirror for the container runtime (docs/container-runtime.md,
-      # "The Docker Hub mirror"). Setting the image turns it on; pin it by digest. Also read from .env:
-      # _SITES, _TTL, _MAX_SIZE, _SESSION_BYTES, _SESSION_RATE, and _USERNAME with _PASSWORD (a read-only
-      # Docker Hub token; keep .env at mode 0600). Add the variables you use to this list.
-      # DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE:-}
-      # DEVAILOOP_CONTAINER_RUNTIME_MIRROR_USERNAME: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_USERNAME:-}
-      # DEVAILOOP_CONTAINER_RUNTIME_MIRROR_PASSWORD: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_PASSWORD:-}
+      # "The Docker Hub mirror"). Setting the image turns it on; pin it by digest. The password is a read-only
+      # Docker Hub token: keep .env at mode 0600. Empty means the default for the rest.
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_IMAGE:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_SITES: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_SITES:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_TTL: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_TTL:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_MAX_SIZE: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_MAX_SIZE:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_SESSION_BYTES: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_SESSION_BYTES:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_SESSION_RATE: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_SESSION_RATE:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_USERNAME: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_USERNAME:-}
+      DEVAILOOP_CONTAINER_RUNTIME_MIRROR_PASSWORD: ${DEVAILOOP_CONTAINER_RUNTIME_MIRROR_PASSWORD:-}
       # The BuildKit image of the builder that runs Environment builds, under the same limits. Empty
       # means moby/buildkit:v0.35.1 (the BuildKit of the runner image), pulled from Docker Hub; name another for a mirror, which is then yours to keep in step.
       DEVAILOOP_BUILDKIT_IMAGE: ${DEVAILOOP_BUILDKIT_IMAGE:-}
@@ -720,6 +723,12 @@ services:
       # The runner updates itself to the version the server recommends when the worker asks (docs/remote-worker.md,
       # "Updating the runner"). Set DEVAILOOP_RUNNER_UPDATES=off in .env to pin the version above on purpose.
       DEVAILOOP_RUNNER_UPDATES: ${DEVAILOOP_RUNNER_UPDATES:-}
+      # The most page-reading sessions at once (empty means 8). The images are for the egress proxy (empty: the
+      # runner's own) and the screenshot container (empty: the one published for the runner's version; another must
+      # be a devailoop-screenshot image on ghcr.io). See docs/agent-containers.md.
+      DEVAILOOP_PAGE_READING_SESSIONS: ${DEVAILOOP_PAGE_READING_SESSIONS:-}
+      DEVAILOOP_EGRESS_PROXY_IMAGE: ${DEVAILOOP_EGRESS_PROXY_IMAGE:-}
+      DEVAILOOP_SCREENSHOT_IMAGE: ${DEVAILOOP_SCREENSHOT_IMAGE:-}
       # The runner's API (root-equivalent on this host, and with no login of its own) listens only on its address on the
       # runner network, which it finds from the alias below, never on runner-egress. Keep the alias and this variable
       # together; a name that does not resolve to one address stops the runner from starting (docs/remote-worker.md,

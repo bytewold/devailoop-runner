@@ -1,0 +1,41 @@
+# The runner with a company's certificate authority for the registry alone (runner.registry.ca), for the helm workflow to
+# render.
+# The certificate is made up: its key was thrown away when it was made.
+serverUrl: https://devailoop.example.com
+image:
+  repository: registry.example.com/devailoop-worker
+  tag: "1"
+secrets:
+  enrolmentToken: dale_example
+  anthropicApiKey: sk-ant-example
+runner:
+  enabled: true
+  image:
+    tag: "0.8.0"
+    digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  registry:
+    host: registry.example.com
+    username: ci
+    password: secret
+    pullSecret: registry-pull
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      MIIDRTCCAi2gAwIBAgIUUfMCGx3F1q564fqSNtunf3gJazQwDQYJKoZIhvcNAQEL
+      BQAwMjEwMC4GA1UEAwwnRXhhbXBsZSByZWdpc3RyeSByb290IChjaGFydCB0ZXN0
+      IG9ubHkpMB4XDTI2MTIzMDExMTkyMFoXDTM2MTIyNzExMTkyMFowMjEwMC4GA1UE
+      AwwnRXhhbXBsZSByZWdpc3RyeSByb290IChjaGFydCB0ZXN0IG9ubHkpMIIBIjAN
+      BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmjbZ36znm4iQDGsXk1dI4Z38ul0p
+      fAYL7537Rwm3xGgTnSzIvUrJkLK9NL0HwTWHPFC+QsAAwNbQSelkS8zKNW2rutE0
+      boUKU85K7lku6xZG/uY24L35B0ivyPs7VctkSp43QNdh7jQgPKHSGXTKkXB+Vohh
+      h0+6Tl/FVlzOnKOQXltmvtMZYEL1bll5TT5nIxg+mdbovZinM8n9dG9thPnMRJVt
+      EBg8nvxmUedis9DVxGNRinC1KYLx6aBreGzlSPY2KBQZKOVPB3rS5hhnDWFIcp7k
+      WnzRPKYPJu3+vIfaxxdMchuSO5ZckjIw881biwCp5x3dRnuLMnLSmZTJmwIDAQAB
+      o1MwUTAdBgNVHQ4EFgQUOKSyfuypRZ1WREQH+9HgT8NSOkIwHwYDVR0jBBgwFoAU
+      OKSyfuypRZ1WREQH+9HgT8NSOkIwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B
+      AQsFAAOCAQEAmg5nspqDQtsRNnQcmMtXrJ4cIjtOWUSsW8UEcJcMn6oQ35Epp3Yk
+      rY8Mk90M+yc9hflIvgXqOELUFmMtRl8NyXFG6+Z6ZnReh8pG38BCIv8Iyo5cZUKR
+      zSSJ8DMWj0lE6wlPkYhjOoXRt3n++9FzHorV66z4SszOAxal99kKMwFBumwrIoEn
+      pp8WhzlvmFyfbX5xPglMwO0dIxMDbbcBU7pAeWxGFxPg4inUZjKs//CdTDUrX07B
+      GC6WKBsaKKrwudgQBiyINiOTJlMO8dv9t0lXYL8e8Ww8rXOSFIdM3A0x1UaoSULW
+      xE72J9C9Gmp/ZS076Tc264p034POMjpqcQ==
+      -----END CERTIFICATE-----
