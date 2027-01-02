@@ -172,7 +172,7 @@ async function credential() {
     stored = JSON.parse(readFileSync(credentialFile, 'utf8'));
   } catch {}
   if (stored?.credential && (!token || sha256(token) === stored.enrolledWith)) return stored.credential;
-  if (!token) fail('this worker has no credential yet (looked in ' + credentialFile + '), and DEVAILOOP_ENROLMENT_TOKEN is not set in worker.env.' + upgradeHint());
+  if (!token) fail('this worker has no credential yet (looked in ' + credentialFile + '), and DEVAILOOP_ENROLMENT_TOKEN is not set in worker.env (.env on a one-machine install).' + upgradeHint());
   const response = await call('/api/worker/enrol', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -180,7 +180,7 @@ async function credential() {
   });
   if (!response.ok) {
     if (stored?.credential) {
-      console.error('devailoop worker: the enrolment token in worker.env was refused; carrying on with the stored credential.');
+      console.error('devailoop worker: the enrolment token in worker.env (.env on a one-machine install) was refused; carrying on with the stored credential.');
       return stored.credential;
     }
     fail('enrolment was refused. ' + (await message(response)) + upgradeHint());
@@ -410,7 +410,7 @@ async function installSdk(bundleDir, manifest) {
 }
 
 const setup = process.argv[2] === 'setup-github';
-if (!server) fail('DEVAILOOP_SERVER_URL is not set in worker.env.');
+if (!server) fail('DEVAILOOP_SERVER_URL is not set. Set it in worker.env; a one-machine install has it in docker-compose.yml.');
 // The worker sends its credential to the server and runs the code it downloads from it, so a plain-HTTP address
 // is refused unless the traffic stays on one machine or inside a Compose or Kubernetes network (a loopback address
 // or a name of one label, such as server), or DEVAILOOP_ALLOW_INSECURE_SERVER_URL=yes says it is meant.
@@ -544,9 +544,9 @@ COPY <<'EOF' /usr/local/lib/devailoop-tools/package-lock.json
       }
     },
     "node_modules/node-forge": {
-      "version": "1.4.4",
-      "resolved": "https://registry.npmjs.org/node-forge/-/node-forge-1.4.4.tgz",
-      "integrity": "sha512-T6VRRpF3+czIGcXW/LOeoD7Ej28d8CF1UMEAbJyJRUtYMvyXAgxUPW2kbUibumvV9LiUQAznJOFyeYclzSJMMg==",
+      "version": "1.5.0",
+      "resolved": "https://registry.npmjs.org/node-forge/-/node-forge-1.5.0.tgz",
+      "integrity": "sha512-tgu4P1sZf7VLoFb6MYApMTG1R2wEItBN7GFtY180fgwO7ePGH7yIzRK97YsRiRJJZZTwEFOHnz+naCvz8DJgMQ==",
       "license": "(BSD-3-Clause OR GPL-2.0)",
       "engines": {
         "node": ">= 6.13.0"

@@ -13,9 +13,11 @@ const root = fileURLToPath(new URL('../../..', import.meta.url));
 // The workflows are not in the runner's public source export, where this suite is skipped.
 const imagesFile = `${root}/.github/workflows/images.yml`;
 const sourceFile = `${root}/.github/workflows/runner-source.yml`;
+const publishFile = `${root}/.github/workflows/publish-distribution.yml`;
 
 interface Step {
   name?: string;
+  id?: string;
   uses?: string;
   with?: Record<string, unknown>;
   run?: string;
@@ -77,7 +79,7 @@ describe.skipIf(!existsSync(imagesFile))('images.yml refuses a tag that is not a
     for (const name of ['server', 'licensing', 'sign-worker']) {
       expect(jobs[name]?.environment, name).toBe("${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}");
     }
-    expect(jobs['distribution']?.environment).toBe('release');
+    expect(jobs['staging']?.environment).toBe('release-staging');
     expect(jobs['screenshot']?.environment).toBe('runner-release');
     expect(jobs['runner']?.environment).toBe(
       "${{ startsWith(github.ref, 'refs/tags/runner-v') && 'runner-release' || '' }}",
@@ -218,7 +220,173 @@ describe.skipIf(!existsSync(imagesFile))('images.yml grants permissions per job'
     expect(jobs[name]?.permissions).toEqual({ contents: 'read', packages: 'read' });
   });
 
-  it.each(['server-prebuilt', 'sign-worker', 'sigstore-root', 'distribution'])('lets %s only read the code', (name) => {
-    expect(jobs[name]?.permissions).toEqual({ contents: 'read' });
+  it.each(['server-prebuilt', 'sign-worker', 'sigstore-root', 'check-release', 'staging'])(
+    'lets %s only read the code',
+    (name) => {
+      expect(jobs[name]?.permissions).toEqual({ contents: 'read' });
+    },
+  );
+});
+
+// A release is checked and staged by its tag's run, and published by a workflow that a person starts.
+describe.skipIf(!existsSync(imagesFile))('images.yml ends at staging', () => {
+  const workflow = load(imagesFile);
+  const jobs = workflow.jobs as Record<string, Job & { env?: Record<string, string> }>;
+  const check = jobs['check-release']!;
+  const staging = jobs['staging']!;
+  const runs = (job: Job) => scripts(job).join('\n');
+
+  it('keeps the job ids that publishing asks GitHub about as the names of the jobs', () => {
+    expect((check as { name?: string }).name).toBeUndefined();
+    expect((staging as { name?: string }).name).toBeUndefined();
+  });
+
+  it('checks after the manifest, and stages only what passed', () => {
+    expect(needsOf(check)).toContain('manifest');
+    expect(needsOf(staging)).toContain('check-release');
+    // A condition with always() or !cancelled() would stage after a failed check.
+    expect(staging.if).toBe("${{ startsWith(github.ref, 'refs/tags/v') }}");
+    expect(check.if).toBe(staging.if);
+    expect(check.environment).toBeUndefined();
+  });
+
+  it('exports once, checks that export and the signed files, and hands them on for 30 days', () => {
+    const script = runs(check);
+    expect(script).toContain('export-distribution.mjs "$RUNNER_TEMP/export" checked/release-files/docker-compose');
+    expect(script).toContain(
+      'check-release.sh "${GITHUB_REF_NAME#v}" --local checked/release-files "$RUNNER_TEMP/export"',
+    );
+    expect(script.indexOf('check-release.sh')).toBeLessThan(script.indexOf('tar -cf checked/distribution.tar'));
+    const upload = check.steps.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
+    expect(upload?.with).toMatchObject({ name: 'checked-release', 'retention-days': 30 });
+  });
+
+  it('cannot reach the public repository: no key, token, push or start of the publishing', () => {
+    const text = JSON.stringify(jobs);
+    expect(text).not.toContain('DISTRIBUTION_APP');
+    expect(text).not.toMatch(/bytewold\/devailoop-dist(?!-staging)[^"]*\.git/);
+    expect(text).not.toMatch(/publish-distribution\.yml|gh workflow run|\/dispatches/);
+    for (const [name, job] of Object.entries(jobs)) {
+      expect(job.env?.['DIST_REPO'], name).toBe(name === 'staging' ? 'bytewold/devailoop-dist-staging' : undefined);
+      expect((job as { permissions?: Record<string, string> }).permissions?.['actions'], name).not.toBe('write');
+      for (const step of job.steps ?? []) {
+        if (step.uses?.startsWith('actions/create-github-app-token@'))
+          expect(step.with?.['repositories'], name).toBe('devailoop-dist-staging');
+        if (step.run?.includes('push-distribution.sh')) expect(name).toBe('staging');
+      }
+    }
+  });
+
+  it('pushes the checked export with the staging App, then gives the checksum of what it pushed', () => {
+    const all = runs(staging);
+    const push = 'infra/push-distribution.sh checked/release-files export';
+    expect(all).toContain(push);
+    expect(all).not.toContain('export-distribution.mjs');
+    expect(all).toContain('node infra/release-record.mjs record checked/release-files export');
+    expect(all.indexOf(push)).toBeLessThan(all.indexOf('release-record.mjs'));
+    const token = staging.steps.find((step) => step.uses?.startsWith('actions/create-github-app-token@'));
+    expect(token?.with).toEqual({
+      'app-id': '${{ vars.STAGING_APP_ID }}',
+      'private-key': '${{ secrets.STAGING_APP_PRIVATE_KEY }}',
+      owner: 'bytewold',
+      repositories: 'devailoop-dist-staging',
+    });
+  });
+
+  it('refuses a staging repository that is not private, before it pushes', () => {
+    const all = runs(staging);
+    expect(all).toContain('[[ "$visibility" == private ]]');
+    expect(all.indexOf('== private')).toBeLessThan(all.indexOf('push-distribution.sh'));
+  });
+});
+
+describe.skipIf(!existsSync(publishFile))('publish-distribution.yml publishes only what was tested', () => {
+  type Publish = {
+    on: Record<string, { inputs?: Record<string, { required?: boolean }> }>;
+    permissions?: Record<string, string>;
+    jobs: Record<
+      string,
+      Job & { env?: Record<string, string>; permissions?: Record<string, string>; concurrency?: unknown }
+    >;
+  };
+  const workflow = (existsSync(publishFile) ? parse(readFileSync(publishFile, 'utf8')) : { jobs: {} }) as Publish;
+  const job = workflow.jobs['distribution']!;
+  const steps = job?.steps ?? [];
+  const at = (match: (step: Step) => boolean) => steps.findIndex(match);
+  const running = (text: string) => at((step) => step.run?.includes(text) ?? false);
+  const using = (action: string) => at((step) => step.uses?.startsWith(`${action}@`) ?? false);
+
+  it('is started by hand only, with the checksum, in the release environment, one publication at a time', () => {
+    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
+    expect(workflow.on['workflow_dispatch']?.inputs?.['checksum']?.required).toBe(true);
+    expect(Object.keys(workflow.jobs)).toEqual(['distribution']);
+    expect(job.environment).toBe('release');
+    expect(job.if).toBeUndefined();
+    expect(job.concurrency).toEqual({ group: 'distribution-repo', 'cancel-in-progress': false });
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    expect(job.permissions).toEqual({ contents: 'read', actions: 'read' });
+    expect(job.env?.['DIST_REPO']).toBe('bytewold/devailoop-dist');
+  });
+
+  it('takes the files from the images run it finds, never building, exporting or reading staging', () => {
+    const download = steps[using('actions/download-artifact')];
+    expect(download?.with).toMatchObject({
+      name: 'checked-release',
+      'run-id': '${{ steps.run.outputs.run_id }}',
+    });
+    expect(steps[running('release-record.mjs find-run')]?.id).toBe('run');
+    expect(running('release-record.mjs find-run')).toBeLessThan(using('actions/download-artifact'));
+    const all = JSON.stringify(job);
+    expect(all).not.toMatch(/export-distribution\.mjs|gh release download|docker build|STAGING|dist-staging/);
+  });
+
+  it('checks the checksum and the signatures before it makes a token or pushes, then checks without one', () => {
+    const verify = running('release-record.mjs verify checked/release-files export');
+    const cosign = running('cosign verify-blob');
+    const token = using('actions/create-github-app-token');
+    const push = running('infra/push-distribution.sh checked/release-files export');
+    expect(verify).toBeGreaterThan(using('actions/download-artifact'));
+    expect(cosign).toBeGreaterThan(verify);
+    expect(token).toBeGreaterThan(cosign);
+    expect(push).toBeGreaterThan(token);
+    // No step before these goes on after a failure.
+    expect(JSON.stringify(job)).not.toMatch(/continue-on-error|always\(\)|!cancelled/);
+    expect(steps[verify]?.env).toEqual({ CHECKSUM: '${{ inputs.checksum }}' });
+    // The signing workflow stays images.yml, at the tag this run is on.
+    expect(steps[cosign]?.run).toContain(
+      '--certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/images.yml@${GITHUB_REF}"',
+    );
+    expect(steps[cosign]?.run).toContain("expected=$'docker-compose.release.yml\\n");
+    expect(steps[token]?.with?.['repositories']).toBe('devailoop-dist');
+    const last = steps.at(-1);
+    expect(last?.run).toBe(
+      'infra/distribution/check-release.sh "${GITHUB_REF_NAME#v}" --published checked/release-files export',
+    );
+    expect(last?.env).toBeUndefined();
+  });
+
+  it('moves main only for the highest release among those published, and fails when it cannot read them', () => {
+    const latest = steps[running('release-is-latest.mjs')];
+    expect(latest?.run).toContain('set -o pipefail');
+    expect(latest?.run).toContain('git ls-remote --tags --refs "https://github.com/${DIST_REPO}.git"');
+    expect(steps[running('push-distribution.sh')]?.env?.['LATEST']).toBe('${{ steps.latest.outputs.latest }}');
+  });
+
+  const guard = steps[0]?.run ?? '';
+  const start = (ref: string, actor = 'User', event = 'workflow_dispatch') =>
+    spawnSync('bash', ['-c', guard], {
+      encoding: 'utf8',
+      env: { PATH: process.env['PATH'] ?? '', GITHUB_EVENT_NAME: event, GITHUB_REF: ref, ACTOR_TYPE: actor },
+    }).status;
+
+  it('goes on only for a person on a release tag', () => {
+    expect(steps[0]?.env).toEqual({ ACTOR_TYPE: '${{ github.event.sender.type }}' });
+    expect(start('refs/tags/v1.2.3')).toBe(0);
+    expect(start('refs/tags/v1.2.3-rc.1')).toBe(0);
+    for (const ref of ['refs/heads/main', 'refs/heads/v1.2.3', 'refs/tags/runner-v1.2.3', 'refs/tags/v1.2'])
+      expect(start(ref), ref).toBe(1);
+    expect(start('refs/tags/v1.2.3', 'Bot')).toBe(1);
+    expect(start('refs/tags/v1.2.3', '')).toBe(1);
+    expect(start('refs/tags/v1.2.3', 'User', 'push')).toBe(1);
   });
 });

@@ -1,3 +1,4 @@
+# Kubernetes workers are in preview.
 # One release is one worker: one StatefulSet with one replica, one /data volume and one credential.
 # For several workers, install the chart several times (a release name and a values file each).
 # See docs/kubernetes-worker.md.
@@ -47,7 +48,7 @@ secrets:
   # Optional: a GitHub App made elsewhere (the key is the .pem's contents).
   githubAppId: ""
   githubAppPrivateKey: ""
-  # Optional: Bitbucket Cloud instead of GitHub. The Atlassian account's email and its scoped API token (docs/git-providers.md).
+  # Optional: Bitbucket Cloud (in preview) instead of GitHub. The Atlassian account's email and its scoped API token (docs/git-providers.md).
   # Set both or neither; not together with the GitHub App values.
   bitbucketEmail: ""
   bitbucketApiToken: ""
@@ -96,7 +97,7 @@ runtimeVolume:
   sizeLimit: 4Gi
 
 # All of a worker's sessions run at once in this pod and share these limits: about 1 GiB of
-# memory for each session that runs at once (the concurrent-work setting on the Workers page).
+# memory for each session that runs at once (the worker's Sessions on the Workers page).
 # Chat sessions are part of those sessions; a worker without a reservation also answers up to 4
 # chat questions beside its builds. A High priority Iteration's check of which Tickets can run
 # together may take one of those places.
@@ -189,7 +190,7 @@ runner:
   enabled: false
   # What the runner's ServiceAccount may do is limited by a ValidatingAdmissionPolicy (templates/runner-policy.yaml), a
   # cluster-scoped object: without it, a taken-over runner could start a pod that mounts the worker's Secret or the
-  # data volume (which holds the GitHub App's key), or exec into the worker's pod. Needs Kubernetes 1.30 or later
+  # data volume, or the secrets volume (which holds the GitHub App's key), or exec into the worker's pod. Needs Kubernetes 1.30 or later
   # (the chart needs 1.33) and the right to create cluster-scoped objects. Set false only where you cannot: the runner
   # can then no longer read Secrets, but those paths stay open (docs/kubernetes-worker.md, "What the runner may do").
   admissionPolicy:
@@ -199,8 +200,8 @@ runner:
   # or set both tag and digest.
   image:
     repository: ghcr.io/bytewold/devailoop-runner
-    tag: "0.11.0"
-    digest: sha256:52be2760143343611d5a658366807058d0deb11b334c27bee274208006491110
+    tag: "0.12.0"
+    digest: sha256:a506cb0a90808cf8deab4a75efd0a364f2bba6b1020e70c134364265d3a398f0
     pullPolicy: IfNotPresent
   # Where the images are kept. Required with runner.enabled. The runner pushes them, and the cluster's nodes pull them
   # by digest. They are named <host>/<path>/devailoop-agent-base and <host>/<path>/devailoop-env-<project id>.
@@ -326,7 +327,7 @@ runner:
   # Caps what the namespace's pods may take together. Off by default: it also counts what else runs in the namespace.
   resourceQuota:
     enabled: false
-    # The worker's concurrent-work setting on the Workers page. A command or a check may run beside each session.
+    # The worker's Sessions on the Workers page. A command or a check may run beside each session.
     concurrentWork: 4
     # Memory and pods for the worker, the runner, BuildKit and engine pods.
     otherMemoryGi: 24

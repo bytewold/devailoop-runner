@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { CLAUDE_GUARD_CHECK_SCRIPT, GUARD_CHECK_SCRIPT } from '@devailoop/runner-shared';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -697,6 +698,7 @@ describe('the pods of the checks', () => {
     expect(container(pod).volumeMounts).toBeUndefined();
     expect(pod.spec?.volumes).toBeUndefined();
     expect(container(pod).command?.[2]).toContain('bwrap');
+    expect(container(pod).command?.slice(4)).toEqual([GUARD_CHECK_SCRIPT, CLAUDE_GUARD_CHECK_SCRIPT]);
     expect(container(pod).securityContext).toMatchObject({ procMount: 'Unmasked' });
   });
 

@@ -1,4 +1,4 @@
-The worker {{ include "devailoop-worker.fullname" . }} is starting. It enrols with the server, fetches its code and shows on Workers.
+The worker {{ include "devailoop-worker.fullname" . }} is starting. It enrols with the server, fetches its code and shows on Workers. Kubernetes workers are in preview: please report problems to support@devailoop.com.
 
   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
   kubectl -n {{ .Release.Namespace }} logs -f statefulset/{{ include "devailoop-worker.fullname" . }}

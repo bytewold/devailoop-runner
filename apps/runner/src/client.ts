@@ -153,8 +153,11 @@ export class ContainerProcess extends EventEmitter {
           code?: string;
           reason?: string;
         };
+        const refused = `The runner refused the session: ${message}`;
+        // The SDK says only that the process exited, and the worker adds its stderr. One with a code is the worker's to handle.
+        if (!code) onStderr?.(`${refused}\n`);
         // A refused page-reading session carries why, so that the worker can start the chat without page reading.
-        this.fail(Object.assign(new Error(`The runner refused the session: ${message}`), code ? { code, reason } : {}));
+        this.fail(Object.assign(new Error(refused), code ? { code, reason } : {}));
       }
     });
     socket.on('data', (chunk: Buffer) => {

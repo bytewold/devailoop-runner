@@ -14,7 +14,7 @@ export interface ProtectedPath {
  * The paths a session's tools and commands may not change: what would run code outside the sandbox
  * or alter its settings the next time something reads it. The same list for every engine: commands are
  * held by the sandbox, and file tools by the engine's own check. The Claude engine does not rely on Claude
- * Code's list (it lets its file tools write `.claude/launch.json`): the worker's hook, `protected-write-guard.ts`,
+ * Code's list (it lets its file tools write `.claude/launch.json`): the worker's hook (`guard-policy.ts`)
  * refuses these, with `Edit` deny rules behind it (docs/agent-security.md). The rest of `.git/` stays writable, as a commit must write objects and refs.
  */
 export const PROTECTED_PATHS: ProtectedPath[] = [

@@ -1,4 +1,5 @@
-import type { AgentContainerSettings } from './docker-args';
+import { CLAUDE_GUARD_UNCHECKED_MESSAGE, GUARD_OPEN_EXIT, GUARD_UNCHECKED_MESSAGE } from '@devailoop/runner-shared';
+import { CLAUDE_UNCHECKED_EXIT, type AgentContainerSettings } from './docker-args';
 import { type LocalLlmCheckReply, OLLAMA_PS_MARKER, type SandboxCheckReply, contextLengthFromPs } from './protocol';
 
 const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
@@ -75,6 +76,26 @@ export function sandboxCheckReply(
       reason:
         "The container's /proc/sys is writable to the Agent, so the runner refuses sessions for safety. Check how the Agent's containers are started (a user, user namespace or runtime that gives it more than an ordinary user).",
     };
+  // The sandbox ran and let something through: no advice about making it run applies.
+  if (code === GUARD_OPEN_EXIT)
+    return {
+      available: false,
+      reason: `In the Agent's image: ${firstLine(stderr)} The runner refuses sessions in it. Check how the Agent's containers are started, and what the image does to bubblewrap, srt and Claude Code.`,
+    };
+  // `srt` passed and Claude Code's own sandbox could not be tried: the host's settings are not what is wrong.
+  if (code === CLAUDE_UNCHECKED_EXIT) {
+    log(`the sandbox check could not try Claude Code: ${stderr.trim().slice(0, 4000)}`);
+    // A script that was killed, or did not start, wrote none of its own messages.
+    const why =
+      stderr.split('\n').find((line) => line.startsWith(CLAUDE_GUARD_UNCHECKED_MESSAGE)) ??
+      `${CLAUDE_GUARD_UNCHECKED_MESSAGE}: ${firstLine(stderr) || 'the check did not finish'}`;
+    const stop = /[.!?]$/.test(why) ? '' : '.';
+    return { available: false, reason: `In the Agent's image: ${why}${stop} The runner refuses sessions in it.` };
+  }
+  // The sandbox ran, and what it did with a blocked host could not be told: no advice about making it run applies.
+  const unchecked = stderr.split('\n').find((line) => line.startsWith(GUARD_UNCHECKED_MESSAGE));
+  if (code === 6 && unchecked)
+    return { available: false, reason: `In the Agent's image: ${unchecked} The runner refuses sessions in it.` };
   if (platform === 'kubernetes' && code !== 3 && code !== 5) {
     if (code === 6) log(`the sandbox check failed in srt: ${stderr.trim().slice(0, 4000)}`);
     const said =

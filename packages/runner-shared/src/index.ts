@@ -12,5 +12,8 @@ export * from './url-check';
 /** A Project Code is 2 to 10 capital letters or digits, starting with a letter. */
 export const PROJECT_CODE_PATTERN = /^[A-Z][A-Z0-9]{1,9}$/;
 export * from './protected-paths';
+export * from './guard-check';
+export * from './claude-sandbox';
+export * from './claude-guard-check';
 export * from './runtime-ports/protocol';
 export * from './runtime-ports/forwarder';

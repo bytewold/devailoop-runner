@@ -160,8 +160,8 @@ export interface ContainerBackend {
     signal: AbortSignal,
     onEnded: (result: { outOfMemory: boolean; machineMemory?: boolean }) => void,
   ): Promise<EngineContainer | { problem: string } | null>;
-  /** Whether the sandbox works in the default image. */
-  checkSandbox(): Promise<SandboxCheckReply>;
+  /** Whether the sandbox works in this image, by default the default one. A pass may be remembered; a failure is not. */
+  checkSandbox(image?: string): Promise<SandboxCheckReply>;
   /** Asks a Local LLM for one token from a container like a session's. */
   checkLocalLlm(request: { host: string; port: number; model: string }): Promise<LocalLlmCheckReply>;
   /** Requests one URL under `srt` from a container like a command's, with no mount and no credential. */

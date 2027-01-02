@@ -554,6 +554,10 @@ describe.skipIf(!available)('the images a by-hand run tested', () => {
     expect(none).toContain('no passing run found for aaaaaaa');
     expect(none).toContain('gh workflow run container-runtime --ref main');
     expect(none).toContain('1.2.3 is used up');
+    // No environment asks a reviewer, so the note offers no pause: testing first is for the next release.
+    expect(none).toContain('The tag is made as soon as the checks pass, with nothing to approve');
+    expect(none).toContain('wait for it to pass before you start `release-runner`');
+    expect(none).not.toMatch(/reject|If you approve/);
     expect(note(await find({ expired: true }))).toContain('no usable run for aaaaaaa**, because');
   });
 });

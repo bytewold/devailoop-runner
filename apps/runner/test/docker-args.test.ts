@@ -19,9 +19,9 @@ import {
   urlCheckProblem,
   commandSandboxSettings,
   sandboxCheckArgs,
-  sandboxCheckSettings,
   sessionRunArgs,
 } from '../src/docker-args';
+import { CLAUDE_GUARD_CHECK_SCRIPT, GUARD_CHECK_SCRIPT } from '@devailoop/runner-shared';
 
 describe('the docker run for a session', () => {
   const args = sessionRunArgs({
@@ -114,7 +114,7 @@ describe('the docker run for a session', () => {
   });
 
   it("checks that the image has the directory for the sandbox's sockets, saying how to fix it", () => {
-    const script = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' }).at(-3)!;
+    const script = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' }).at(-4)!;
     expect(script).toContain('test -d /var/lib/devailoop-sandbox && test -w /var/lib/devailoop-sandbox');
     expect(script).toContain(
       "the Agent's image must create /var/lib/devailoop-sandbox, owned by agent; build it on devailoop-agent-base",
@@ -122,23 +122,18 @@ describe('the docker run for a session', () => {
     expect(script).toContain('exit 5');
   });
 
-  it('then runs a real command through srt as a session does, with settings of the same shape, and fails with exit 6', () => {
+  it('then runs the guard check through srt, and fails with exit 6 when that cannot run', () => {
     const check = sandboxCheckArgs({ name: 'c', image: 'devailoop-agent-base', owner: 'v' });
-    const script = check.at(-3)!;
-    expect(script).toContain('srt --settings "$f" bash -c true');
-    expect(script).toContain('exit 6');
-    expect(script.indexOf('exit 5')).toBeLessThan(script.indexOf('srt --settings'));
-    // The settings are an argument ($1), never part of the shell text.
-    expect(check.slice(-2)).toEqual(['sh', sandboxCheckSettings()]);
-    const session = JSON.parse(
-      commandSandboxSettings({ project: 'SHOP', cwd: '/data/x', allowedDomains: ['a.test'], denyRead: [] }),
-    );
-    const settings = JSON.parse(sandboxCheckSettings());
-    expect(Object.keys(settings)).toEqual(Object.keys(session));
-    expect(Object.keys(settings.network)).toEqual(Object.keys(session.network));
-    expect(Object.keys(settings.filesystem)).toEqual(['denyRead', 'allowWrite', 'denyWrite']);
-    expect(settings.network.allowedDomains).toEqual([]);
-    expect(JSON.stringify(settings)).not.toContain('allowAllUnixSockets');
+    const script = check.at(-4)!;
+    expect(script).toContain('node -e "$1"');
+    expect(script).toContain('code=6');
+    expect(script.indexOf('exit 5')).toBeLessThan(script.indexOf('node -e'));
+    // Each check's script is an argument ($1, and $2 for Claude Code's own sandbox), never part of the shell
+    // text. The first starts srt with its own settings, which allow no host and no unix socket.
+    expect(check.slice(-3)).toEqual(['sh', GUARD_CHECK_SCRIPT, CLAUDE_GUARD_CHECK_SCRIPT]);
+    expect(script).toContain('node -e "$2" /tmp claude');
+    expect(GUARD_CHECK_SCRIPT).toContain('allowedDomains: []');
+    expect(GUARD_CHECK_SCRIPT).not.toContain('allowAllUnixSockets');
   });
 });
 
@@ -457,7 +452,7 @@ describe('what a container may take from the host', () => {
   });
 
   it("checks the namespaces and mounts the Agent's sandbox makes", () => {
-    expect(runs().check.at(-3)).toContain('--tmpfs /tmp --unshare-net --unshare-pid');
+    expect(runs().check.at(-4)).toContain('--tmpfs /tmp --unshare-net --unshare-pid');
   });
 
   it("reads the settings from the runner's environment, with defaults, and refuses what it cannot use", () => {

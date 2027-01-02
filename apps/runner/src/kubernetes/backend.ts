@@ -1020,10 +1020,10 @@ export function createKubernetesBackend(options: KubernetesBackendOptions): Kube
       return container;
     },
 
-    async checkSandbox() {
-      const reference = await images.reference(AGENT_BASE_IMAGE);
-      if (!reference)
-        return { available: false, reason: `The Agent's image ${AGENT_BASE_IMAGE} is not in the registry yet.` };
+    async checkSandbox(image) {
+      const wanted = image || AGENT_BASE_IMAGE;
+      const reference = await images.reference(wanted);
+      if (!reference) return { available: false, reason: `The Agent's image ${wanted} is not in the registry yet.` };
       return checkSandboxOf(reference);
     },
 

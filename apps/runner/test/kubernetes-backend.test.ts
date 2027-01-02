@@ -115,7 +115,7 @@ function backendOf(
     settings,
     screenshotImage: () => ({ image: 'ghcr.io/acme/devailoop-screenshot:1.2.3' }),
     ...extra,
-    images: () => images(reference),
+    images: extra.images ?? (() => images(reference)),
     log: () => {},
     pollMs: 1,
     endTimeoutMs: 200,
@@ -615,6 +615,22 @@ describe('the Kubernetes backend', () => {
     expect(await passing.checkSandbox()).toEqual({ available: true });
     expect(await passing.checkSandbox()).toEqual({ available: true });
     expect(created).toHaveLength(1);
+  });
+
+  it('runs the sandbox check in the image it is asked about', async () => {
+    const cluster = failingCheck(0, '');
+    const checked: string[] = [];
+    const create = cluster.api.createPod;
+    cluster.api.createPod = async (pod) => (checked.push(pod.spec!.containers[0]!.image!), create(pod));
+    const backend = backendOf(cluster, undefined, {
+      images: () => ({ ...images(), reference: async (image) => `registry.example.com/${image}` }),
+    });
+    await backend.checkSandbox();
+    await backend.checkSandbox('devailoop-env-7:0123456789ab');
+    expect(checked).toEqual([
+      'registry.example.com/devailoop-agent-base',
+      'registry.example.com/devailoop-env-7:0123456789ab',
+    ]);
   });
 
   it('says what controls the runner’s pods when the sandbox check fails, not the worker’s chart values', async () => {

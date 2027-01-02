@@ -12,6 +12,9 @@ import {
   projectDirOf,
   transcriptFolderOf,
   URL_CHECK_SCRIPT,
+  GUARD_CHECK_SCRIPT,
+  CLAUDE_GUARD_CHECK_SCRIPT,
+  GUARD_OPEN_EXIT,
 } from '@devailoop/runner-shared';
 import { DEFAULT_NPM_REGISTRY, mirrorSettings, type BaseSources } from './mirrors';
 import { type EngineProfile, profileOf } from './engines';
@@ -506,9 +509,6 @@ function srtSettings(
   return JSON.stringify({ network: { allowedDomains, deniedDomains: [], ...unixSockets }, filesystem });
 }
 
-/** The settings of the sandbox check's command: the same shape as a session's, with no network and no paths. */
-export const sandboxCheckSettings = (): string => srtSettings([], { denyRead: [], allowWrite: [], denyWrite: [] });
-
 /** The settings of the test of a URL: a command's network rules, and no path it may write. */
 export const urlCheckSettings = (allowedDomains: string[]): string =>
   srtSettings(allowedDomains, { denyRead: [], allowWrite: [], denyWrite: [] });
@@ -648,9 +648,12 @@ export function engineExecKillArgs(name: string, pidFile: string): string[] {
   return ['exec', name, 'sh', '-c', 'kill -KILL "-$(cat "$1")" 2>/dev/null; rm -f "$1"', 'sh', pidFile];
 }
 
+/** The sandbox check's exit code when Claude Code's own sandbox could not be checked. */
+export const CLAUDE_UNCHECKED_EXIT = 10;
+
 /**
  * The same commands the worker's own check runs, in the Agent's image, and then a real command through `srt`, as a
- * session runs it (its settings arrive as $1). `srt`'s `apply-seccomp` makes a nested user namespace, which some
+ * session runs it, that cannot reach a closed path or a blocked host (the check's script arrives as $1). `srt`'s `apply-seccomp` makes a nested user namespace, which some
  * hosts refuse although the plain `bwrap` above passes. What `srt` said, cut to 4000 bytes, goes to stderr.
  */
 export const SANDBOX_CHECK_SCRIPT = [
@@ -659,9 +662,9 @@ export const SANDBOX_CHECK_SCRIPT = [
   'socat -V >/dev/null 2>&1 || { echo "socat, which the sandbox needs, is not usable" >&2; exit 3; }',
   'bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net --unshare-pid true || exit 4',
   `test -d ${SANDBOX_TMPDIR} && test -w ${SANDBOX_TMPDIR} || { echo "the Agent's image must create ${SANDBOX_TMPDIR}, owned by agent; build it on devailoop-agent-base" >&2; exit 5; }`,
-  'f="$(mktemp)" && printf "%s" "$1" > "$f" || { echo "cannot write the settings for srt" >&2; exit 6; }',
-  'said="$(srt --settings "$f" bash -c true 2>&1)" || { rm -f "$f"; printf "%s\\n" "$said" | head -c 4000 >&2; exit 6; }',
-  'rm -f "$f"',
+  `said="$(node -e "$1" 2>&1)" || { code=$?; printf "%s\\n" "$said" | head -c 4000 >&2; [ "$code" = ${GUARD_OPEN_EXIT} ] || code=6; exit "$code"; }`,
+  // Claude Code's own sandbox, which `srt`'s passing does not prove, against a stand-in model in this container.
+  `said="$(node -e "$2" /tmp claude 2>&1)" || { code=$?; printf "%s\\n" "$said" | head -c 4000 >&2; [ "$code" = ${GUARD_OPEN_EXIT} ] || code=${CLAUDE_UNCHECKED_EXIT}; exit "$code"; }`,
 ].join('\n');
 
 /** Every Environment image the runner builds carries this label, naming its Project's id. */
@@ -735,7 +738,8 @@ export function sandboxCheckArgs(input: {
     '-c',
     SANDBOX_CHECK_SCRIPT,
     'sh',
-    sandboxCheckSettings(),
+    GUARD_CHECK_SCRIPT,
+    CLAUDE_GUARD_CHECK_SCRIPT,
   ];
 }
 

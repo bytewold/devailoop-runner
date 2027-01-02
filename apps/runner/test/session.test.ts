@@ -349,6 +349,12 @@ describe('a session through the runner', () => {
     const line = 'The working copy was not used: `/data/projects/SHOP/working-copies` is a symbolic link (to `../..`).';
     const run = async (answer: { code: number; stderr?: string }) => {
       const { docker, spawned, execs } = fakeDocker(ECHO, { run: answer });
+      const { exec } = docker;
+      // The sandbox check, which comes before it, passes.
+      docker.exec = async (args, options) =>
+        args.some((arg) => arg.startsWith('devailoop-check-'))
+          ? { code: 0, stdout: '', stderr: '' }
+          : exec(args, options);
       server = createRunner({
         docker,
         image: 'devailoop-agent-base',

@@ -41,6 +41,7 @@ import {
   RUNNER_PROTOCOL_VERSION,
   UNKNOWN_REQUEST,
   type RunnerRequest,
+  type SandboxCheckReply,
   encodeFrame,
 } from './protocol';
 import type { SelfUpdater } from './self-update';
@@ -193,6 +194,28 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
     return !socket.destroyed;
   }
 
+  /**
+   * No sandbox, no session: checks the sandbox in the image a session would run in, whatever the worker has checked, and
+   * says on the socket why there is no session. Whether to go on.
+   */
+  async function sandboxWorks(
+    socket: Socket,
+    request: Extract<RunnerRequest, { kind: 'session' | 'engine-container' }>,
+  ): Promise<boolean> {
+    let check: SandboxCheckReply;
+    try {
+      check = await backend.checkSandbox(request.image || undefined);
+    } catch (error) {
+      check = { available: false, reason: `It could not be checked: ${(error as Error).message}` };
+    }
+    if (!check.available) {
+      log(`refused a session of ${request.project}: the sandbox is unavailable. ${check.reason}`);
+      refuseWith(socket, `the session was not started because the sandbox is unavailable. ${check.reason}`);
+      return false;
+    }
+    return !socket.destroyed;
+  }
+
   /** Passes a container's output on to the worker's connection. */
   const outputTo = (socket: Socket): Pick<RunEvents, 'stdout' | 'stderr' | 'notice'> => ({
     stdout: (chunk) => void socket.write(encodeFrame(Frame.stdout, chunk)),
@@ -236,6 +259,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
       if (problem) return refuse(problem);
     }
     if (!(await imageAllowed(socket, request))) return;
+    if (!(await sandboxWorks(socket, request))) return;
 
     let ended = false;
     const run = backend.runSession(
@@ -393,6 +417,7 @@ export function createRunnerServer(options: RunnerServerOptions): Server {
       (typeof request.readOnly === 'boolean' ? null : 'readOnly must be true or false');
     if (problem) return refuse(problem);
     if (!(await imageAllowed(socket, request))) return;
+    if (!(await sandboxWorks(socket, request))) return;
 
     const handle = randomBytes(16).toString('hex');
     const abort = new AbortController();

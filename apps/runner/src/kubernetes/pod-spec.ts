@@ -5,6 +5,8 @@ import {
   PORT_FORWARD_RANGE,
   PROJECTS_DIR,
   PROTECTED_PATHS,
+  GUARD_CHECK_SCRIPT,
+  CLAUDE_GUARD_CHECK_SCRIPT,
   URL_CHECK_SCRIPT,
   agentHomeOf,
   projectDirOf,
@@ -26,7 +28,6 @@ import {
   SESSION_LABEL,
   type AgentContainerSettings,
   commandSandboxSettings,
-  sandboxCheckSettings,
   urlCheckSettings,
   homePartOf,
   projectParts,
@@ -946,7 +947,7 @@ export function sandboxCheckPod(
     name: input.name,
     instance: input.instance,
     image: input.image,
-    command: ['sh', '-c', SANDBOX_CHECK_SCRIPT, 'sh', sandboxCheckSettings()],
+    command: ['sh', '-c', SANDBOX_CHECK_SCRIPT, 'sh', GUARD_CHECK_SCRIPT, CLAUDE_GUARD_CHECK_SCRIPT],
   });
 }
 

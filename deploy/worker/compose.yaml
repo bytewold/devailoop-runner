@@ -191,7 +191,7 @@ services:
             stored = JSON.parse(readFileSync(credentialFile, 'utf8'));
           } catch {}
           if (stored?.credential && (!token || sha256(token) === stored.enrolledWith)) return stored.credential;
-          if (!token) fail('this worker has no credential yet (looked in ' + credentialFile + '), and DEVAILOOP_ENROLMENT_TOKEN is not set in worker.env.' + upgradeHint());
+          if (!token) fail('this worker has no credential yet (looked in ' + credentialFile + '), and DEVAILOOP_ENROLMENT_TOKEN is not set in worker.env (.env on a one-machine install).' + upgradeHint());
           const response = await call('/api/worker/enrol', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -199,7 +199,7 @@ services:
           });
           if (!response.ok) {
             if (stored?.credential) {
-              console.error('devailoop worker: the enrolment token in worker.env was refused; carrying on with the stored credential.');
+              console.error('devailoop worker: the enrolment token in worker.env (.env on a one-machine install) was refused; carrying on with the stored credential.');
               return stored.credential;
             }
             fail('enrolment was refused. ' + (await message(response)) + upgradeHint());
@@ -429,7 +429,7 @@ services:
         }
 
         const setup = process.argv[2] === 'setup-github';
-        if (!server) fail('DEVAILOOP_SERVER_URL is not set in worker.env.');
+        if (!server) fail('DEVAILOOP_SERVER_URL is not set. Set it in worker.env; a one-machine install has it in docker-compose.yml.');
         // The worker sends its credential to the server and runs the code it downloads from it, so a plain-HTTP address
         // is refused unless the traffic stays on one machine or inside a Compose or Kubernetes network (a loopback address
         // or a name of one label, such as server), or DEVAILOOP_ALLOW_INSECURE_SERVER_URL=yes says it is meant.
@@ -563,9 +563,9 @@ services:
               }
             },
             "node_modules/node-forge": {
-              "version": "1.4.4",
-              "resolved": "https://registry.npmjs.org/node-forge/-/node-forge-1.4.4.tgz",
-              "integrity": "sha512-T6VRRpF3+czIGcXW/LOeoD7Ej28d8CF1UMEAbJyJRUtYMvyXAgxUPW2kbUibumvV9LiUQAznJOFyeYclzSJMMg==",
+              "version": "1.5.0",
+              "resolved": "https://registry.npmjs.org/node-forge/-/node-forge-1.5.0.tgz",
+              "integrity": "sha512-tgu4P1sZf7VLoFb6MYApMTG1R2wEItBN7GFtY180fgwO7ePGH7yIzRK97YsRiRJJZZTwEFOHnz+naCvz8DJgMQ==",
               "license": "(BSD-3-Clause OR GPL-2.0)",
               "engines": {
                 "node": ">= 6.13.0"
@@ -645,7 +645,7 @@ services:
       # The revision of this file, which the worker reports so that the Workers page can flag a file older than
       # the one the server offers. Derived from the file's content; do not edit it by hand. Not interpolated, so .env
       # cannot change it.
-      DEVAILOOP_COMPOSE_REVISION: "556e34e3de1e"
+      DEVAILOOP_COMPOSE_REVISION: "77c96ce30df1"
       DEVAILOOP_RUNNER: ${DEVAILOOP_RUNNER:-runner:7070}
     volumes:
       # Mirrors, working copies and the Agent's session transcripts. Keep it.
@@ -662,9 +662,9 @@ services:
   # The pin is the version and the digest of the published image, so a moved tag
   # cannot change what runs here.
   runner:
-    # DIGEST PENDING: 0.11.0 keeps each Ticket's Agent home and transcripts apart and bounds the memory of its proxies. Tag runner-v0.11.0,
-    # then pin devailoop-runner:0.11.0@sha256:<digest of the index> here.
-    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.11.0
+    # DIGEST PENDING: 0.12.0 refuses a session when its sandbox does not work, and checks Claude Code's own sandbox too. Tag runner-v0.12.0,
+    # then pin devailoop-runner:0.12.0@sha256:<digest of the index> here.
+    image: ghcr.io/${DEVAILOOP_IMAGE_OWNER:-bytewold}/devailoop-runner:0.12.0
     restart: unless-stopped
     environment:
       DEVAILOOP_DATA_VOLUME: ${DEVAILOOP_DATA_VOLUME:-}

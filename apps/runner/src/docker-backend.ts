@@ -895,7 +895,7 @@ export function createDockerBackend(options: DockerBackendOptions): ContainerBac
       return container;
     },
 
-    checkSandbox: () => checkSandboxOf(options.image),
+    checkSandbox: (image) => checkSandboxOf(image || options.image),
 
     async checkLocalLlm(request): Promise<LocalLlmCheckReply> {
       const started = Date.now();
